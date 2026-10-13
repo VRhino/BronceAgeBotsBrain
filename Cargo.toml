@@ -1,0 +1,8 @@
+[package]
+name = "bronce-age-bots-brain"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Contrato 05 del repo del servidor (ruta local mientras no haya remoto).
+contrato = { path = "../BronzeAgeFase0/crates/contrato" }

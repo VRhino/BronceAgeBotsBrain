@@ -73,6 +73,11 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
         f(self.pizarras.lock().unwrap().entry(clave.into()).or_default())
     }
 
+    /// No intenta `clave` hasta pasados `espera_ms` de mundo, aunque lo último saliera bien (una orden de mercado que ya está puesta).
+    pub fn esperar(&mut self, clave: &str, espera_ms: i64) {
+        self.esperas.insert(clave.into(), self.ahora_ms + espera_ms);
+    }
+
     /// Como [`Puerto::actuar`], pero tras un rechazo no se reintenta la misma `clave` hasta pasados `espera_ms` de mundo (`None`: se dejó sin intentar). El rechazo es información.
     pub async fn intentar(&mut self, clave: &str, cuerpo: O, espera_ms: i64) -> Result<Option<ResultadoOrden>, Fallo> {
         if self.esperas.get(clave).is_some_and(|&hasta| hasta > self.ahora_ms) {

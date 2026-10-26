@@ -36,7 +36,7 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
     let Some(plaza) = plaza(ctx, casa) else { return Ok(()) };
     let cargos = plaza.cargos.clone().unwrap_or_default();
     if cargos.gobernador_id.as_deref() == Some(ctx.yo) {
-        gobernador(ctx, &plaza, &cargos).await?;
+        gobernador(ctx, d, &plaza, &cargos).await?;
     }
     if cargos.tesorero_id.as_deref() == Some(ctx.yo) {
         tesorero(ctx, &plaza).await?;
@@ -121,26 +121,31 @@ fn tiene(plaza: &pb::Asentamiento, tipo: &str) -> usize {
     plaza.edificios.iter().filter(|e| e.tipo == tipo).count()
 }
 
-async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
+async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
     let id = plaza.id.clone();
     if cargos.tesorero_id.is_none() {
         let o = O::AsignarCargoLocal(pb::OrdenAsignarCargoLocal { asentamiento_id: id.clone(), cargo: "tesorero".into(), heroe_id: ctx.yo.into() });
         ctx.intentar(&format!("tesorero:{id}"), o, ESPERA_OBRA_MS).await?;
     }
     let nivel = plaza.nivel_actual;
-    let mercado_activo = plaza.edificios.iter().any(|e| e.tipo == "mercado" && e.estado == EstadoEdificio::EdificioActivo as i32);
-    // La comida antes que nada: sin las granjas mínimas no se construye otra cosa este turno.
-    let quiere: Vec<&str> = if tiene(plaza, "granja") < GRANJAS_MINIMAS {
-        vec!["granja"]
+    // La comida antes que nada: sin las granjas mínimas no se construye otra cosa este turno. Después, lo que pide la subida siguiente (los que faltan de su lista, o los
+    // distintos que falten hasta su mínimo), el mercado y los edificios militares, la taberna y el palacio; solo lo que el nivel de la plaza ya deja construir.
+    let quiere: Vec<String> = if tiene(plaza, "granja") < GRANJAS_MINIMAS {
+        vec!["granja".into()]
     } else {
-        [("mercado", true), ("barracon", true), ("galeriaDeTiro", true), ("taberna", nivel >= 2 && mercado_activo), ("palacio", nivel >= 2)]
-            .into_iter()
-            .filter(|&(t, cuando)| cuando && tiene(plaza, t) == 0)
-            .map(|(t, _)| t)
-            .collect()
+        let mut q: Vec<String> = Vec::new();
+        if let Some(r) = d.requisitos.get(&(nivel + 1)) {
+            let faltan: Vec<&String> = r.edificios.iter().filter(|t| tiene(plaza, t) == 0).collect();
+            let hechos = r.edificios.len() - faltan.len();
+            let cuantos = r.minimo.map_or(faltan.len(), |m| m.saturating_sub(hechos));
+            q.extend(faltan.into_iter().take(cuantos).cloned());
+        }
+        q.extend(["mercado", "barracon", "galeriaDeTiro", "taberna", "palacio"].into_iter().filter(|t| tiene(plaza, t) == 0).map(String::from));
+        q.retain(|t| d.nivel_para_construir.get(t).copied().unwrap_or(1) <= nivel);
+        q
     };
     for tipo in quiere {
-        let o = O::AnadirEdificioManualmente(pb::OrdenAnadirEdificioManualmente { asentamiento_id: id.clone(), cargo: "gobernador".into(), tipo: tipo.into() });
+        let o = O::AnadirEdificioManualmente(pb::OrdenAnadirEdificioManualmente { asentamiento_id: id.clone(), cargo: "gobernador".into(), tipo: tipo.clone() });
         ctx.intentar(&format!("edificio:{id}:{tipo}"), o, ESPERA_OBRA_MS).await?;
     }
     if plaza.recintos.is_empty() {
@@ -169,6 +174,12 @@ async fn reclutar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
     let mut tropas: Vec<_> = d.tropas.iter().filter(|t| activo(&t.edificio) && t.tecnologia.as_ref().is_none_or(|x| adoptadas.contains(x))).collect();
     tropas.sort_by_key(|t| (std::cmp::Reverse(t.escalon), t.id.clone()));
     let Some(t) = tropas.first() else { return Ok(()) };
+    // Reclutar gasta la población que pide el ascenso (M9): con una escuadra propia ya, no recluta mientras la plaza no tenga los pesants de la subida siguiente.
+    let pesants = plaza.poblacion.as_ref().and_then(|p| p.pesants.as_ref()).map_or(0, |r| r.valor_en_t0);
+    let ya_tiene = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.prestada_por_campamento_id.is_none() && e.cantidad > 0));
+    if ya_tiene && d.requisitos.get(&(plaza.nivel_actual + 1)).is_some_and(|r| pesants < r.pesants) {
+        return Ok(());
+    }
     let o = O::ReclutarTropa(pb::OrdenReclutarTropa { asentamiento_id: plaza.id.clone(), heroe_id: ctx.yo.into(), tropa_id: t.id.clone(), origen: None });
     ctx.intentar(&format!("reclutar:{}", t.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
     Ok(())
@@ -319,6 +330,8 @@ const ESCASEZ: f64 = 0.2;
 const FRACCION_A_VENDER: f64 = 0.25;
 /// El trueque de supervivencia salta cuando lo que queda de un recurso que baja no cubre estas horas (§16).
 const HORAS_DE_RESERVA: i64 = 4;
+/// Lo que pasa entre una orden de mercado y la siguiente del mismo recurso.
+const ESPERA_TRAS_MERCADO_MS: i64 = 6 * 3_600_000;
 
 /// Cuánto hay de un recurso ahora: su ritmo evaluado en `t`, entre su mínimo y su capacidad.
 fn cantidad(e: &pb::Existencia, t: i64) -> i64 {
@@ -413,7 +426,8 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
             continue;
         }
         let ahora = cantidad(e, t);
-        let baja = e.cantidad.as_ref().map_or(0, |r| if r.en_escalones { 0 } else { -r.por_minuto });
+        // La tendencia: en escalones, la del minuto siguiente; si no, la del ritmo.
+        let baja = e.cantidad.as_ref().map_or(0, |r| -r.por_minuto);
         let reserva = baja * 60 * HORAS_DE_RESERVA;
         let (es_compra, n) = if baja > 0 && ahora < reserva {
             (true, (reserva - ahora).min(e.capacidad - ahora))
@@ -431,7 +445,11 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
         }
         let tipo = if es_compra { "compra" } else { "venta" };
         let o = O::ColocarOrdenMercado(pb::OrdenColocarOrdenMercado { asentamiento_id: plaza.id.clone(), tipo: tipo.into(), recurso: recurso.clone(), cantidad: n, precio: None });
-        ctx.intentar(&format!("{tipo}:{}:{recurso}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
+        let clave = format!("{tipo}:{}:{recurso}", plaza.id);
+        // Una orden que caducó sin nadie al otro lado no se repone enseguida: el mercado no tenía con quién.
+        if ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?.is_some_and(|r| r.resultado == pb::Resultado::OrdenAceptada as i32) {
+            ctx.esperar(&clave, ESPERA_TRAS_MERCADO_MS);
+        }
     }
     Ok(())
 }

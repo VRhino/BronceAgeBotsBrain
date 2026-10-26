@@ -19,6 +19,15 @@ pub struct Tropa {
     pub tecnologia: Option<String>,
 }
 
+/// Lo que pide subir a un nivel (`NIVEL_ASENTAMIENTO.requisitos`).
+pub struct Requisito {
+    /// Los pesants que hacen falta, en milésimas.
+    pub pesants: i64,
+    /// Los edificios que cuentan; con `minimo`, basta con tantos distintos de la lista (si no, todos).
+    pub edificios: Vec<String>,
+    pub minimo: Option<usize>,
+}
+
 pub struct Datos {
     /// El coste de la Caravana de Fundación desde un campamento, por recurso.
     pub costo_refundacion: Vec<(String, i64)>,
@@ -32,6 +41,10 @@ pub struct Datos {
     pub anillo: (i64, i64),
     pub separacion_plazas: i64,
     pub exclusion_campamento: i64,
+    /// El nivel de plaza que pide cada edificio para construirlo (`requisitoNivelAsentamientoConstruccion`; sin él, 1).
+    pub nivel_para_construir: HashMap<String, u32>,
+    /// Lo que pide subir a cada nivel.
+    pub requisitos: HashMap<u32, Requisito>,
 }
 
 impl Datos {
@@ -54,6 +67,23 @@ impl Datos {
                 })
             })
             .collect();
+        let eco = &d["Economia_Construccion"];
+        let nivel_para_construir = eco["EDIFICIO_CATALOGO"]
+            .as_object()
+            .ok_or_else(|| falta("EDIFICIO_CATALOGO"))?
+            .iter()
+            .map(|(t, e)| (t.clone(), e["requisitoNivelAsentamientoConstruccion"].as_u64().unwrap_or(1) as u32))
+            .collect();
+        let requisitos = eco["NIVEL_ASENTAMIENTO"]["requisitos"]
+            .as_object()
+            .ok_or_else(|| falta("NIVEL_ASENTAMIENTO"))?
+            .iter()
+            .filter_map(|(n, r)| {
+                let edificios = r["edificios"].as_array()?.iter().filter_map(|e| e.as_str().map(String::from)).collect();
+                let requisito = Requisito { pesants: r["pesants"].as_i64()? * 1000, edificios, minimo: r["edificiosMinimo"].as_u64().map(|m| m as usize) };
+                Some((n.parse().ok()?, requisito))
+            })
+            .collect();
         let anillo = &d["Generacion_Del_Mundo"]["CAMPAMENTOS_BANDIDOS"]["anillo"];
         let territorio = &v["reglas"]["territorio"];
         Ok(Self {
@@ -65,6 +95,8 @@ impl Datos {
             anillo: (mil(&anillo["radioMin"], "anillo")?, mil(&anillo["radioMax"], "anillo")?),
             separacion_plazas: territorio["separacion_plazas"].as_i64().ok_or_else(|| falta("separacion_plazas"))?,
             exclusion_campamento: territorio["exclusion_campamento"].as_i64().ok_or_else(|| falta("exclusion_campamento"))?,
+            nivel_para_construir,
+            requisitos,
         })
     }
 

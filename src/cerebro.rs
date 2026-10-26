@@ -36,7 +36,9 @@ const ESPERA_GRUPO_MS: i64 = 10 * 60_000;
 const VUELTA: u32 = 8;
 /// Lo que vale un bandido apuntado en la pizarra, y lo que espera respuesta a una solicitud de ingreso antes de fundar la suya.
 const VIGENCIA_BANDIDO_MS: i64 = 3 * 3_600_000;
-const ESPERA_SOLICITUD_MS: i64 = 2 * 3_600_000;
+/// ponytail: un día y no 2 h (TypeScript): el Rey bot acepta solo en sus horas de conexión (D55), y con 2 h los tardíos fundaban la suya (30 bots, 19 Facciones en la partida de
+/// 7 días). A calibrar con el batch.
+const ESPERA_SOLICITUD_MS: i64 = 24 * 3_600_000;
 
 /// Lo que un bot recuerda de sí: desechable, se rehace mirando el mundo.
 #[derive(Default)]

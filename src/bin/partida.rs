@@ -59,6 +59,7 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
     let mut recintos: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut tecnologias: BTreeMap<String, usize> = BTreeMap::new();
     let mut residentes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut personalidades: BTreeMap<String, String> = BTreeMap::new();
     for c in todo() {
         match c {
             Cuerpo::Escuadron(e) if e.prestada_por_campamento_id.is_none() => {
@@ -68,6 +69,7 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
             }
             Cuerpo::Faccion(f) => {
                 reputacion.insert(f.id.clone(), f.reputacion.as_ref().map_or(0.0, |r| r.valor_en_t0 as f64 / 1000.0));
+                personalidades.insert(f.id.clone(), format!("{:?}", bronce_age_bots_brain::plaza::Personalidad::de(&f.id)));
             }
             Cuerpo::Asentamiento(p) => {
                 recintos.insert(p.id.clone(), p.recintos.iter().map(|r| r.nivel).collect());
@@ -80,7 +82,7 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
         }
     }
     let tropas: BTreeMap<_, _> = tropas.into_iter().map(|(t, (n, s))| (t, json!({"escuadras": n, "soldados": s}))).collect();
-    json!({ "tropas": tropas, "reputacion": reputacion, "recintos": recintos, "tecnologias_adoptadas": tecnologias, "residentes": residentes })
+    json!({ "tropas": tropas, "personalidades": personalidades, "reputacion": reputacion, "recintos": recintos, "tecnologias_adoptadas": tecnologias, "residentes": residentes })
 }
 
 #[tokio::main]
@@ -166,7 +168,8 @@ async fn main() -> Result<(), String> {
     for (t, v) in m["tropas"].as_object().into_iter().flatten() {
         let _ = writeln!(md, "| {t} | {} | {} |", v["escuadras"], v["soldados"]);
     }
-    let _ = writeln!(md, "\n- Reputación por Facción: {}", m["reputacion"]);
+    let _ = writeln!(md, "\n- Personalidad por Facción: {}", m["personalidades"]);
+    let _ = writeln!(md, "- Reputación por Facción: {}", m["reputacion"]);
     let _ = writeln!(md, "- Recintos por plaza (niveles): {}", m["recintos"]);
     let _ = writeln!(md, "- Tecnologías adoptadas por Facción: {}", m["tecnologias_adoptadas"]);
     let _ = writeln!(md, "- Residentes por plaza: {}", m["residentes"]);

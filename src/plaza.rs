@@ -94,6 +94,63 @@ async fn volver_a_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
     Ok(())
 }
 
+// ───────────────────────────── Personalidad ─────────────────────────────
+
+/// La personalidad de una Facción de bots (§16; pregunta 6 de la fase 7): cambia prioridades, nunca reglas. Sale del id de la Facción, así que la comparten todos sus bots
+/// y no hay que guardarla.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Personalidad {
+    /// Antes funda que conquista: expande en cuanto puede.
+    Expansionista,
+    /// Mercado, caravanas y trueques; sale poco de campaña y con mucho margen.
+    Mercantil,
+    /// Recluta, explora más y sale de campaña con menos margen.
+    Militarista,
+}
+
+impl Personalidad {
+    pub fn de(faccion: &str) -> Self {
+        match crate::azar::hash(faccion) % 3 {
+            0 => Self::Expansionista,
+            1 => Self::Mercantil,
+            _ => Self::Militarista,
+        }
+    }
+
+    /// El margen sobre la defensa vista para salir de campaña. ponytail: pesos a calibrar con el batch.
+    fn margen(self) -> f64 {
+        match self {
+            Self::Expansionista => MARGEN_SOBRE_DEFENSA,
+            Self::Mercantil => 2.0,
+            Self::Militarista => 1.2,
+        }
+    }
+
+    /// Desde qué nivel sale de campaña su plaza.
+    fn nivel_para_campana(self) -> u32 {
+        match self {
+            Self::Mercantil => NIVEL_PARA_CAMPANA + 1,
+            _ => NIVEL_PARA_CAMPANA,
+        }
+    }
+
+    /// Cuántos residentes pide para salir a fundar.
+    fn residentes_para_expandir(self) -> usize {
+        match self {
+            Self::Expansionista => RESIDENTES_PARA_EXPANDIR,
+            _ => RESIDENTES_PARA_EXPANDIR + 1,
+        }
+    }
+
+    /// Cada cuánto sale a una batida su explorador.
+    fn entre_batidas(self) -> i64 {
+        match self {
+            Self::Militarista => ENTRE_BATIDAS_MS / 2,
+            _ => ENTRE_BATIDAS_MS,
+        }
+    }
+}
+
 // ───────────────────────────── Rey ─────────────────────────────
 
 /// Un Gobernador para cada plaza de su Facción que no lo tenga, y las tecnologías que le aparecen.
@@ -127,6 +184,45 @@ async fn rey<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> 
     for t in por_adoptar {
         let o = O::AdoptarTecnologia(pb::OrdenAdoptarTecnologia { faccion_id: f.clone(), tecnologia_id: t.clone() });
         ctx.intentar(&format!("tecnologia:{t}"), o, ESPERA_TRAS_RECHAZO_MS).await?;
+    }
+    diplomacia(ctx, &f).await
+}
+
+/// La diplomacia mínima del Rey bot (pregunta 6 de la fase 7): acepta la alianza que le proponen (salvo un militarista que tenga más plazas que quien la propone), no
+/// entrega su Facción (rechaza vasallajes, anexiones y fusiones, como el TypeScript) y pide la paz en sus guerras cuando pierde una plaza o cuando se la piden a él.
+/// El resto de la diplomacia queda para `Ideas a diseñar.md`.
+async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: &str) -> Result<(), Fallo> {
+    let a = ctx.puerto.observar();
+    let plazas = |x: &str| entidades(a).filter(|c| matches!(c, Cuerpo::Asentamiento(p) if p.faccion_id == x)).count();
+    let mias = plazas(f);
+    let militarista = Personalidad::de(f) == Personalidad::Militarista;
+    let mut respuestas: Vec<(String, O)> = Vec::new();
+    for c in entidades(a) {
+        let Cuerpo::Propuesta(p) = c else { continue };
+        let o = match &p.clase {
+            Some(pb::propuesta::Clase::Relacion(r)) if r.faccion_b_id == f => {
+                let aceptar = r.tipo == pb::TipoRelacion::RelacionAlianza as i32 && !(militarista && mias > plazas(&r.faccion_a_id));
+                O::ResponderRelacion(pb::OrdenResponderRelacion { propuesta_id: p.id.clone(), aceptar })
+            }
+            Some(pb::propuesta::Clase::Anexion(x)) if x.absorbida_id == f => O::ResponderAnexion(pb::OrdenResponderAnexion { propuesta_id: p.id.clone(), aceptar: false }),
+            Some(pb::propuesta::Clase::Fusion(x)) if x.faccion_b_id == f => O::ResponderFusion(pb::OrdenResponderFusion { propuesta_id: p.id.clone(), aceptar: false }),
+            _ => continue,
+        };
+        respuestas.push((format!("propuesta:{}", p.id), o));
+    }
+    // La paz: en cada guerra activa, si perdió una plaza desde la última vez o si el otro ya la propuso (proponerla también es aceptarla).
+    let antes = ctx.con_pizarra(|p| p.plazas_propias.replace(mias));
+    let perdio = antes.is_some_and(|n| mias < n);
+    for c in entidades(a) {
+        let Cuerpo::Relacion(r) = c else { continue };
+        let guerra = r.tipo == pb::TipoRelacion::RelacionGuerra as i32 && r.estado == pb::EstadoRelacion::RelacionActiva as i32 && (r.faccion_a_id == f || r.faccion_b_id == f);
+        let se_la_piden = r.paz_propuesta_por.as_deref().is_some_and(|x| x != f);
+        if guerra && (perdio || se_la_piden) && r.paz_propuesta_por.as_deref() != Some(f) {
+            respuestas.push((format!("paz:{}", r.id), O::ProponerPaz(pb::OrdenProponerPaz { relacion_id: r.id.clone(), faccion_id: f.into() })));
+        }
+    }
+    for (clave, o) in respuestas {
+        ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?;
     }
     Ok(())
 }
@@ -327,7 +423,16 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     if con_cargo {
         return Ok(());
     }
-    if unirse_a_la_campana(ctx, plaza).await? || fundar_desde_casa(ctx, d, plaza).await? || cazar(ctx, d, plaza).await? || explorar(ctx, plaza).await? || campana(ctx, d, plaza).await? {
+    if unirse_a_la_campana(ctx, plaza).await? {
+        return Ok(());
+    }
+    // La personalidad decide qué mira antes: fundar, cazar, explorar o salir de campaña.
+    let sale = match Personalidad::de(&plaza.faccion_id) {
+        Personalidad::Expansionista => fundar_desde_casa(ctx, d, plaza).await? || cazar(ctx, d, plaza).await? || explorar(ctx, plaza).await? || campana(ctx, d, plaza).await?,
+        Personalidad::Mercantil => cazar(ctx, d, plaza).await? || fundar_desde_casa(ctx, d, plaza).await? || explorar(ctx, plaza).await? || campana(ctx, d, plaza).await?,
+        Personalidad::Militarista => cazar(ctx, d, plaza).await? || explorar(ctx, plaza).await? || campana(ctx, d, plaza).await? || fundar_desde_casa(ctx, d, plaza).await?,
+    };
+    if sale {
         return Ok(());
     }
     repartirse(ctx, plaza).await
@@ -340,7 +445,7 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
     let paga = d.costo_caravana_fundacion.iter().all(|(r, n)| plaza.almacen.get(r).is_some_and(|e| cantidad(e, t) >= *n));
     let ya = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.faccion_id.as_deref() == Some(plaza.faccion_id.as_str())));
     let escuadras = libres(ctx);
-    if plaza.nivel_actual < 2 || plaza.casas_compradas.len() < RESIDENTES_PARA_EXPANDIR || !paga || ya || escuadras.is_empty() {
+    if plaza.nivel_actual < 2 || plaza.casas_compradas.len() < Personalidad::de(&plaza.faccion_id).residentes_para_expandir() || !paga || ya || escuadras.is_empty() {
         return Ok(false);
     }
     if vetado(ctx, "fundar") {
@@ -429,7 +534,8 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     let objetivo = siguiente_a_explorar(ctx, &f, &casa);
     // Sin plaza ajena conocida, una batida al día para encontrarlas (la memoria de la Facción guarda lo que ve).
     let t = ctx.ahora_ms;
-    let toca_batida = ctx.con_pizarra(|p| p.batida_en.is_none_or(|en| t - en > ENTRE_BATIDAS_MS));
+    let entre = Personalidad::de(&f).entre_batidas();
+    let toca_batida = ctx.con_pizarra(|p| p.batida_en.is_none_or(|en| t - en > entre));
     if objetivo.is_none() && !toca_batida {
         return Ok(false);
     }
@@ -481,7 +587,8 @@ fn siguiente_a_explorar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, des
 async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
     let ya = ctx.con_pizarra(|p| p.campanas.get(&plaza.id).is_some_and(|(_, _, _, hasta)| *hasta > t));
-    if plaza.nivel_actual < NIVEL_PARA_CAMPANA || plaza.casas_compradas.len() < 2 || ya {
+    let personalidad = Personalidad::de(&plaza.faccion_id);
+    if plaza.nivel_actual < personalidad.nivel_para_campana() || plaza.casas_compradas.len() < 2 || ya {
         return Ok(false);
     }
     let escuadras = libres(ctx);
@@ -499,7 +606,7 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         .filter(|(id, f, _)| plazas_de(f) > 1 && !aliada(ctx, &mia, f) && !protegida(id) && !vetado(ctx, &format!("atacar:{id}")))
         .filter(|(id, _, _)| {
             ctx.con_pizarra(|p| {
-                p.defensas.get(id).is_some_and(|&(defensa, heroes, visto)| t - visto <= VIGENCIA_INSPECCION_MS && poder as f64 > defensa as f64 * MARGEN_SOBRE_DEFENSA * (1 + heroes) as f64)
+                p.defensas.get(id).is_some_and(|&(defensa, heroes, visto)| t - visto <= VIGENCIA_INSPECCION_MS && poder as f64 > defensa as f64 * personalidad.margen() * (1 + heroes) as f64)
             })
         })
         .min_by_key(|(id, _, p)| (distancia(p, &casa), id.clone()))
@@ -923,6 +1030,16 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn las_tres_personalidades_salen_y_no_cambian() {
+        let todas: Vec<Personalidad> = (1..=9).map(|i| Personalidad::de(&format!("f-{i}"))).collect();
+        assert_eq!(todas, (1..=9).map(|i| Personalidad::de(&format!("f-{i}"))).collect::<Vec<_>>());
+        for p in [Personalidad::Expansionista, Personalidad::Mercantil, Personalidad::Militarista] {
+            assert!(todas.contains(&p), "{p:?} no sale en f-1..f-9: {todas:?}");
+        }
+        assert!(Personalidad::Militarista.margen() < Personalidad::Expansionista.margen() && Personalidad::Expansionista.margen() < Personalidad::Mercantil.margen());
+    }
 
     #[test]
     fn la_cantidad_sigue_su_ritmo_entre_minimo_y_capacidad() {

@@ -612,7 +612,9 @@ async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
             _ => None,
         })
         .collect();
-    Ok((0..64).map(|_| punto_en_anillo(ctx, centro, radios)).find(|p| mapa.fundable(p, &plazas, d.separacion_plazas, d.exclusion_campamento)))
+    // Mejor un sitio verde (bosque y piedra: sin bosque la plaza no paga el mantenimiento y cae en ruinas); si no aparece, uno que solo sea fundable.
+    let candidatos: Vec<Punto> = (0..128).map(|_| punto_en_anillo(ctx, centro, radios)).filter(|p| mapa.fundable(p, &plazas, d.separacion_plazas, d.exclusion_campamento)).collect();
+    Ok(candidatos.iter().find(|p| mapa.viable(p, d.radio_inicial, d.techo_nivel_1)).or(candidatos.first()).cloned())
 }
 
 /// Un punto al azar a entre `min` y `max` de `centro`.

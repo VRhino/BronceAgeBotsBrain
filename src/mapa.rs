@@ -25,6 +25,9 @@ pub struct Mapa {
     transitable: Vec<u8>,
     /// Los campamentos de mercenarios: no se funda cerca de ellos.
     pub campamentos: Vec<Punto>,
+    /// Los centros de las parcelas de bosque (la madera del mantenimiento) y los yacimientos de piedra.
+    parcelas: Vec<Punto>,
+    piedras: Vec<Punto>,
 }
 
 impl Mapa {
@@ -39,6 +42,8 @@ impl Mapa {
             terreno,
             transitable,
             campamentos: a.campamentos.iter().filter_map(|c| c.posicion.clone()).collect(),
+            parcelas: a.parcelas.iter().filter_map(|x| x.centro.clone()).collect(),
+            piedras: a.nodos.iter().filter(|n| n.tipo == "piedra").filter_map(|n| n.posicion.clone()).collect(),
         })
     }
 
@@ -68,6 +73,16 @@ impl Mapa {
     }
 }
 
+impl Mapa {
+    /// El aviso de viabilidad del motor (`territorio::viabilidad` y la plaza «condenada» de `Economia_Construccion` §5), con lo que dice el mapa público: verde si nace con
+    /// bosque y piedra en su zona (`radio_inicial`) y tiene bosque en la del techo del nivel 1 (`techo`), del que sale la madera del mantenimiento. ponytail: no sabe qué parcelas
+    /// ya explota otra plaza (el aviso no viaja por el contrato); las que estén lejos de las plazas que conoce cuentan como libres.
+    pub fn viable(&self, p: &Punto, radio_inicial: i64, techo: i64) -> bool {
+        let cerca = |q: &Punto, r: i64| ((p.x - q.x) as f64).hypot((p.y - q.y) as f64) <= r as f64;
+        self.parcelas.iter().any(|q| cerca(q, radio_inicial)) && self.piedras.iter().any(|q| cerca(q, radio_inicial)) && self.parcelas.iter().filter(|q| cerca(q, techo)).count() >= 2
+    }
+}
+
 /// El mapa del mundo de `puerto`: se baja la primera vez y se guarda por hash.
 pub async fn de(puerto: &Puerto) -> Result<Arc<Mapa>, Fallo> {
     static MAPAS: Mutex<Option<HashMap<String, Arc<Mapa>>>> = Mutex::new(None);
@@ -79,4 +94,18 @@ pub async fn de(puerto: &Puerto) -> Result<Arc<Mapa>, Fallo> {
     let m = Arc::new(Mapa::desde_bytes(&acceso::get(puerto.servidor(), &info.url_artefacto).await?)?);
     MAPAS.lock().unwrap().get_or_insert_with(HashMap::new).insert(info.hash, m.clone());
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verde_con_bosque_y_piedra_en_la_zona() {
+        let p = |x, y| Punto { x, y };
+        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], campamentos: vec![], parcelas: vec![p(3_000, 0), p(0, 9_000)], piedras: vec![p(0, 5_000)] };
+        assert!(m.viable(&p(0, 0), 6_000, 10_000));
+        assert!(!m.viable(&p(0, 0), 4_000, 10_000), "sin piedra en la zona con la que nace");
+        assert!(!m.viable(&p(0, 0), 6_000, 8_000), "con un solo bosque al alcance del techo del nivel 1");
+    }
 }

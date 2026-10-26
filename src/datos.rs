@@ -41,6 +41,9 @@ pub struct Datos {
     pub anillo: (i64, i64),
     pub separacion_plazas: i64,
     pub exclusion_campamento: i64,
+    /// La zona con la que nace una plaza y la que alcanza en el nivel 1.
+    pub radio_inicial: i64,
+    pub techo_nivel_1: i64,
     /// El nivel de plaza que pide cada edificio para construirlo (`requisitoNivelAsentamientoConstruccion`; sin él, 1).
     pub nivel_para_construir: HashMap<String, u32>,
     /// Lo que pide subir a cada nivel.
@@ -95,6 +98,8 @@ impl Datos {
             anillo: (mil(&anillo["radioMin"], "anillo")?, mil(&anillo["radioMax"], "anillo")?),
             separacion_plazas: territorio["separacion_plazas"].as_i64().ok_or_else(|| falta("separacion_plazas"))?,
             exclusion_campamento: territorio["exclusion_campamento"].as_i64().ok_or_else(|| falta("exclusion_campamento"))?,
+            radio_inicial: territorio["radio_inicial"].as_i64().ok_or_else(|| falta("radio_inicial"))?,
+            techo_nivel_1: territorio["techos"][0].as_i64().ok_or_else(|| falta("techos"))?,
             nivel_para_construir,
             requisitos,
         })

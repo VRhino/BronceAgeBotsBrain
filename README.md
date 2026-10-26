@@ -12,7 +12,7 @@ Prueba contra el servidor real (se omite si falta el binario o el artefacto de m
 
 ```sh
 cargo build --release -p servicio --manifest-path ../BronzeAgeFase0/Cargo.toml --target-dir target/motor
-BRONZEAGE_MUNDO=<carpeta con mundo-*.bin> cargo test
+cargo test
 ```
 
 ## El runner (7D)
@@ -22,3 +22,7 @@ BRONZEAGE_MUNDO=<carpeta con mundo-*.bin> cargo test
 ## Los cerebros (7E)
 
 `src/cerebro.rs`: hoy el bot **sin plaza**. Forma su Facción según su perfil (el Rey acepta toda solicitud), pide la leva, explora el anillo, caza en grupo lo que pueden vencer los que están listos, junta el fondo, compra la Caravana de Fundación, funda en un sitio que el mapa da por bueno y los suyos se mudan a la plaza nueva. Las cifras salen de `GET /v1/datos` del motor (`src/datos.rs`) y el terreno del artefacto de mundo (`src/mapa.rs`); ninguna va copiada. Prueba a mano: `BOTS_FACTOR=360 BOTS_TRAZA=1 cargo test --test cerebro -- --ignored --nocapture` (seis horas de mundo).
+
+## El batch «partida» (7F)
+
+`cargo run --release --bin partida`: arranca el servidor con una partida nueva, lo acelera con la cuenta de administración (solo eso: los bots juegan como jugadores, sin andamiaje) y deja jugar a `BOTS_TOTAL` bots `PARTIDA_DIAS` días de mundo a ×`PARTIDA_FACTOR`. Escribe `partidas/partida-<semilla>.md` y `.json`: una fila por día con lo que ve `ADMIN` (Facciones, plazas y niveles, héroes con plaza, escuadras, batallas, caravanas), las órdenes de los bots por resultado y los hechos.

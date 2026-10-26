@@ -48,14 +48,11 @@ pub(crate) async fn get(dir: &str, ruta: &str) -> Result<Vec<u8>, Fallo> {
     Ok(r.split_off(fin + 4))
 }
 
-/// `POST /v1/registro`. Con el código de bots la cuenta nace de bot. Un nick ya dado es `Fallo::Acceso{409, nick_repetido}`.
+/// `POST /v1/registro`. Con el código de bots la cuenta nace de bot (sin él, una cuenta de bot no abre `CLIENTE_BOT`: `rol_no_permitido`). Un nick ya dado es `Fallo::Acceso{409, nick_repetido}`.
 pub async fn registrar(dir: &str, c: &Credenciales, codigo: &str) -> Result<(), Fallo> {
     let (estado, r) = post(dir, "/v1/registro", json!({ "nick": c.nick, "clave": c.clave, "codigo": codigo })).await?;
     if estado != 201 {
         return Err(rechazo(estado, &r));
-    }
-    if r["bot"].as_bool() != Some(true) {
-        return Err(Fallo::Acceso { estado, codigo: "no_es_bot".into() });
     }
     Ok(())
 }

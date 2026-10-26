@@ -6,7 +6,7 @@
 //! solo lo que falta. Una orden cortada se reenvía con el mismo `peticion_id`: si ya se aplicó, vuelve `ORDEN_DUPLICADA` y no se aplica dos veces.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -28,6 +28,14 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const INTENTOS: u32 = 6;
 /// Lo que se espera la respuesta de una orden o de la `VISTA` antes de darla por cortada.
 const SIN_RESPUESTA: Duration = Duration::from_secs(30);
+
+/// Cuántas órdenes dio el proceso, por orden y resultado (o código de rechazo).
+static ORDENES: std::sync::Mutex<Option<BTreeMap<(String, String), u64>>> = std::sync::Mutex::new(None);
+
+/// Las órdenes que dieron todos los puertos del proceso hasta ahora, por orden y resultado.
+pub fn ordenes_dadas() -> BTreeMap<(String, String), u64> {
+    ORDENES.lock().unwrap().clone().unwrap_or_default()
+}
 
 /// `BOTS_TRAZA=1`: cada orden y su resultado, por la salida de errores.
 fn traza() -> bool {
@@ -127,11 +135,16 @@ impl Puerto {
             }
             r => r,
         };
+        let que = format!("{:?}", o.cuerpo.as_ref().unwrap());
+        let que = que.split('(').next().unwrap_or(&que).to_string();
+        let como = match &r {
+            Ok(r) => r.rechazo.as_ref().map_or_else(|| format!("{:?}", Resultado::try_from(r.resultado).unwrap_or_default()), |x| x.codigo.clone()),
+            Err(f) => format!("{f:?}"),
+        };
         if traza() {
-            let que = format!("{:?}", o.cuerpo.as_ref().unwrap());
-            let como = r.as_ref().map(|r| r.rechazo.as_ref().map_or_else(|| format!("{:?}", Resultado::try_from(r.resultado).unwrap_or_default()), |x| x.codigo.clone()));
-            eprintln!("{} {} → {como:?}", self.credenciales.nick, que.split('(').next().unwrap_or(&que));
+            eprintln!("{} {que} → {como}", self.credenciales.nick);
         }
+        *ORDENES.lock().unwrap().get_or_insert_with(BTreeMap::new).entry((que, como)).or_default() += 1;
         r
     }
 

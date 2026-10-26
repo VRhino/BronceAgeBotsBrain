@@ -1,0 +1,141 @@
+//! El batch «partida» (7F): una partida nueva contra el servidor real con el reloj acelerado, con todos los cerebros y sin andamiaje. Arranca el servidor con una carpeta de datos
+//! nueva, lo acelera con la cuenta de administración (lo único que hace la administración: los bots juegan como jugadores), deja jugar a los bots `PARTIDA_DIAS` días de mundo
+//! y escribe el informe: una fila por día con lo que ve `ADMIN` y, al final, las órdenes de los bots por resultado.
+//!
+//! Por entorno: `BRONZEAGE_SERVIDOR_BIN` (`target/motor/release/bronzeage-servidor`), `BRONZEAGE_MUNDO` (`../BronzeAgeFase0/generador/salida/mundo`), `PARTIDA_DIAS` (3),
+//! `PARTIDA_FACTOR` (1440: un día de mundo por minuto), `BOTS_TOTAL` (30), `BOTS_DIAS_LLEGADA` (1), `BOTS_SEMILLA` (1), `PARTIDA_SALIDA` (`partidas`).
+
+use std::{collections::BTreeMap, fmt::Write as _, process::Stdio, time::Duration};
+
+use bronce_age_bots_brain::{acceso, cerebro::Bot, puerto, runner::Config, Credenciales, Proceso, Puerto};
+use contrato::v1::{entidad::Cuerpo, orden::Cuerpo as O, OrdenControlarReloj, TipoCliente};
+use serde_json::json;
+
+fn var(k: &str, d: &str) -> String {
+    std::env::var(k).unwrap_or_else(|_| d.into())
+}
+
+fn num(k: &str, d: &str) -> Result<f64, String> {
+    var(k, d).parse().map_err(|e| format!("{k}: {e}"))
+}
+
+/// Lo que ve `ADMIN` en un momento: una fila del informe.
+fn foto(admin: &Puerto, dia: u32) -> serde_json::Value {
+    let todo = || admin.observar().ambitos.get("ADMIN:").into_iter().flat_map(|a| a.entidades.values());
+    let mut niveles: BTreeMap<u32, u32> = BTreeMap::new();
+    let (mut facciones, mut plazas, mut heroes, mut con_plaza, mut escuadras, mut soldados, mut batallas, mut caravanas) = (0, 0, 0, 0, 0, 0u64, 0, 0);
+    for c in todo() {
+        match c {
+            Cuerpo::Faccion(_) => facciones += 1,
+            Cuerpo::Asentamiento(p) => {
+                plazas += 1;
+                *niveles.entry(p.nivel_actual).or_default() += 1;
+            }
+            Cuerpo::Heroe(h) => {
+                heroes += 1;
+                con_plaza += h.residencia_id.as_deref().is_some_and(|r| r.starts_with("as-")) as u32;
+            }
+            Cuerpo::Escuadron(e) if e.prestada_por_campamento_id.is_none() => {
+                escuadras += 1;
+                soldados += e.cantidad as u64;
+            }
+            Cuerpo::Batalla(_) => batallas += 1,
+            Cuerpo::Caravana(_) => caravanas += 1,
+            _ => {}
+        }
+    }
+    json!({
+        "dia": dia, "facciones": facciones, "plazas": plazas, "niveles": niveles, "heroes": heroes, "heroes_con_plaza": con_plaza,
+        "escuadras": escuadras, "soldados": soldados, "batallas": batallas, "caravanas": caravanas,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    let dias = num("PARTIDA_DIAS", "3")? as u32;
+    let factor = num("PARTIDA_FACTOR", "1440")? as i64;
+    let semilla = num("BOTS_SEMILLA", "1")? as u64;
+    let salida = std::path::PathBuf::from(var("PARTIDA_SALIDA", "partidas"));
+    std::fs::create_dir_all(&salida).map_err(|e| e.to_string())?;
+    let datos = salida.join(format!("datos-{semilla}"));
+    let _ = std::fs::remove_dir_all(&datos);
+
+    // El servidor, con una partida nueva.
+    let dir = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.to_string();
+    let bin = var("BRONZEAGE_SERVIDOR_BIN", &format!("target/motor/release/bronzeage-servidor{}", std::env::consts::EXE_SUFFIX));
+    let mut servidor = tokio::process::Command::new(&bin)
+        .env("BRONZEAGE_DIRECCION", &dir)
+        .env("BRONZEAGE_MUNDO", var("BRONZEAGE_MUNDO", "../BronzeAgeFase0/generador/salida/mundo"))
+        .env("BRONZEAGE_DATOS", &datos)
+        .env("BRONZEAGE_SEMILLA", semilla.to_string())
+        .env("CODIGO_REGISTRO_BOTS", "bots")
+        .env("ADMINISTRADORES", "admin")
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    while tokio::net::TcpStream::connect(&dir).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // La administración: solo acelera el reloj y mira.
+    let c = Credenciales { nick: "admin".into(), clave: "clave de admin".into() };
+    acceso::registrar(&dir, &c, "").await.map_err(|f| format!("{f:?}"))?;
+    let mut admin = Puerto::entrar_como(&dir, c, TipoCliente::ClienteAdminWeb).await.map_err(|f| format!("{f:?}"))?;
+    admin
+        .actuar(O::ControlarReloj(OrdenControlarReloj { accion: "fijar_factor".into(), factor_milesimas: Some(factor * 1000), hasta_ms: None }))
+        .await
+        .map_err(|f| format!("{f:?}"))?;
+
+    let cfg = Config {
+        servidor: dir.clone(),
+        codigo_bots: "bots".into(),
+        registro: salida.join(format!("registro-{semilla}.json")),
+        total: num("BOTS_TOTAL", "30")? as u32,
+        dias_llegada: num("BOTS_DIAS_LLEGADA", "1")?,
+        semilla,
+        cada_ms: 300_000,
+        siempre: false,
+    };
+    let _ = std::fs::remove_file(&cfg.registro);
+    let p = Proceso::arrancar(cfg, Bot).await.map_err(|f| format!("{f:?}"))?;
+
+    let inicio = admin.mundo_ms();
+    let mut filas = vec![foto(&admin, 0)];
+    let mut hechos: BTreeMap<String, u64> = BTreeMap::new();
+    for dia in 1..=dias {
+        while admin.mundo_ms() < inicio + dia as i64 * 86_400_000 {
+            admin.atender(Duration::from_secs(1)).await.map_err(|f| format!("{f:?}"))?;
+            for (_, h) in admin.hechos() {
+                *hechos.entry(h.codigo).or_default() += 1;
+            }
+        }
+        let f = foto(&admin, dia);
+        eprintln!("partida: {f}");
+        filas.push(f);
+    }
+    p.parar().await.map_err(|f| format!("{f:?}"))?;
+    admin.cerrar().await;
+    let _ = servidor.kill().await;
+
+    // El informe.
+    let ordenes: Vec<_> = puerto::ordenes_dadas().into_iter().filter(|((_, como), _)| !como.is_empty()).map(|((que, como), n)| json!({"orden": que, "resultado": como, "veces": n})).collect();
+    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes });
+    let base = salida.join(format!("partida-{semilla}"));
+    std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&informe).unwrap()).map_err(|e| e.to_string())?;
+    let mut md = format!("# Partida con bots (semilla {semilla}, {dias} días a ×{factor})\n\n| Día | Facciones | Plazas | Niveles | Héroes (con plaza) | Escuadras (soldados) | Batallas | Caravanas |\n|---|---|---|---|---|---|---|---|\n");
+    for f in &informe["filas"].as_array().unwrap().clone() {
+        let _ = writeln!(md, "| {} | {} | {} | {} | {} ({}) | {} ({}) | {} | {} |", f["dia"], f["facciones"], f["plazas"], f["niveles"], f["heroes"], f["heroes_con_plaza"], f["escuadras"], f["soldados"], f["batallas"], f["caravanas"]);
+    }
+    md.push_str("\n## Órdenes de los bots\n\n| Orden | Resultado | Veces |\n|---|---|---|\n");
+    for ((que, como), n) in puerto::ordenes_dadas() {
+        let _ = writeln!(md, "| {que} | {como} | {n} |");
+    }
+    md.push_str("\n## Hechos\n\n| Hecho | Veces |\n|---|---|\n");
+    for (h, n) in &hechos {
+        let _ = writeln!(md, "| {h} | {n} |");
+    }
+    std::fs::write(base.with_extension("md"), md).map_err(|e| e.to_string())?;
+    println!("informe en {}", base.with_extension("md").display());
+    Ok(())
+}

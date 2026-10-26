@@ -1,0 +1,375 @@
+//! El canal de control del servicio de bots, para la consola de administración: el mismo protocolo que el servicio TypeScript (`src/bots/control/contrato.ts`).
+//! WebSocket en `/control`, JSON por mensaje de texto; la primera acción tiene que ser `autenticar` con el token compartido (en 5 s, o se cierra). `GET /salud` responde `{fase}`.
+//! El servicio arranca y para un [`Proceso`] por partida, con su registro en `bots-<partida>.json`.
+
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{broadcast, Mutex},
+};
+use tokio_tungstenite::tungstenite::{
+    handshake::server::{ErrorResponse, Request, Response},
+    http, Message,
+};
+
+use crate::{
+    cerebro::Bot,
+    llegadas::{self, TipoPerfil},
+    puerto,
+    runner::{Config, Control, Modo},
+    Proceso,
+};
+
+/// Lo que el servicio sabe de su entorno.
+pub struct Ajustes {
+    pub token: String,
+    /// `CODIGO_REGISTRO_BOTS` del entorno; si está, el panel no lo manda.
+    pub codigo_bots: String,
+    /// Dónde guarda los registros de cada partida.
+    pub registros: PathBuf,
+    /// Cada cuánto piensa un bot, en ms de mundo (el `cadaMs` del panel no lo cambia: allí es el ritmo de una vuelta, aquí no hay vueltas).
+    pub cada_ms: i64,
+    /// Los valores que se proponen al configurar.
+    pub por_defecto: Value,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ConfigBots {
+    servidor: String,
+    partida: String,
+    #[serde(default)]
+    codigo_registro_bots: Option<String>,
+    total: u32,
+    dias_llegada: f64,
+    semilla: u64,
+    cada_ms: i64,
+    horario: String,
+}
+
+#[derive(Default)]
+struct Interno {
+    fase: &'static str,
+    iniciado_en: Option<i64>,
+    config: Option<ConfigBots>,
+    error: Option<String>,
+    proceso: Option<Proceso>,
+    control: Arc<Control>,
+}
+
+pub struct Servicio {
+    ajustes: Ajustes,
+    interno: Mutex<Interno>,
+    /// Lo último que pasó, para el `historial` al conectar.
+    acciones: std::sync::Mutex<VecDeque<Value>>,
+    registros: std::sync::Mutex<VecDeque<Value>>,
+    avisos: broadcast::Sender<Value>,
+}
+
+const HISTORIAL: usize = 100;
+
+fn ahora() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Servicio {
+    pub fn new(ajustes: Ajustes) -> Arc<Self> {
+        let s = Arc::new(Self {
+            ajustes,
+            interno: Mutex::new(Interno { fase: "inactivo", ..Default::default() }),
+            acciones: Default::default(),
+            registros: Default::default(),
+            avisos: broadcast::channel(64).0,
+        });
+        // Guarda las acciones de los bots para el historial y la última de cada uno.
+        let yo = s.clone();
+        let mut rx = puerto::acciones().subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(a) => {
+                        let mut h = yo.acciones.lock().unwrap();
+                        h.push_back(a);
+                        if h.len() > HISTORIAL {
+                            h.pop_front();
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        s
+    }
+
+    fn registrar(&self, nivel: &str, texto: String) {
+        eprintln!("bots: {texto}");
+        let r = json!({"nivel": nivel, "texto": texto, "en": ahora()});
+        let mut h = self.registros.lock().unwrap();
+        h.push_back(r.clone());
+        if h.len() > HISTORIAL {
+            h.pop_front();
+        }
+        let _ = self.avisos.send(json!({"tipo": "registro", "nivel": r["nivel"], "texto": r["texto"], "en": r["en"]}));
+    }
+
+    /// Escucha en `dir` hasta que se cae el proceso.
+    pub async fn escuchar(self: Arc<Self>, dir: &str) -> std::io::Result<()> {
+        let l = TcpListener::bind(dir).await?;
+        loop {
+            let (s, _) = l.accept().await?;
+            tokio::spawn(self.clone().atender(s));
+        }
+    }
+
+    async fn atender(self: Arc<Self>, mut s: TcpStream) {
+        let mut ojeo = [0u8; 11];
+        if s.peek(&mut ojeo).await.is_ok() && ojeo.starts_with(b"GET /salud") {
+            let mut basura = [0u8; 2048];
+            let _ = s.read(&mut basura).await;
+            let cuerpo = json!({"fase": self.interno.lock().await.fase}).to_string();
+            let r = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{cuerpo}", cuerpo.len());
+            let _ = s.write_all(r.as_bytes()).await;
+            return;
+        }
+        let solo_control = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            if req.uri().path() == "/control" {
+                Ok(resp)
+            } else {
+                Err(http::Response::builder().status(404).body(None).unwrap())
+            }
+        };
+        let Ok(ws) = tokio_tungstenite::accept_hdr_async(s, solo_control).await else { return };
+        let (mut tx, mut rx) = ws.split();
+        let enviar = |v: Value| Message::Text(v.to_string().into());
+        // Autenticarse primero, en 5 s.
+        let primero = tokio::time::timeout(Duration::from_secs(5), rx.next()).await;
+        let Ok(Some(Ok(Message::Text(t)))) = primero else { return };
+        let v: Value = serde_json::from_str(&t).unwrap_or_default();
+        let id = v["id"].clone();
+        if v["accion"] != "autenticar" || self.ajustes.token.is_empty() || v["token"].as_str() != Some(self.ajustes.token.as_str()) {
+            let _ = tx.send(enviar(json!({"tipo": "respuesta", "id": id, "ok": false, "error": "no autorizado"}))).await;
+            return;
+        }
+        let mut acciones = puerto::acciones().subscribe();
+        let mut avisos = self.avisos.subscribe();
+        let historial = json!({"tipo": "historial", "acciones": Vec::from(self.acciones.lock().unwrap().clone()), "registros": Vec::from(self.registros.lock().unwrap().clone())});
+        for m in [json!({"tipo": "respuesta", "id": id, "ok": true}), historial, json!({"tipo": "estado", "estado": self.estado().await})] {
+            if tx.send(enviar(m)).await.is_err() {
+                return;
+            }
+        }
+        let mut cada = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            let m = tokio::select! {
+                m = rx.next() => match m {
+                    Some(Ok(Message::Text(t))) => {
+                        let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                        let r = match self.clone().comando(&v).await {
+                            Ok(datos) => json!({"tipo": "respuesta", "id": v["id"], "ok": true, "datos": datos}),
+                            Err(e) => json!({"tipo": "respuesta", "id": v["id"], "ok": false, "error": e}),
+                        };
+                        if tx.send(enviar(r)).await.is_err() {
+                            return;
+                        }
+                        json!({"tipo": "estado", "estado": self.estado().await})
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    _ => return,
+                },
+                a = acciones.recv() => match a {
+                    Ok(a) => json!({"tipo": "accion", "accion": a}),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                },
+                a = avisos.recv() => match a {
+                    Ok(a) => a,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                },
+                _ = cada.tick() => json!({"tipo": "estado", "estado": self.estado().await}),
+            };
+            if tx.send(enviar(m)).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn ruta_registro(&self, partida: &str) -> PathBuf {
+        let limpia: String = partida.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        self.ajustes.registros.join(format!("bots-{limpia}.json"))
+    }
+
+    async fn comando(self: Arc<Self>, v: &Value) -> Result<Value, String> {
+        let mut i = self.interno.lock().await;
+        let heroe = || v["heroeId"].as_str().map(String::from).ok_or("falta heroeId");
+        let en_marcha = |i: &Interno| if i.proceso.is_some() { Ok(()) } else { Err("el servicio no está corriendo".to_string()) };
+        match v["accion"].as_str().unwrap_or_default() {
+            "iniciar" => {
+                if !matches!(i.fase, "inactivo" | "error") {
+                    return Err(format!("ya está {}", i.fase));
+                }
+                let c: ConfigBots = serde_json::from_value(v["config"].clone()).map_err(|e| format!("config: {e}"))?;
+                let codigo = c.codigo_registro_bots.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| self.ajustes.codigo_bots.clone());
+                let cfg = Config {
+                    servidor: c.servidor.trim_start_matches("http://").trim_start_matches("ws://").trim_end_matches('/').trim_end_matches("/v1").into(),
+                    codigo_bots: codigo,
+                    registro: self.ruta_registro(&c.partida),
+                    total: c.total,
+                    dias_llegada: c.dias_llegada,
+                    semilla: c.semilla,
+                    cada_ms: self.ajustes.cada_ms,
+                    siempre: c.horario == "siempre",
+                };
+                let control = Arc::new(Control::default());
+                (i.fase, i.error, i.config, i.control) = ("arrancando", None, Some(c), control.clone());
+                drop(i);
+                let yo = self.clone();
+                tokio::spawn(async move {
+                    let r = Proceso::arrancar_con(cfg, Bot, control).await;
+                    let mut i = yo.interno.lock().await;
+                    match r {
+                        Ok(p) => {
+                            (i.fase, i.iniciado_en, i.proceso) = ("corriendo", Some(ahora()), Some(p));
+                            drop(i);
+                            yo.registrar("info", "bots en marcha".into());
+                        }
+                        Err(f) => {
+                            (i.fase, i.error) = ("error", Some(format!("{f:?}")));
+                            drop(i);
+                            yo.registrar("error", format!("al arrancar: {f:?}"));
+                        }
+                    }
+                });
+                Ok(Value::Null)
+            }
+            "pausar" | "reanudar" => {
+                en_marcha(&i)?;
+                let pausar = v["accion"] == "pausar";
+                i.control.pausado.store(pausar, std::sync::atomic::Ordering::Relaxed);
+                i.fase = if pausar { "pausado" } else { "corriendo" };
+                Ok(Value::Null)
+            }
+            "parar" => {
+                let p = i.proceso.take().ok_or("el servicio no está corriendo")?;
+                i.fase = "parando";
+                let r = p.parar().await;
+                (i.fase, i.iniciado_en) = ("inactivo", None);
+                drop(i);
+                match r {
+                    Ok(()) => self.registrar("info", "bots parados".into()),
+                    Err(f) => self.registrar("error", format!("al parar: {f:?}")),
+                }
+                Ok(Value::Null)
+            }
+            "reiniciarRegistro" => {
+                if !matches!(i.fase, "inactivo" | "error") {
+                    return Err("para el servicio antes".into());
+                }
+                let partida = v["partida"].as_str().map(String::from).or_else(|| i.config.as_ref().map(|c| c.partida.clone())).ok_or("¿de qué partida?")?;
+                match std::fs::remove_file(self.ruta_registro(&partida)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{e}")),
+                    _ => Ok(Value::Null),
+                }
+            }
+            "ajustar" => {
+                let ms = v["cadaMs"].as_i64().ok_or("falta cadaMs")?;
+                if let Some(c) = i.config.as_mut() {
+                    c.cada_ms = ms;
+                }
+                Ok(Value::Null)
+            }
+            "forzarLlegada" => {
+                en_marcha(&i)?;
+                let perfil = match v["perfil"].as_str() {
+                    Some("amigos") => TipoPerfil::Amigos,
+                    Some("solitario") => TipoPerfil::Solitario,
+                    Some("tardio") => TipoPerfil::Tardio,
+                    _ => return Err("perfil: amigos, solitario o tardio".into()),
+                };
+                i.control.forzadas.lock().unwrap().push(perfil);
+                Ok(Value::Null)
+            }
+            "modoBot" => {
+                let modo: Modo = serde_json::from_value(v["modo"].clone()).map_err(|_| "modo: auto, conectado, desconectado o congelado")?;
+                i.control.modos.lock().unwrap().insert(heroe()?, modo);
+                Ok(Value::Null)
+            }
+            "retirarBot" => {
+                en_marcha(&i)?;
+                i.control.retirar.lock().unwrap().push(heroe()?);
+                Ok(Value::Null)
+            }
+            "pensarYa" => {
+                i.control.pensar_ya.lock().unwrap().insert(heroe()?);
+                Ok(Value::Null)
+            }
+            // ponytail: la memoria es de cada cerebro y no se serializa; volcarla si el panel la llega a usar.
+            "volcarMemoria" => Err("volcarMemoria no está en el servicio Rust".into()),
+            otra => Err(format!("acción desconocida: {otra}")),
+        }
+    }
+
+    async fn estado(&self) -> Value {
+        let i = self.interno.lock().await;
+        let ultimas: std::collections::HashMap<String, Value> =
+            self.acciones.lock().unwrap().iter().filter_map(|a| Some((a["heroeId"].as_str()?.to_string(), a.clone()))).collect();
+        let bots: Vec<Value> = i
+            .control
+            .bots
+            .lock()
+            .unwrap()
+            .values()
+            .map(|b| {
+                let mut v = serde_json::to_value(b).unwrap_or_default();
+                v["esperas"] = json!([]);
+                v["ultimoError"] = b.ultimo_error.as_ref().map_or(Value::Null, |e| json!({"mensaje": e, "en": 0}));
+                v["ultimaAccion"] = ultimas.get(&b.heroe_id).cloned().unwrap_or(Value::Null);
+                v
+            })
+            .collect();
+        let conectados = bots.iter().filter(|b| b["conectado"] == true).count();
+        let (hechas, extras) = *i.control.llegadas.lock().unwrap();
+        let plan: Vec<Value> = i.config.as_ref().map_or_else(Vec::new, |c| {
+            llegadas::plan_de_llegadas(c.semilla, c.total, c.dias_llegada)
+                .iter()
+                .enumerate()
+                .map(|(n, l)| {
+                    let perfil = match l.perfil {
+                        TipoPerfil::Amigos => "amigos",
+                        TipoPerfil::Solitario => "solitario",
+                        TipoPerfil::Tardio => "tardio",
+                        TipoPerfil::Refuerzo(_) => "refuerzo",
+                    };
+                    // Aquí no hay ticks: `tick` es el instante de mundo (ms) desde el arranque.
+                    json!({"grupo": l.grupo, "perfil": perfil, "cuantos": l.cuantos, "tick": l.en_ms, "hecha": n < hechas})
+                })
+                .collect()
+        });
+        let mundo = i.control.mundo_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let config = i.config.as_ref().map(|c| {
+            json!({"servidor": c.servidor, "partida": c.partida, "total": c.total, "diasLlegada": c.dias_llegada, "semilla": c.semilla, "cadaMs": c.cada_ms, "horario": c.horario})
+        });
+        json!({
+            "fase": i.fase,
+            "ahora": ahora(),
+            "iniciadoEn": i.iniciado_en,
+            "config": config,
+            "tick": (mundo > 0).then_some(mundo),
+            "error": i.error,
+            "llegadas": {"hechas": hechas, "extras": extras, "plan": plan},
+            // ponytail: sin ventana de peticiones ni latencias; solo los sockets de los bots conectados.
+            "salud": {"peticionesMin": 0, "erroresMin": 0, "latenciaP50": 0, "latenciaP95": 0, "socketsAbiertos": conectados, "sesionesRenovadas": 0},
+            "bots": bots,
+            // ponytail: las pizarras son de cada cerebro y no se serializan todavía.
+            "pizarras": [],
+            "codigoEnEntorno": !self.ajustes.codigo_bots.is_empty(),
+            "porDefecto": self.ajustes.por_defecto,
+        })
+    }
+}

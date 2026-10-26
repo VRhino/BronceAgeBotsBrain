@@ -119,6 +119,9 @@ pub struct BotRegistrado {
     pub cuenta: Credenciales,
     pub heroe_id: String,
     pub perfil: Perfil,
+    /// Retirado desde el panel: ya no juega ni vuelve tras un reinicio.
+    #[serde(default)]
+    pub retirado: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,6 +155,58 @@ impl Registro {
     }
 }
 
+/// Cómo se maneja a un bot desde el canal de control (12_NPC §14; `control/contrato.ts` del TypeScript): `auto` sigue su horario; `conectado`/`desconectado` lo fuerzan;
+/// `congelado` sigue su horario de conexión pero no piensa.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modo {
+    #[default]
+    Auto,
+    Conectado,
+    Desconectado,
+    Congelado,
+}
+
+/// Lo que el panel ve de un bot (`BotInfo` del contrato de control).
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfoBot {
+    pub heroe_id: String,
+    pub nombre: String,
+    pub perfil: Option<Perfil>,
+    /// `sin-plaza`, `en-casa`, `en-columna` o `sin-datos`.
+    pub fase: String,
+    pub conectado: bool,
+    pub modo: Modo,
+    pub retirado: bool,
+    pub faccion_id: Option<String>,
+    pub residencia_id: Option<String>,
+    pub sesiones: Vec<(i64, i64)>,
+    pub pensamientos: u64,
+    pub vista_en: Option<i64>,
+    pub errores: u64,
+    pub ultimo_error: Option<String>,
+}
+
+/// Lo que el canal de control toca mientras el proceso corre, y lo que lee de él.
+#[derive(Default)]
+pub struct Control {
+    /// Pausado: los bots siguen conectados pero no piensan ni llegan más.
+    pub pausado: std::sync::atomic::AtomicBool,
+    pub modos: Mutex<HashMap<String, Modo>>,
+    /// Los que hay que retirar (se desconectan y no vuelven; queda en el registro).
+    pub retirar: Mutex<Vec<String>>,
+    /// Los que piensan ya, sin esperar su turno.
+    pub pensar_ya: Mutex<std::collections::HashSet<String>>,
+    /// Llegadas forzadas desde el panel, fuera del plan.
+    pub forzadas: Mutex<Vec<TipoPerfil>>,
+    pub bots: Mutex<std::collections::BTreeMap<String, InfoBot>>,
+    /// Llegadas del plan hechas, y extras.
+    pub llegadas: Mutex<(usize, usize)>,
+    /// El instante de mundo en la última vuelta del bucle.
+    pub mundo_ms: std::sync::atomic::AtomicI64,
+}
+
 type Pizarras<C> = Arc<Mutex<HashMap<String, <C as Cerebro>::Pizarra>>>;
 type RelojCompartido = Arc<Mutex<(Reloj, Instant)>>;
 type Refuerzos = Arc<Mutex<Vec<String>>>;
@@ -168,6 +223,11 @@ pub struct Proceso {
 impl Proceso {
     /// Recupera el registro (o lo crea, con su cuenta del reloj), vuelve a poner a jugar a sus bots y sigue con las llegadas.
     pub async fn arrancar<C: Cerebro>(cfg: Config, cerebro: C) -> Result<Self, Fallo> {
+        Self::arrancar_con(cfg, cerebro, Default::default()).await
+    }
+
+    /// Como [`Proceso::arrancar`], con el control que maneja el canal de control.
+    pub async fn arrancar_con<C: Cerebro>(cfg: Config, cerebro: C, control: Arc<Control>) -> Result<Self, Fallo> {
         let guardado = Registro::leer(&cfg.registro)?;
         let nuevo = guardado.is_none();
         let serie = guardado.as_ref().map_or_else(|| format!("{:x}", ms_epoca() % 0xff_ffff), |r| r.serie.clone());
@@ -192,7 +252,7 @@ impl Proceso {
             registro.guardar(&cfg.registro)?;
         }
         let (parar, rx) = watch::channel(false);
-        let tarea = tokio::spawn(bucle(Arc::new(cfg), registro, reloj, Arc::new(cerebro), rx));
+        let tarea = tokio::spawn(bucle(Arc::new(cfg), registro, reloj, Arc::new(cerebro), control, rx));
         Ok(Self { parar, tarea })
     }
 
@@ -203,15 +263,16 @@ impl Proceso {
     }
 }
 
-async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: Puerto, cerebro: Arc<C>, mut parar: watch::Receiver<bool>) -> Result<(), Fallo> {
+async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: Puerto, cerebro: Arc<C>, control: Arc<Control>, mut parar: watch::Receiver<bool>) -> Result<(), Fallo> {
     let pizarras: Pizarras<C> = Default::default();
     let compartido: RelojCompartido = Arc::new(Mutex::new(reloj.reloj()));
     let refuerzos: Refuerzos = Default::default();
     let mut bots = JoinSet::new();
-    for b in &registro.bots {
-        bots.spawn(jugar(cfg.clone(), b.clone(), None, cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), parar.clone()));
+    for b in registro.bots.iter().filter(|b| !b.retirado) {
+        bots.spawn(jugar(cfg.clone(), b.clone(), None, cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
     }
     let plan = llegadas::plan_de_llegadas(cfg.semilla, cfg.total, cfg.dias_llegada);
+    let mut extras = 0;
     let resultado = loop {
         tokio::select! {
             _ = parar.changed() => break Ok(()),
@@ -219,19 +280,38 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
         }
         *compartido.lock().unwrap() = reloj.reloj();
         let ahora = reloj.mundo_ms();
-        while let Some(l) = plan.get(registro.llegadas_hechas).filter(|l| registro.inicio_ms + l.en_ms <= ahora) {
+        control.mundo_ms.store(ahora, std::sync::atomic::Ordering::Relaxed);
+        // Retirados desde el panel: quedan así en el registro (su tarea se despide sola).
+        let retirados: Vec<String> = std::mem::take(&mut *control.retirar.lock().unwrap());
+        if !retirados.is_empty() {
+            registro.bots.iter_mut().filter(|b| retirados.contains(&b.heroe_id)).for_each(|b| b.retirado = true);
+            control.bots.lock().unwrap().iter_mut().filter(|(id, _)| retirados.contains(id)).for_each(|(_, i)| i.retirado = true);
+            registro.guardar(&cfg.registro)?;
+        }
+        let pausado = control.pausado.load(std::sync::atomic::Ordering::Relaxed);
+        // Las llegadas forzadas desde el panel, fuera del plan.
+        let forzadas: Vec<TipoPerfil> = std::mem::take(&mut *control.forzadas.lock().unwrap());
+        for perfil in forzadas {
+            let cuantos = if perfil == TipoPerfil::Amigos { llegadas::AMIGOS_POR_GRUPO } else { 1 };
+            for (b, p) in alta(&cfg, &mut registro, &Llegada { en_ms: 0, grupo: 0, perfil, cuantos }).await {
+                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
+            }
+            extras += 1;
+        }
+        while let Some(l) = plan.get(registro.llegadas_hechas).filter(|l| !pausado && registro.inicio_ms + l.en_ms <= ahora) {
             for (b, p) in alta(&cfg, &mut registro, l).await {
-                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), parar.clone()));
+                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
             }
             registro.llegadas_hechas += 1;
             registro.guardar(&cfg.registro)?;
         }
+        *control.llegadas.lock().unwrap() = (registro.llegadas_hechas, extras);
         // ponytail: una petición de refuerzos que llega justo antes de parar se pierde; guardarla en el registro si importa.
         let pedidos: Vec<String> = std::mem::take(&mut *refuerzos.lock().unwrap());
         for faccion in pedidos {
             let l = Llegada { en_ms: 0, grupo: 0, perfil: TipoPerfil::Refuerzo(faccion), cuantos: REFUERZOS };
             for (b, p) in alta(&cfg, &mut registro, &l).await {
-                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), parar.clone()));
+                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
             }
         }
         while let Some(r) = bots.try_join_next() {
@@ -279,7 +359,7 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
                     TipoPerfil::Tardio => Perfil::Tardio,
                     TipoPerfil::Refuerzo(f) => Perfil::Refuerzo { faccion: f.clone() },
                 };
-                let b = BotRegistrado { cuenta: cuenta.clone(), heroe_id, perfil };
+                let b = BotRegistrado { cuenta: cuenta.clone(), heroe_id, perfil, retirado: false };
                 registro.bots.push(b.clone());
                 if let Err(f) = registro.guardar(&cfg.registro) {
                     eprintln!("bots: {f:?}");
@@ -301,6 +381,7 @@ async fn jugar<C: Cerebro>(
     pizarras: Pizarras<C>,
     reloj: RelojCompartido,
     refuerzos: Refuerzos,
+    control: Arc<Control>,
     mut parar: watch::Receiver<bool>,
 ) -> Result<(), Fallo> {
     // Uno recién nacido trae la conexión en la que creó su héroe (su `Bienvenida` aún es la de antes); uno del registro vuelve a entrar, y su héroe tiene que seguir ahí.
@@ -321,9 +402,37 @@ async fn jugar<C: Cerebro>(
     let mut proximo = ahora() - ahora().rem_euclid(cfg.cada_ms) + desfase;
     let (mut memoria, mut esperas, mut hechos, mut conectado) = (C::Memoria::default(), HashMap::new(), Vec::<EventoDominio>::new(), false);
     let pausa = || tokio::time::sleep(Duration::from_secs(5));
+    let apuntar = |f: &mut dyn FnMut(&mut InfoBot)| {
+        let mut bots = control.bots.lock().unwrap();
+        let i = bots.entry(b.heroe_id.clone()).or_insert_with(|| InfoBot {
+            heroe_id: b.heroe_id.clone(),
+            nombre: b.cuenta.nick.clone(),
+            perfil: Some(b.perfil.clone()),
+            fase: "sin-datos".into(),
+            sesiones: sesiones.clone(),
+            ..Default::default()
+        });
+        f(i);
+    };
+    apuntar(&mut |_| {});
     while !*parar.borrow() {
         let t = ahora();
-        if !llegadas::en_sesion(&sesiones, t) {
+        // Lo que dice el panel: retirado, modo, pausa.
+        if control.retirar.lock().unwrap().contains(&b.heroe_id) || control.bots.lock().unwrap().get(&b.heroe_id).is_some_and(|i| i.retirado) {
+            apuntar(&mut |i| i.retirado = true);
+            break;
+        }
+        let modo = control.modos.lock().unwrap().get(&b.heroe_id).copied().unwrap_or_default();
+        let en_horas = match modo {
+            Modo::Conectado => true,
+            Modo::Desconectado => false,
+            _ => llegadas::en_sesion(&sesiones, t),
+        };
+        apuntar(&mut |i| {
+            i.modo = modo;
+            i.conectado = conectado;
+        });
+        if !en_horas {
             if conectado {
                 let _ = puerto.actuar(O::Desconectarse(OrdenDesconectarse { heroe_id: b.heroe_id.clone() })).await;
                 puerto.cerrar().await;
@@ -341,7 +450,9 @@ async fn jugar<C: Cerebro>(
             conectado = true;
         }
         let nombrado = hechos.iter().any(|h| h.heroes_ids.contains(&b.heroe_id));
-        if t >= proximo || nombrado {
+        let ya = control.pensar_ya.lock().unwrap().remove(&b.heroe_id);
+        let quieto = modo == Modo::Congelado || control.pausado.load(std::sync::atomic::Ordering::Relaxed);
+        if ya || (!quieto && (t >= proximo || nombrado)) {
             while proximo <= t {
                 proximo += cfg.cada_ms;
             }
@@ -357,7 +468,18 @@ async fn jugar<C: Cerebro>(
                 pizarras: &pizarras,
                 refuerzos: &refuerzos,
             };
-            if let Err(f) = cerebro.pensar(&mut ctx).await {
+            let r = cerebro.pensar(&mut ctx).await;
+            let fase = info_de(&puerto, &b.heroe_id);
+            apuntar(&mut |i| {
+                i.pensamientos += 1;
+                i.vista_en = Some(t);
+                (i.fase, i.faccion_id, i.residencia_id) = fase.clone();
+                if let Err(f) = &r {
+                    i.errores += 1;
+                    i.ultimo_error = Some(format!("{f:?}"));
+                }
+            });
+            if let Err(f) = r {
                 eprintln!("bots: {} al pensar: {f:?}", b.cuenta.nick);
                 pausa().await;
             }
@@ -377,6 +499,25 @@ async fn jugar<C: Cerebro>(
     }
     puerto.cerrar().await;
     Ok(())
+}
+
+/// La fase de un bot para el panel (`sin-plaza`, `en-casa`, `en-columna`), su Facción y su residencia, con lo que ve.
+fn info_de(puerto: &Puerto, yo: &str) -> (String, Option<String>, Option<String>) {
+    let a = puerto.observar();
+    let todo = || a.ambitos.values().flat_map(|x| x.entidades.values());
+    let heroe = todo().find_map(|c| match c {
+        contrato::v1::entidad::Cuerpo::Heroe(h) if h.id == yo => Some(h.clone()),
+        _ => None,
+    });
+    let faccion = a.ambitos.keys().find_map(|k| k.strip_prefix("FACCION:").map(String::from));
+    let Some(h) = heroe else { return ("sin-datos".into(), faccion, None) };
+    let en_columna = matches!(h.ubicacion.as_ref().and_then(|u| u.donde.as_ref()), Some(contrato::v1::ubicacion_heroe::Donde::EjercitoId(_)));
+    let fase = match (&h.residencia_id, en_columna) {
+        (Some(r), false) if r.starts_with("as-") => "en-casa",
+        (_, true) => "en-columna",
+        _ => "sin-plaza",
+    };
+    (fase.into(), faccion, h.residencia_id)
 }
 
 fn ms_epoca() -> u64 {

@@ -32,6 +32,12 @@ const SIN_RESPUESTA: Duration = Duration::from_secs(30);
 /// Cuántas órdenes dio el proceso, por orden y resultado (o código de rechazo).
 static ORDENES: std::sync::Mutex<Option<BTreeMap<(String, String), u64>>> = std::sync::Mutex::new(None);
 
+/// Cada orden que da un puerto, en vivo, para el canal de control: `{heroeId, tipo, ok, motivo?, ms, en}` (`AccionDeBot` del contrato de control).
+pub fn acciones() -> &'static tokio::sync::broadcast::Sender<serde_json::Value> {
+    static ACCIONES: std::sync::OnceLock<tokio::sync::broadcast::Sender<serde_json::Value>> = std::sync::OnceLock::new();
+    ACCIONES.get_or_init(|| tokio::sync::broadcast::channel(256).0)
+}
+
 /// Las órdenes que dieron todos los puertos del proceso hasta ahora, por orden y resultado.
 pub fn ordenes_dadas() -> BTreeMap<(String, String), u64> {
     ORDENES.lock().unwrap().clone().unwrap_or_default()
@@ -143,6 +149,12 @@ impl Puerto {
         };
         if traza() {
             eprintln!("{} {que} → {como}", self.credenciales.nick);
+        }
+        if acciones().receiver_count() > 0 {
+            let ok = matches!(&r, Ok(x) if x.rechazo.is_none());
+            let en = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            let heroe = self.bienvenida.heroe_id.clone().unwrap_or_else(|| self.credenciales.nick.clone());
+            let _ = acciones().send(serde_json::json!({"heroeId": heroe, "tipo": que, "ok": ok, "motivo": (!ok).then_some(&como), "ms": self.mundo_ms(), "en": en}));
         }
         *ORDENES.lock().unwrap().get_or_insert_with(BTreeMap::new).entry((que, como)).or_default() += 1;
         r

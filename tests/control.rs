@@ -1,0 +1,98 @@
+//! El canal de control contra el servidor real: sin token no entra; con él, ve el estado, arranca los bots, los pausa, fuerza una llegada y los para.
+
+use std::time::Duration;
+
+use bronce_age_bots_brain::control::{Ajustes, Servicio};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+mod comun;
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn recibir(ws: &mut Ws) -> Value {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("sin mensajes") {
+            Some(Ok(Message::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(_)) => continue,
+            otro => panic!("se cerró: {otro:?}"),
+        }
+    }
+}
+
+/// Espera el estado que cumple `cond`, saltando lo demás.
+async fn estado(ws: &mut Ws, que: &str, cond: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..300 {
+        let m = recibir(ws).await;
+        if m["tipo"] == "estado" && cond(&m["estado"]) {
+            return m["estado"].clone();
+        }
+    }
+    panic!("no llegó: {que}");
+}
+
+async fn mandar(ws: &mut Ws, v: Value) -> Value {
+    let id = v["id"].clone();
+    ws.send(Message::Text(v.to_string().into())).await.unwrap();
+    loop {
+        let m = recibir(ws).await;
+        if m["tipo"] == "respuesta" && m["id"] == id {
+            return m;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_panel_arranca_pausa_y_para_los_bots() {
+    let datos = tempfile::tempdir().unwrap();
+    let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
+    let registros = tempfile::tempdir().unwrap();
+    let puerto = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let s = Servicio::new(Ajustes { token: "secreto".into(), codigo_bots: "bots".into(), registros: registros.path().into(), cada_ms: 500, por_defecto: json!({}) });
+    tokio::spawn(s.escuchar(Box::leak(puerto.to_string().into_boxed_str())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // GET /salud.
+    let salud = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(puerto).await.unwrap();
+        c.write_all(b"GET /salud HTTP/1.1
+host: x
+
+").await.unwrap();
+        let mut r = String::new();
+        c.read_to_string(&mut r).await.unwrap();
+        r
+    };
+    assert!(salud.contains("inactivo"), "{salud}");
+
+    // Sin el token, fuera.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{puerto}/control")).await.unwrap();
+    let r = mandar(&mut ws, json!({"id": 1, "accion": "autenticar", "token": "otro"})).await;
+    assert_eq!(r["ok"], false);
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{puerto}/control")).await.unwrap();
+    assert_eq!(mandar(&mut ws, json!({"id": 1, "accion": "autenticar", "token": "secreto"})).await["ok"], true);
+    assert_eq!(recibir(&mut ws).await["tipo"], "historial");
+    estado(&mut ws, "inactivo", |e| e["fase"] == "inactivo" && e["codigoEnEntorno"] == true).await;
+
+    let config = json!({"servidor": format!("http://{dir}"), "partida": "prueba", "total": 2, "diasLlegada": 2.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "siempre"});
+    assert_eq!(mandar(&mut ws, json!({"id": 2, "accion": "iniciar", "config": config})).await["ok"], true);
+    let e = estado(&mut ws, "dos bots pensando", |e| e["fase"] == "corriendo" && e["bots"].as_array().is_some_and(|b| b.len() >= 2 && b.iter().all(|b| b["pensamientos"].as_u64() > Some(0)))).await;
+    assert!(registros.path().join("bots-prueba.json").exists());
+    assert!(e["llegadas"]["plan"].as_array().is_some_and(|p| !p.is_empty()));
+
+    assert_eq!(mandar(&mut ws, json!({"id": 3, "accion": "pausar"})).await["ok"], true);
+    estado(&mut ws, "pausado", |e| e["fase"] == "pausado").await;
+    assert_eq!(mandar(&mut ws, json!({"id": 4, "accion": "reanudar"})).await["ok"], true);
+    assert_eq!(mandar(&mut ws, json!({"id": 5, "accion": "forzarLlegada", "perfil": "solitario"})).await["ok"], true);
+    estado(&mut ws, "llega uno más", |e| e["llegadas"]["extras"] == 1 && e["bots"].as_array().is_some_and(|b| b.len() >= 3)).await;
+    let heroe = e["bots"][0]["heroeId"].as_str().unwrap().to_string();
+    assert_eq!(mandar(&mut ws, json!({"id": 6, "accion": "retirarBot", "heroeId": heroe})).await["ok"], true);
+    estado(&mut ws, "retirado", |e| e["bots"].as_array().is_some_and(|b| b.iter().any(|b| b["heroeId"] == heroe.as_str() && b["retirado"] == true))).await;
+    assert_eq!(mandar(&mut ws, json!({"id": 7, "accion": "parar"})).await["ok"], true);
+    estado(&mut ws, "inactivo otra vez", |e| e["fase"] == "inactivo").await;
+    assert_eq!(mandar(&mut ws, json!({"id": 8, "accion": "reiniciarRegistro"})).await["ok"], true);
+    assert!(!registros.path().join("bots-prueba.json").exists());
+}

@@ -1,7 +1,15 @@
 //! El proceso de bots contra un servidor. Por entorno: `BOTS_SERVIDOR` (127.0.0.1:7878), `CODIGO_REGISTRO_BOTS`, `BOTS_REGISTRO` (bots-registro.json), `BOTS_TOTAL` (30),
 //! `BOTS_DIAS_LLEGADA` (3), `BOTS_SEMILLA` (1), `BOTS_CADA_MS` (300000, de mundo) y `BOTS_HORARIO` (`por-semilla` o `siempre`). Ctrl+C los desconecta y para.
+//!
+//! Con `BOTS_TOKEN`, en cambio, es el servicio de bots de la consola de administración: escucha el canal de control en `BOTS_PUERTO` (0.0.0.0:4000) y arranca
+//! y para los bots desde allí (`control`); los registros van a `BOTS_REGISTROS` (.).
 
-use bronce_age_bots_brain::{cerebro::Bot, runner::Config, Proceso};
+use bronce_age_bots_brain::{
+    cerebro::Bot,
+    control::{Ajustes, Servicio},
+    runner::Config,
+    Proceso,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
@@ -17,6 +25,17 @@ async fn main() -> Result<(), String> {
         cada_ms: num("BOTS_CADA_MS", "300000")? as i64,
         siempre: var("BOTS_HORARIO", "por-semilla") == "siempre",
     };
+    let token = var("BOTS_TOKEN", "");
+    if !token.is_empty() {
+        let por_defecto = serde_json::json!({
+            "servidor": format!("http://{}", cfg.servidor), "total": cfg.total, "diasLlegada": cfg.dias_llegada, "semilla": cfg.semilla,
+            "cadaMs": cfg.cada_ms, "horario": if cfg.siempre { "siempre" } else { "por-semilla" },
+        });
+        let s = Servicio::new(Ajustes { token, codigo_bots: cfg.codigo_bots, registros: var("BOTS_REGISTROS", ".").into(), cada_ms: cfg.cada_ms, por_defecto });
+        let dir = var("BOTS_PUERTO", "0.0.0.0:4000");
+        println!("servicio de bots en {dir}/control");
+        return s.escuchar(&dir).await.map_err(|e| e.to_string());
+    }
     let p = Proceso::arrancar(cfg, Bot).await.map_err(|f| format!("arrancar: {f:?}"))?;
     println!("bots en marcha; Ctrl+C para parar");
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;

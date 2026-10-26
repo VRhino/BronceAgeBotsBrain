@@ -3,6 +3,7 @@
 pub mod acceso;
 pub mod azar;
 pub mod cerebro;
+pub mod control;
 pub mod datos;
 pub mod llegadas;
 pub mod mapa;

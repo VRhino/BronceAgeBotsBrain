@@ -41,6 +41,10 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
     }
     let Some(plaza) = plaza(ctx, casa) else { return Ok(()) };
     let cargos = plaza.cargos.clone().unwrap_or_default();
+    // La avanzada la coloca quien tiene el cargo (Gobernador o Maestro de Obras) con su columna en el sitio: el Maestro de Obras sale a ello.
+    if cargos.maestro_obras_id.as_deref() == Some(ctx.yo) && colocar_avanzada(ctx, d, &plaza).await? {
+        return Ok(());
+    }
     if cargos.gobernador_id.as_deref() == Some(ctx.yo) {
         gobernador(ctx, d, &plaza, &cargos).await?;
     }
@@ -256,6 +260,15 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
     if cargos.tesorero_id.is_none() {
         let o = O::AsignarCargoLocal(pb::OrdenAsignarCargoLocal { asentamiento_id: id.clone(), cargo: "tesorero".into(), heroe_id: ctx.yo.into() });
         ctx.intentar(&format!("tesorero:{id}"), o, ESPERA_OBRA_MS).await?;
+    }
+    // Un Maestro de Obras, el que sale a colocar las avanzadas: el residente de id más bajo que no es él (según la pizarra).
+    if cargos.maestro_obras_id.is_none() {
+        let (yo, casa) = (ctx.yo.to_string(), id.clone());
+        let candidato = ctx.con_pizarra(|p| p.residencias.iter().filter(|(h, r)| **r == casa && **h != yo).map(|(h, _)| h.clone()).min());
+        if let Some(h) = candidato {
+            let o = O::AsignarCargoLocal(pb::OrdenAsignarCargoLocal { asentamiento_id: id.clone(), cargo: "maestroObras".into(), heroe_id: h });
+            ctx.intentar(&format!("maestro:{id}"), o, ESPERA_OBRA_MS).await?;
+        }
     }
     let nivel = plaza.nivel_actual;
     // La comida antes que nada: sin las granjas mínimas no se construye otra cosa este turno. Después, lo que pide la subida siguiente (los que faltan de su lista, o los
@@ -630,7 +643,6 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     if defender(ctx).await?
         || unirse_a_la_campana(ctx, plaza).await?
         || llevar_materiales(ctx, plaza).await?
-        || colocar_avanzada(ctx, d, plaza).await?
         || guarnecer_avanzada(ctx, plaza).await?
     {
         return Ok(());

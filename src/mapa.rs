@@ -46,7 +46,8 @@ impl Mapa {
             campamentos: a.campamentos.iter().filter_map(|c| c.posicion.clone()).collect(),
             parcelas: a.parcelas.iter().filter_map(|x| x.centro.clone()).collect(),
             piedras: a.nodos.iter().filter(|n| n.tipo == "piedra").filter_map(|n| n.posicion.clone()).collect(),
-            nodos: a.nodos.iter().filter_map(|n| Some((n.id.clone(), n.tipo.clone(), n.posicion.clone()?))).collect(),
+            // El contrato nombra cada yacimiento por su orden en el artefacto (`nodo-<i>`, `proyeccion::ids`), no por el id del generador.
+            nodos: a.nodos.iter().enumerate().filter_map(|(i, n)| Some((format!("nodo-{i}"), n.tipo.clone(), n.posicion.clone()?))).collect(),
         })
     }
 

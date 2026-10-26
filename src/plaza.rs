@@ -376,6 +376,43 @@ fn vetar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, clave: &str, ms: i64) {
     ctx.con_pizarra(|p| p.vetos.insert(clave.into(), hasta));
 }
 
+/// Reposta a la puerta de `lugar` (su plaza, o la más cercana si falta): §15, antes de salir; el servidor dice si hay sitio y trigo.
+async fn repostar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, lugar: Option<String>) -> Result<(), Fallo> {
+    ctx.puerto.actuar(O::Repostar(pb::OrdenRepostar { heroe_id: ctx.yo.into(), lugar_id: lugar })).await?;
+    Ok(())
+}
+
+/// Margen sobre el trigo justo de ida y vuelta: el camino no es recto y el bot piensa cada pocos minutos. ponytail: el de TypeScript, a calibrar.
+const MARGEN_VIVERES: f64 = 1.2;
+
+/// ¿Le llegan los víveres de su columna para ir a `destino` y volver? §15: el alcance sale de los víveres del ejército (su ritmo, que baja más en marcha que parado)
+/// y de la tropa más lenta. Sin consumo (sin tropa) o sin ritmo a la vista, no hay límite.
+fn le_llega<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, destino: &Punto) -> bool {
+    let a = ctx.puerto.observar();
+    let Some(col) = columna(a, ctx.yo) else { return true };
+    let Some(v) = col.viveres.as_ref() else { return true };
+    let lenta = entidades(a)
+        .filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if col.escuadron_ids.contains(&e.id) => d.velocidad.get(&e.tropa_id).copied(),
+            _ => None,
+        })
+        .fold(f64::MAX, f64::min);
+    if lenta == f64::MAX {
+        return true;
+    }
+    alcanza(v, ctx.ahora_ms, d.marcha_sobre_parada, lenta, distancia(&posicion(&col, ctx.ahora_ms), destino))
+}
+
+/// Las cuentas de [`le_llega`]: con los víveres `v` en `t` (que bajan `marcha` veces más rápido en marcha), a `velocidad` unidades por minuto, ¿ida y vuelta de `milesimas`?
+fn alcanza(v: &pb::Ritmo, t: i64, marcha: f64, velocidad: f64, milesimas: i64) -> bool {
+    if v.por_minuto >= 0 || velocidad <= 0.0 {
+        return true;
+    }
+    let ahora = (v.valor_en_t0 + v.por_minuto * (t - v.t0_ms).max(0) / 60_000).max(0) as f64;
+    let minutos = ahora / (-v.por_minuto as f64 * marcha);
+    2.0 * (milesimas as f64 / 1000.0 / velocidad) * MARGEN_VIVERES <= minutos
+}
+
 /// Sus escuadras propias fuera de la guarnición y con gente.
 fn libres<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
     entidades(ctx.puerto.observar())
@@ -479,6 +516,7 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         ctx.puerto.actuar(O::DesarmarCaravanaFundacion(pb::OrdenDesarmarCaravanaFundacion { caravana_id: caravana })).await?;
         return Ok(sale);
     }
+    repostar(ctx, Some(plaza.id.clone())).await?;
     ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio.clone())) }) })).await?;
     ctx.memoria.salida = Some(Salida::Fundar { sitio, intentos: 0 });
     Ok(true)
@@ -496,7 +534,7 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     let libre = ctx.con_pizarra(|p| p.encargos.get(&clave).is_none_or(|h| *h == yo));
     let escuadras = libres(ctx);
     let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum();
-    if !libre || poder <= b.poder {
+    if !libre || poder <= b.poder || vetado(ctx, &clave) {
         return Ok(false);
     }
     let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
@@ -510,6 +548,13 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     // Rechazada, no sale: que el resto de `salir` (explorar, campaña, repartirse) siga su turno.
     if !aceptada(&ctx.intentar(&format!("cazar:{}", b.id), o, ESPERA_TRAS_RECHAZO_MS).await?) {
         return Ok(false);
+    }
+    repostar(ctx, Some(plaza.id.clone())).await?;
+    // Sin víveres para ir y volver, no sale: vuelve a entrar y el bandido queda vetado un día para la Facción.
+    if !b.posicion.as_ref().is_none_or(|p| le_llega(ctx, d, p)) {
+        vetar(ctx, &clave, 24 * 3_600_000);
+        ctx.puerto.actuar(O::Guarnecer(pb::OrdenGuarnecer { asentamiento_id: plaza.id.clone(), heroe_id: yo })).await?;
+        return Ok(true);
     }
     let destino = b.posicion.clone().map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
     ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?;
@@ -805,6 +850,13 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                 let esperando = ctx.con_pizarra(|p| p.campanas.get(&casa_id).is_some_and(|(_, _, _, hasta)| *hasta > t));
                 if !esperando {
                     ctx.con_pizarra(|p| p.campanas.remove(&casa_id));
+                    repostar(ctx, Some(casa_id.clone())).await?;
+                    // Sin víveres para ir y volver, no sale: la campaña se deshace en la puerta y la plaza queda vetada un día.
+                    let sitio = plazas_ajenas(ctx, &ctx.faccion().unwrap_or_default()).into_iter().find(|(id, _, _)| *id == plaza).map(|(_, _, p)| p);
+                    if sitio.as_ref().is_some_and(|p| !le_llega(ctx, d, p)) {
+                        vetar(ctx, &format!("atacar:{plaza}"), 24 * 3_600_000);
+                        return Ok(false);
+                    }
                     let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(plaza.clone())) });
                     if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino })).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
                         return Ok(false);
@@ -1030,6 +1082,16 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_alcance_sale_de_los_viveres_que_quedan() {
+        // 350 de víveres que bajan 1/min parados (2,5/min en marcha): 140 min de marcha; a 30 u/min, 140 × 30 / 2,4 = 1.750 u de ida.
+        let v = pb::Ritmo { valor_en_t0: 350_000, t0_ms: 0, por_minuto: -1_000, ..Default::default() };
+        assert!(alcanza(&v, 0, 2.5, 30.0, 1_700_000));
+        assert!(!alcanza(&v, 0, 2.5, 30.0, 1_800_000));
+        assert!(!alcanza(&v, 100 * 60_000, 2.5, 30.0, 1_300_000), "con 100 min ya gastados quedan 250: 100 min de marcha");
+        assert!(alcanza(&pb::Ritmo::default(), 0, 2.5, 30.0, 9_999_999), "sin consumo, sin límite");
+    }
 
     #[test]
     fn las_tres_personalidades_salen_y_no_cambian() {

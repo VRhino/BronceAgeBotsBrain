@@ -38,6 +38,10 @@ pub struct Datos {
     pub poder: HashMap<String, u32>,
     /// El catálogo de tropas reclutables.
     pub tropas: Vec<Tropa>,
+    /// La velocidad de cada tropa, en unidades por minuto.
+    pub velocidad: HashMap<String, f64>,
+    /// Lo que consume una columna en marcha frente a parada (`factorConsumoEnMarcha / factorConsumoEstacionado`): los víveres que se ven bajar a la puerta, por esto, en marcha.
+    pub marcha_sobre_parada: f64,
     pub radio_puerta: i64,
     pub radio_encuentro: i64,
     /// Desde dónde se inspecciona.
@@ -66,6 +70,9 @@ impl Datos {
             v["derivados"]["costo_caravana_fundacion"].as_object().ok_or_else(|| falta("costo_caravana_fundacion"))?.iter().filter_map(|(r, n)| Some((r.clone(), n.as_i64()?))).collect();
         let catalogo = d["Heroe_Y_Tropa"]["TROPAS_RECLUTABLES"].as_array().ok_or_else(|| falta("TROPAS_RECLUTABLES"))?;
         let poder = catalogo.iter().filter_map(|t| Some((t["id"].as_str()?.to_string(), t["poderBase"].as_u64()? as u32))).collect();
+        let velocidad = catalogo.iter().filter_map(|t| Some((t["id"].as_str()?.to_string(), t["velocidad"].as_f64()?))).collect();
+        let logistica = &d["Movimiento_Ejercitos"]["LOGISTICA"];
+        let marcha_sobre_parada = logistica["factorConsumoEnMarcha"].as_f64().unwrap_or(1.0) / logistica["factorConsumoEstacionado"].as_f64().filter(|f| *f > 0.0).unwrap_or(1.0);
         let tropas = catalogo
             .iter()
             .filter_map(|t| {
@@ -102,6 +109,8 @@ impl Datos {
             costo_caravana_fundacion,
             poder,
             tropas,
+            velocidad,
+            marcha_sobre_parada,
             radio_puerta: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioPuerta"], "radioPuerta")?,
             radio_encuentro: mil(&d["Movimiento_Ejercitos"]["LOGISTICA"]["radioEncuentro"], "radioEncuentro")?,
             radio_inspeccion: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioInspeccion"], "radioInspeccion")?,

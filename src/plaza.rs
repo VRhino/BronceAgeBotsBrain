@@ -490,6 +490,10 @@ pub(crate) enum Salida {
     Entregar { obra: String },
     /// Va a saquear un pueblo ajeno.
     Saquear { pueblo: String },
+    /// Lleva una escuadra a guarnecer una avanzada de su plaza.
+    GuarnecerAvanzada { avanzada: String, escuadra: String },
+    /// Persigue una caravana ajena para asaltarla.
+    Asaltar { caravana: String },
 }
 
 /// Residentes que tiene que tener una plaza para que uno salga a fundar (se quedan al menos dos), y dónde busca sitio alrededor de ella
@@ -596,7 +600,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     if con_cargo {
         return Ok(());
     }
-    if defender(ctx).await? || unirse_a_la_campana(ctx, plaza).await? || llevar_materiales(ctx, plaza).await? {
+    if defender(ctx).await? || unirse_a_la_campana(ctx, plaza).await? || llevar_materiales(ctx, plaza).await? || guarnecer_avanzada(ctx, plaza).await? {
         return Ok(());
     }
     // La personalidad decide qué mira antes: fundar, cazar, explorar o salir de campaña.
@@ -606,7 +610,12 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         }
         Personalidad::Mercantil => cazar(ctx, d, plaza).await? || fundar_desde_casa(ctx, d, plaza).await? || explorar(ctx, plaza).await? || campana(ctx, d, plaza).await?,
         Personalidad::Militarista => {
-            cazar(ctx, d, plaza).await? || saquear(ctx, d, plaza).await? || explorar(ctx, plaza).await? || campana(ctx, d, plaza).await? || fundar_desde_casa(ctx, d, plaza).await?
+            cazar(ctx, d, plaza).await?
+                || saquear(ctx, d, plaza).await?
+                || asaltar(ctx, plaza).await?
+                || explorar(ctx, plaza).await?
+                || campana(ctx, d, plaza).await?
+                || fundar_desde_casa(ctx, d, plaza).await?
         }
     };
     if sale {
@@ -673,6 +682,76 @@ async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, 
     let Some(batalla) = batalla else { return Ok(false) };
     let o = O::UnirseABatalla(pb::OrdenUnirseABatalla { heroe_id: ctx.yo.into(), battle_id: batalla.clone(), lado: Some("defensor".into()) });
     Ok(aceptada(&ctx.intentar(&format!("defender:{batalla}"), o, ESPERA_TRAS_RECHAZO_MS).await?))
+}
+
+/// Guarnecer avanzadas (§15): con dos escuadras libres o más, lleva la más débil a una avanzada activa de su plaza que no tenga ninguna de jugador.
+async fn guarnecer_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+    let mut escuadras = libres(ctx);
+    if escuadras.len() < 2 {
+        return Ok(false);
+    }
+    let avanzada = entidades(ctx.puerto.observar()).find_map(|c| match c {
+        Cuerpo::Avanzada(a) if a.asentamiento_madre_id == plaza.id && a.estado == pb::EstadoAvanzada::AvanzadaActiva as i32 && a.guarnicion_jugadores_ids.is_empty() => {
+            Some((a.id.clone(), a.posicion.clone().unwrap_or_default()))
+        }
+        _ => None,
+    });
+    let Some((avanzada, sitio)) = avanzada else { return Ok(false) };
+    let clave = format!("guarnecer:{avanzada}");
+    let yo = ctx.yo.to_string();
+    if !ctx.con_pizarra(|p| p.encargos.get(&clave).is_none_or(|h| *h == yo)) || vetado(ctx, &clave) {
+        return Ok(false);
+    }
+    escuadras.sort_by_key(|e| (e.cantidad * (e.nivel + 1), e.id.clone()));
+    let escuadra = escuadras[0].id.clone();
+    let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
+        asentamiento_id: plaza.id.clone(),
+        heroe_id: yo.clone(),
+        escuadron_ids: vec![escuadra.clone()],
+        objetivo: None,
+        politica_de_union: None,
+        carga: None,
+    });
+    if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        vetar(ctx, &clave, 6 * 3_600_000);
+        return Ok(false);
+    }
+    ctx.con_pizarra(|p| p.encargos.insert(clave, yo.clone()));
+    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio)) }) })).await?;
+    ctx.memoria.salida = Some(Salida::GuarnecerAvanzada { avanzada, escuadra });
+    Ok(true)
+}
+
+/// Asalto a caravanas (§15, guerra logística): el militarista sale con su columna personal (un ejército solo persigue a otro ejército) tras una caravana ajena sin
+/// escolta a la vista, de una Facción que no es aliada. Declara la guerra al atacarla.
+async fn asaltar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+    let mia = plaza.faccion_id.clone();
+    let centro = plaza.posicion.clone().unwrap_or_default();
+    let presa = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Caravana(x) if !x.escoltada && x.faccion_id.as_deref().is_some_and(|f| f != mia) && x.posicion.as_ref().is_some_and(|p| distancia(p, &centro) <= 2 * plaza.radio_potencial.max(1)) => {
+                Some((x.id.clone(), x.faccion_id.clone().unwrap_or_default()))
+            }
+            _ => None,
+        })
+        .find(|(id, f)| !aliada(ctx, &mia, f) && !vetado(ctx, &format!("asaltar:{id}")));
+    let escuadras = libres(ctx);
+    let Some((caravana, _)) = presa else { return Ok(false) };
+    if escuadras.is_empty() {
+        return Ok(false);
+    }
+    let yo = ctx.yo.to_string();
+    let o = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(), carga: None });
+    if !aceptada(&ctx.intentar(&format!("asaltar:{caravana}"), o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        return Ok(false);
+    }
+    let objetivo = Some(pb::orden_perseguir::Objetivo { tipo: Some(pb::orden_perseguir::objetivo::Tipo::CaravanaId(caravana.clone())) });
+    if ctx.puerto.actuar(O::Perseguir(pb::OrdenPerseguir { heroe_id: yo, objetivo })).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
+        vetar(ctx, &format!("asaltar:{caravana}"), 24 * 3_600_000);
+        return Ok(true); // fuera y sin presa: vuelve a casa
+    }
+    ctx.memoria.salida = Some(Salida::Asaltar { caravana });
+    Ok(true)
 }
 
 /// Saqueo (§15, guerra logística): un pueblo ajeno sin guarnición, a la vista, de una Facción que no es aliada, al alcance de sus víveres. Lo que hacen el militarista y,
@@ -1024,6 +1103,44 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                 }
                 ctx.memoria.salida = Some(Salida::Explorar { plaza });
                 Ok(true)
+            }
+        }
+        Salida::GuarnecerAvanzada { avanzada, escuadra } => {
+            if !parada {
+                ctx.memoria.salida = Some(Salida::GuarnecerAvanzada { avanzada, escuadra });
+                return Ok(true);
+            }
+            let sitio = entidades(ctx.puerto.observar()).find_map(|c| match c {
+                Cuerpo::Avanzada(a) if a.id == avanzada => a.posicion.clone(),
+                _ => None,
+            });
+            if sitio.is_some_and(|s| distancia(&s, &aqui) <= d.radio_puerta) {
+                let o = O::GuarnecerAvanzada(pb::OrdenGuarnecerAvanzada { heroe_id: yo.clone(), avanzada_id: avanzada.clone(), escuadron_ids: vec![escuadra] });
+                if ctx.puerto.actuar(o).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
+                    vetar(ctx, &format!("guarnecer:{avanzada}"), 24 * 3_600_000);
+                }
+            }
+            soltar(ctx, format!("guarnecer:{avanzada}"));
+            Ok(false)
+        }
+        Salida::Asaltar { caravana } => {
+            let donde = entidades(ctx.puerto.observar()).find_map(|c| match c {
+                Cuerpo::Caravana(x) if x.id == caravana => x.posicion.clone(),
+                _ => None,
+            });
+            match donde {
+                Some(p) if distancia(&p, &aqui) <= d.radio_encuentro => {
+                    let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::CaravanaId(caravana.clone())) });
+                    ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: yo, objetivo, declara_guerra: Some(true) })).await?;
+                    vetar(ctx, &format!("asaltar:{caravana}"), 24 * 3_600_000);
+                    Ok(false)
+                }
+                // La persigue mientras la ve y su columna anda; perdida o parada, a casa.
+                Some(_) if !parada => {
+                    ctx.memoria.salida = Some(Salida::Asaltar { caravana });
+                    Ok(true)
+                }
+                _ => Ok(false),
             }
         }
         Salida::Entregar { obra } => {

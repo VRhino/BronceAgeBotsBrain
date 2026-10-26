@@ -45,6 +45,8 @@ pub struct Memoria {
     solicitud: Option<(String, i64)>,
     /// Los lanceros que llegó a tener en su leva: con menos, la repone.
     leva_max: u32,
+    /// Lo que hace fuera quien salió de su plaza.
+    pub(crate) salida: Option<plaza::Salida>,
 }
 
 enum Plan {
@@ -69,6 +71,8 @@ enum Plan {
 pub struct Pizarra {
     bandidos: BTreeMap<String, (Punto, u32, i64)>,
     explorador: BTreeMap<String, String>,
+    /// Quién lleva qué, para no ir dos al mismo sitio (`bandido:<id>`).
+    pub(crate) encargos: BTreeMap<String, String>,
     /// Cuándo acabó el último explorador su vuelta al anillo de cada campamento.
     explorado: BTreeMap<String, i64>,
     /// Quién está dentro de qué campamento, listo para salir a cazar, con el poder de su leva y hasta cuándo vale.
@@ -101,10 +105,10 @@ pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), 
     let Some(h) = heroe(ctx.puerto.observar(), ctx.yo) else { return Ok(()) };
     let d = datos::de(ctx.puerto).await?;
     rey(ctx).await?;
+    mirar(ctx, &d, &h).await?;
     if let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("as-")) {
         return plaza::con_plaza(ctx, &d, h, &casa).await;
     }
-    mirar(ctx, &d, &h).await?;
     sin_plaza(ctx, &d, h).await
 }
 
@@ -218,6 +222,10 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
     let t = ctx.ahora_ms;
     let aqui = match h.ubicacion.as_ref().and_then(|u| u.donde.as_ref()) {
         Some(Donde::CampamentoId(k)) => campamento(ctx.puerto.observar(), k).and_then(|k| k.posicion),
+        Some(Donde::AsentamientoId(p)) => entidades(ctx.puerto.observar()).find_map(|c| match c {
+            Cuerpo::Asentamiento(a) if a.id == *p => a.posicion.clone(),
+            _ => None,
+        }),
         _ => columna(ctx.puerto.observar(), ctx.yo).map(|e| posicion(&e, t)),
     };
     let Some(p) = aqui else { return Ok(()) };

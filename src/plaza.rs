@@ -7,7 +7,8 @@
 //!   (coste, gates, sitio): un rechazo espera y se reintenta.
 //! - **Tesorero**: las caravanas comerciales que le caben, los trueques que le proponen (acepta si le sobra lo que entrega), el trueque de supervivencia a tiempo y el mercado
 //!   (vende lo que sobra, compra lo que escasea).
-//! - **Residente**: recluta la mejor tropa que la plaza sepa hacer y guarnece con sus escuadras más fuertes hasta el cupo, sin dejar nunca fuera ninguna.
+//! - **Residente**: recluta la mejor tropa que la plaza sepa hacer y guarnece con sus escuadras más fuertes hasta el cupo, sin meter nunca la última que le queda fuera.
+//! - **Sin cargo**: sale a cazar el campamento de bandidos de su plaza si puede con él, o se muda a la plaza de su Facción con 2 residentes menos.
 
 use contrato::v1::{self as pb, entidad::Cuerpo, orden::Cuerpo as O, orden_marchar_a, ubicacion_heroe::Donde, EstadoColumna, EstadoEdificio};
 
@@ -27,6 +28,9 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
     rey(ctx).await?;
     let dentro = matches!(h.ubicacion.as_ref().and_then(|u| u.donde.as_ref()), Some(Donde::AsentamientoId(a)) if a == casa);
     if !dentro {
+        if en_salida(ctx, d).await? {
+            return Ok(());
+        }
         return volver_a_casa(ctx, d, casa).await;
     }
     let Some(plaza) = plaza(ctx, casa) else { return Ok(()) };
@@ -38,7 +42,8 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
         tesorero(ctx, &plaza).await?;
     }
     reclutar(ctx, d, &plaza).await?;
-    guarnecer(ctx, &plaza).await
+    guarnecer(ctx, &plaza).await?;
+    salir(ctx, d, &plaza, &cargos).await
 }
 
 /// La plaza `id` con su interior (la de `ASENTAMIENTO`) o, si no, la que vea.
@@ -199,6 +204,110 @@ async fn guarnecer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Ase
         }
     }
     Ok(())
+}
+
+// ───────────────────────────── Salir de casa ─────────────────────────────
+
+/// Lo que hace fuera quien salió de su plaza; si se pierde (reinicio), vuelve a casa.
+pub(crate) enum Salida {
+    /// Va a por el campamento de bandidos de su plaza.
+    Cazar { bandidos: String },
+}
+
+/// Sus escuadras propias fuera de la guarnición y con gente.
+fn libres<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
+    entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0 && !e.en_guarnicion && e.prestada_por_campamento_id.is_none() => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// El que está en casa sin cargo decide si sale: a cazar el campamento de bandidos de su plaza (§16) o a vivir a la plaza de su Facción que menos residentes tiene.
+async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
+    let yo = ctx.yo.to_string();
+    let con_cargo = [&cargos.gobernador_id, &cargos.tesorero_id, &cargos.general_id, &cargos.maestro_obras_id, &cargos.sacerdote_id].iter().any(|c| c.as_deref() == Some(yo.as_str()));
+    if con_cargo {
+        return Ok(());
+    }
+    let a = ctx.puerto.observar();
+    // Caza el campamento de bandidos de su plaza, si lo ve, nadie va ya y puede con él.
+    let bandidos = entidades(a).find_map(|c| match c {
+        Cuerpo::CampamentoBandidos(b) if b.asentamiento_id.as_deref() == Some(plaza.id.as_str()) => Some(b.clone()),
+        _ => None,
+    });
+    if let Some(b) = bandidos {
+        let clave = format!("bandido:{}", b.id);
+        let libre = ctx.con_pizarra(|p| p.encargos.get(&clave).is_none_or(|h| *h == yo));
+        let escuadras = libres(ctx);
+        let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum();
+        if libre && poder > b.poder {
+            let objetivo = Some(pb::orden_movilizar_ejercito::Objetivo { tipo: b.posicion.clone().map(pb::orden_movilizar_ejercito::objetivo::Tipo::Punto) });
+            let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
+                asentamiento_id: plaza.id.clone(),
+                heroe_id: yo.clone(),
+                escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(),
+                objetivo,
+                politica_de_union: None,
+                carga: None,
+            });
+            if ctx.intentar(&format!("cazar:{}", b.id), o, ESPERA_TRAS_RECHAZO_MS).await?.is_some_and(|r| r.resultado == pb::Resultado::OrdenAceptada as i32) {
+                ctx.con_pizarra(|p| p.encargos.insert(clave, yo));
+                ctx.memoria.salida = Some(Salida::Cazar { bandidos: b.id });
+            }
+            return Ok(());
+        }
+    }
+    repartirse(ctx, plaza).await
+}
+
+/// Reparto de la defensa (§16): si su plaza tiene 2 residentes o más que la de su Facción que menos tiene, se muda a ella.
+async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let menos = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(p) if p.faccion_id == plaza.faccion_id => Some((p.casas_compradas.len(), p.id.clone())),
+            _ => None,
+        })
+        .min();
+    let Some((_, destino)) = menos.filter(|(n, id)| *id != plaza.id && plaza.casas_compradas.len() >= n + 2) else { return Ok(()) };
+    let yo = ctx.yo.to_string();
+    let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
+    if !ctx.intentar(&format!("mudarse:{destino}"), salida, ESPERA_TRAS_RECHAZO_MS).await?.is_some_and(|r| r.resultado == pb::Resultado::OrdenAceptada as i32) {
+        return Ok(());
+    }
+    // Ya vive allí: `volver_a_casa` le lleva y le hace entrar.
+    ctx.puerto.actuar(O::CambiarResidencia(pb::OrdenCambiarResidencia { destino_id: destino, heroe_id: yo })).await?;
+    Ok(())
+}
+
+/// Fuera, con un plan: de camino, sigue; parado junto a los bandidos, ataca. Después, a casa.
+async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos) -> Result<bool, Fallo> {
+    let Some(Salida::Cazar { bandidos }) = ctx.memoria.salida.take() else { return Ok(false) };
+    let Some(col) = columna(ctx.puerto.observar(), ctx.yo) else { return Ok(false) };
+    let parada = col.estado == EstadoColumna::ColumnaEstacionada as i32;
+    let sitio = entidades(ctx.puerto.observar()).find_map(|c| match c {
+        Cuerpo::CampamentoBandidos(b) if b.id == bandidos => b.posicion.clone(),
+        _ => None,
+    });
+    let yo = ctx.yo.to_string();
+    match sitio {
+        Some(_) if !parada => {
+            ctx.memoria.salida = Some(Salida::Cazar { bandidos });
+            return Ok(true);
+        }
+        Some(s) if distancia(&s, &posicion(&col, ctx.ahora_ms)) <= d.radio_encuentro => {
+            let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::CampamentoId(bandidos.clone())) });
+            ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: yo.clone(), objetivo, declara_guerra: None })).await?;
+        }
+        _ => {}
+    }
+    ctx.con_pizarra(|p| {
+        if p.encargos.get(&format!("bandido:{bandidos}")) == Some(&yo) {
+            p.encargos.remove(&format!("bandido:{bandidos}"));
+        }
+    });
+    Ok(false)
 }
 
 // ───────────────────────────── Tesorero ─────────────────────────────

@@ -290,7 +290,6 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
         ctx.intentar(&format!("ascenso:{id}"), O::SolicitarAscenso(pb::OrdenSolicitarAscenso { asentamiento_id: id }), ESPERA_TRAS_RECHAZO_MS).await?;
     }
     marcar_pueblo(ctx, d, plaza).await?;
-    colocar_avanzada(ctx, d, plaza).await?;
     reponer_carros(ctx, plaza).await
 }
 
@@ -326,13 +325,13 @@ async fn marcar_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
             _ => None,
         })
         .collect();
-    let nodo = entidades(ctx.puerto.observar())
-        .filter_map(|c| match c {
-            Cuerpo::Nodo(n) if !tomados.contains(&n.id) && n.tipo != "ganado" && n.posicion.as_ref().is_some_and(|p| distancia(p, &centro) <= plaza.radio_potencial) => {
-                Some((distancia(n.posicion.as_ref().unwrap(), &centro), n.id.clone()))
-            }
-            _ => None,
-        })
+    // Los yacimientos salen del mapa público (la vista no los trae todos): el más cercano libre dentro de la zona; el servidor dice si hay ruta y tecnología.
+    let mapa = crate::mapa::de(ctx.puerto).await?;
+    let nodo = mapa
+        .nodos
+        .iter()
+        .filter(|(id, tipo, p)| !tomados.contains(id) && tipo != "ganado" && distancia(p, &centro) <= plaza.radio_potencial && !vetado(ctx, &format!("pueblo:{id}")))
+        .map(|(id, _, p)| (distancia(p, &centro), id.clone()))
         .min();
     let Some((_, nodo)) = nodo else { return Ok(()) };
     if vetado(ctx, &format!("pueblo:{nodo}")) {
@@ -345,12 +344,16 @@ async fn marcar_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
     Ok(())
 }
 
-/// El Gobernador coloca una avanzada (Doc 5.17) hacia la plaza ajena que conoce más cerca o, sin ninguna, hacia el lado más lejano de su campamento de origen: a 4/5 del
-/// radio de su zona, para ver más lejos. ponytail: un punto y un rechazo; el sitio con el mapa (`comprobar_sitio`) cuando haga falta.
-async fn colocar_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+/// Una avanzada (Doc 5.17) hacia la plaza ajena que conoce más cerca o, sin ninguna, en una dirección al azar: a 4/5 del radio de su zona, para ver más lejos. La coloca
+/// un residente sin cargo con su columna en el sitio (`avanzada.fuera_del_sitio` si no): sale, marcha y, parado allí, la coloca.
+/// ponytail: un punto y un rechazo; el sitio con el mapa (`comprobar_sitio`) cuando haga falta.
+async fn colocar_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let cupo = d.avanzadas_por_nivel * plaza.nivel_actual as usize;
-    if plaza.nivel_actual < d.avanzada_nivel_madre || obras_de(ctx, &plaza.id).1 >= cupo || vetado(ctx, &format!("avanzada:{}", plaza.id)) {
-        return Ok(());
+    let clave = format!("avanzada:{}", plaza.id);
+    let yo = ctx.yo.to_string();
+    let libre = ctx.con_pizarra(|p| p.encargos.get(&clave).is_none_or(|h| *h == yo));
+    if plaza.nivel_actual < d.avanzada_nivel_madre || obras_de(ctx, &plaza.id).1 >= cupo || vetado(ctx, &clave) || !libre {
+        return Ok(false);
     }
     let centro = plaza.posicion.clone().unwrap_or_default();
     let hacia = plazas_ajenas(ctx, &plaza.faccion_id).into_iter().min_by_key(|(_, _, p)| distancia(p, &centro)).map(|(_, _, p)| p);
@@ -360,11 +363,14 @@ async fn colocar_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     };
     let r = plaza.radio_potencial as f64 * 0.8;
     let sitio = Punto { x: centro.x + (r * angulo.cos()) as i64, y: centro.y + (r * angulo.sin()) as i64 };
-    let o = O::ColocarAvanzada(pb::OrdenColocarAvanzada { asentamiento_id: plaza.id.clone(), heroe_id: ctx.yo.into(), posicion: Some(sitio) });
-    if ctx.intentar(&format!("avanzada:{}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?.is_some_and(|r| r.resultado == pb::Resultado::OrdenRechazada as i32) {
-        vetar(ctx, &format!("avanzada:{}", plaza.id), 6 * 3_600_000);
+    let o = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
+    if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        return Ok(false);
     }
-    Ok(())
+    ctx.con_pizarra(|p| p.encargos.insert(clave, yo.clone()));
+    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio.clone())) }) })).await?;
+    ctx.memoria.salida = Some(Salida::Avanzada { plaza: plaza.id.clone(), sitio });
+    Ok(true)
 }
 
 /// Lleva a una obra de mapa de su plaza lo que le falta: sale con el carro cargado del almacén de la plaza (lo que quepa), marcha a ella y lo entrega. Una por Facción a la vez.
@@ -507,6 +513,8 @@ pub(crate) enum Salida {
     Fundar { sitio: Punto, intentos: u32 },
     /// Lleva materiales a una obra de mapa de su plaza.
     Entregar { obra: String },
+    /// Va a `sitio` a colocar una avanzada de `plaza`.
+    Avanzada { plaza: String, sitio: Punto },
     /// Va a saquear un pueblo ajeno.
     Saquear { pueblo: String },
     /// Lleva una escuadra a guarnecer una avanzada de su plaza.
@@ -619,7 +627,12 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     if con_cargo {
         return Ok(());
     }
-    if defender(ctx).await? || unirse_a_la_campana(ctx, plaza).await? || llevar_materiales(ctx, plaza).await? || guarnecer_avanzada(ctx, plaza).await? {
+    if defender(ctx).await?
+        || unirse_a_la_campana(ctx, plaza).await?
+        || llevar_materiales(ctx, plaza).await?
+        || colocar_avanzada(ctx, d, plaza).await?
+        || guarnecer_avanzada(ctx, plaza).await?
+    {
         return Ok(());
     }
     // La personalidad decide qué mira antes: fundar, cazar, explorar o salir de campaña.
@@ -1202,6 +1215,20 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                 }
                 _ => Ok(false),
             }
+        }
+        Salida::Avanzada { plaza, sitio } => {
+            if !parada {
+                ctx.memoria.salida = Some(Salida::Avanzada { plaza, sitio });
+                return Ok(true);
+            }
+            if distancia(&sitio, &aqui) <= d.radio_puerta {
+                let o = O::ColocarAvanzada(pb::OrdenColocarAvanzada { asentamiento_id: plaza.clone(), heroe_id: yo.clone(), posicion: Some(aqui) });
+                if ctx.puerto.actuar(o).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
+                    vetar(ctx, &format!("avanzada:{plaza}"), 6 * 3_600_000);
+                }
+            }
+            soltar(ctx, format!("avanzada:{plaza}"));
+            Ok(false)
         }
         Salida::Entregar { obra } => {
             if !parada {

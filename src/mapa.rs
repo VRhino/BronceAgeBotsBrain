@@ -28,6 +28,8 @@ pub struct Mapa {
     /// Los centros de las parcelas de bosque (la madera del mantenimiento) y los yacimientos de piedra.
     parcelas: Vec<Punto>,
     piedras: Vec<Punto>,
+    /// Los yacimientos (piedra, minerales, ganado): id, tipo y posición. Los pueblos extractores se marcan sobre ellos.
+    pub nodos: Vec<(String, String, Punto)>,
 }
 
 impl Mapa {
@@ -44,6 +46,7 @@ impl Mapa {
             campamentos: a.campamentos.iter().filter_map(|c| c.posicion.clone()).collect(),
             parcelas: a.parcelas.iter().filter_map(|x| x.centro.clone()).collect(),
             piedras: a.nodos.iter().filter(|n| n.tipo == "piedra").filter_map(|n| n.posicion.clone()).collect(),
+            nodos: a.nodos.iter().filter_map(|n| Some((n.id.clone(), n.tipo.clone(), n.posicion.clone()?))).collect(),
         })
     }
 
@@ -103,7 +106,7 @@ mod tests {
     #[test]
     fn verde_con_bosque_y_piedra_en_la_zona() {
         let p = |x, y| Punto { x, y };
-        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], campamentos: vec![], parcelas: vec![p(3_000, 0), p(0, 9_000)], piedras: vec![p(0, 5_000)] };
+        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], campamentos: vec![], parcelas: vec![p(3_000, 0), p(0, 9_000)], piedras: vec![p(0, 5_000)], nodos: vec![] };
         assert!(m.viable(&p(0, 0), 6_000, 10_000));
         assert!(!m.viable(&p(0, 0), 4_000, 10_000), "sin piedra en la zona con la que nace");
         assert!(!m.viable(&p(0, 0), 6_000, 8_000), "con un solo bosque al alcance del techo del nivel 1");

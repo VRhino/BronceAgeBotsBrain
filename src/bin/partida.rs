@@ -50,6 +50,39 @@ fn foto(admin: &Puerto, dia: u32) -> serde_json::Value {
     })
 }
 
+/// Lo que se mide al final para la tabla «Para la fase 7» (`Docs/Mecanicas a desarrollar.md` del motor): tropas por tipo (¿se reclutan las de Barracón y Galería?),
+/// reputación de cada Facción, recintos de cada plaza (la empalizada), tecnologías adoptadas y residentes por plaza.
+fn mediciones(admin: &Puerto) -> serde_json::Value {
+    let todo = || admin.observar().ambitos.get("ADMIN:").into_iter().flat_map(|a| a.entidades.values());
+    let mut tropas: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+    let mut reputacion: BTreeMap<String, f64> = BTreeMap::new();
+    let mut recintos: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut tecnologias: BTreeMap<String, usize> = BTreeMap::new();
+    let mut residentes: BTreeMap<String, usize> = BTreeMap::new();
+    for c in todo() {
+        match c {
+            Cuerpo::Escuadron(e) if e.prestada_por_campamento_id.is_none() => {
+                let t = tropas.entry(e.tropa_id.clone()).or_default();
+                t.0 += 1;
+                t.1 += e.cantidad as u64;
+            }
+            Cuerpo::Faccion(f) => {
+                reputacion.insert(f.id.clone(), f.reputacion.as_ref().map_or(0.0, |r| r.valor_en_t0 as f64 / 1000.0));
+            }
+            Cuerpo::Asentamiento(p) => {
+                recintos.insert(p.id.clone(), p.recintos.iter().map(|r| r.nivel).collect());
+                residentes.insert(p.id.clone(), p.casas_compradas.len());
+            }
+            Cuerpo::Tecnologias(t) => {
+                tecnologias.insert(t.faccion_id.clone(), t.adoptadas.len());
+            }
+            _ => {}
+        }
+    }
+    let tropas: BTreeMap<_, _> = tropas.into_iter().map(|(t, (n, s))| (t, json!({"escuadras": n, "soldados": s}))).collect();
+    json!({ "tropas": tropas, "reputacion": reputacion, "recintos": recintos, "tecnologias_adoptadas": tecnologias, "residentes": residentes })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let dias = num("PARTIDA_DIAS", "3")? as u32;
@@ -114,19 +147,29 @@ async fn main() -> Result<(), String> {
         eprintln!("partida: {f}");
         filas.push(f);
     }
+    let medido = mediciones(&admin);
     p.parar().await.map_err(|f| format!("{f:?}"))?;
     admin.cerrar().await;
     let _ = servidor.kill().await;
 
     // El informe.
     let ordenes: Vec<_> = puerto::ordenes_dadas().into_iter().filter(|((_, como), _)| !como.is_empty()).map(|((que, como), n)| json!({"orden": que, "resultado": como, "veces": n})).collect();
-    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes });
+    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido });
     let base = salida.join(format!("partida-{semilla}"));
     std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&informe).unwrap()).map_err(|e| e.to_string())?;
     let mut md = format!("# Partida con bots (semilla {semilla}, {dias} días a ×{factor})\n\n| Día | Facciones | Plazas | Niveles | Héroes (con plaza) | Escuadras (soldados) | Batallas | Caravanas |\n|---|---|---|---|---|---|---|---|\n");
     for f in &informe["filas"].as_array().unwrap().clone() {
         let _ = writeln!(md, "| {} | {} | {} | {} | {} ({}) | {} ({}) | {} | {} |", f["dia"], f["facciones"], f["plazas"], f["niveles"], f["heroes"], f["heroes_con_plaza"], f["escuadras"], f["soldados"], f["batallas"], f["caravanas"]);
     }
+    let m = &informe["mediciones"];
+    md.push_str("\n## Mediciones al final\n\n| Tropa | Escuadras | Soldados |\n|---|---|---|\n");
+    for (t, v) in m["tropas"].as_object().into_iter().flatten() {
+        let _ = writeln!(md, "| {t} | {} | {} |", v["escuadras"], v["soldados"]);
+    }
+    let _ = writeln!(md, "\n- Reputación por Facción: {}", m["reputacion"]);
+    let _ = writeln!(md, "- Recintos por plaza (niveles): {}", m["recintos"]);
+    let _ = writeln!(md, "- Tecnologías adoptadas por Facción: {}", m["tecnologias_adoptadas"]);
+    let _ = writeln!(md, "- Residentes por plaza: {}", m["residentes"]);
     md.push_str("\n## Órdenes de los bots\n\n| Orden | Resultado | Veces |\n|---|---|---|\n");
     for ((que, como), n) in puerto::ordenes_dadas() {
         let _ = writeln!(md, "| {que} | {como} | {n} |");

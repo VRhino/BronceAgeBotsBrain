@@ -976,6 +976,10 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     if escuadras.is_empty() {
         return Ok(false);
     }
+    // El grupo que saldrá: él y los compañeros que están en casa (se le unen en la puerta), hasta 4; cada héroe suma su `poderPorHeroe`.
+    // ponytail: supone que los compañeros traen lo mismo que él; antes se multiplicaba la defensa por los héroes de dentro y nunca salía ninguna campaña.
+    let grupo = plaza.presentes_ids.len().clamp(1, 4) as u32;
+    let poder_grupo = (poder + d.poder_por_heroe) * grupo;
     let mia = plaza.faccion_id.clone();
     let casa = plaza.posicion.clone().unwrap_or_default();
     let ajenas = plazas_ajenas(ctx, &mia);
@@ -986,7 +990,7 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         .filter(|(id, f, _)| plazas_de(f) > 1 && !aliada(ctx, &mia, f) && !protegida(id) && !vetado(ctx, &format!("atacar:{id}")))
         .filter(|(id, _, _)| {
             ctx.con_pizarra(|p| {
-                p.defensas.get(id).is_some_and(|&(defensa, heroes, visto)| t - visto <= VIGENCIA_INSPECCION_MS && poder as f64 > defensa as f64 * personalidad.margen() * (1 + heroes) as f64)
+                p.defensas.get(id).is_some_and(|&(defensa, heroes, visto)| t - visto <= VIGENCIA_INSPECCION_MS && poder_grupo as f64 > (defensa + heroes as u32 * d.poder_por_heroe) as f64 * personalidad.margen())
             })
         })
         .min_by_key(|(id, _, p)| (distancia(p, &casa), id.clone()))

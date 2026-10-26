@@ -38,6 +38,8 @@ pub struct Datos {
     pub poder: HashMap<String, u32>,
     /// El catálogo de tropas reclutables.
     pub tropas: Vec<Tropa>,
+    /// Lo que suma cada héroe al poder de su bando (`Combate.MILITAR.poderPorHeroe`).
+    pub poder_por_heroe: u32,
     /// La velocidad de cada tropa, en unidades por minuto.
     pub velocidad: HashMap<String, f64>,
     /// Lo que consume una columna en marcha frente a parada (`factorConsumoEnMarcha / factorConsumoEstacionado`): los víveres que se ven bajar a la puerta, por esto, en marcha.
@@ -118,6 +120,7 @@ impl Datos {
             costo_caravana_fundacion,
             poder,
             tropas,
+            poder_por_heroe: d["Combate"]["MILITAR"]["poderPorHeroe"].as_u64().unwrap_or(0) as u32,
             velocidad,
             marcha_sobre_parada,
             radio_puerta: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioPuerta"], "radioPuerta")?,

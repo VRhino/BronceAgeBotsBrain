@@ -6,6 +6,7 @@ pub mod cerebro;
 pub mod datos;
 pub mod llegadas;
 pub mod mapa;
+pub mod plaza;
 pub mod puerto;
 pub mod runner;
 

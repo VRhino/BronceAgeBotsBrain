@@ -15,7 +15,7 @@ use contrato::v1::{
 use crate::{
     datos::{self, Datos},
     llegadas::Perfil,
-    mapa,
+    mapa, plaza,
     runner::{Cerebro, Contexto, ESPERA_TRAS_RECHAZO_MS},
     Fallo,
 };
@@ -99,22 +99,22 @@ impl<C: Cerebro<Memoria = Memoria, Pizarra = Pizarra>> Tipos for C {}
 /// Lo que piensa un bot.
 pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> {
     let Some(h) = heroe(ctx.puerto.observar(), ctx.yo) else { return Ok(()) };
-    if h.residencia_id.as_deref().is_some_and(|r| r.starts_with("as-")) {
-        return Ok(()); // con plaza: los cerebros de la plaza (siguiente paso de 7E)
-    }
     let d = datos::de(ctx.puerto).await?;
     rey(ctx).await?;
+    if let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("as-")) {
+        return plaza::con_plaza(ctx, &d, h, &casa).await;
+    }
     mirar(ctx, &d, &h).await?;
     sin_plaza(ctx, &d, h).await
 }
 
 // ───────────────────────────── Lecturas ─────────────────────────────
 
-fn entidades(a: &Almacen) -> impl Iterator<Item = &Cuerpo> {
+pub(crate) fn entidades(a: &Almacen) -> impl Iterator<Item = &Cuerpo> {
     a.ambitos.values().flat_map(|x| x.entidades.values())
 }
 
-fn heroe(a: &Almacen, yo: &str) -> Option<pb::Heroe> {
+pub(crate) fn heroe(a: &Almacen, yo: &str) -> Option<pb::Heroe> {
     entidades(a).find_map(|c| match c {
         Cuerpo::Heroe(h) if h.id == yo => Some(h.clone()),
         _ => None,
@@ -136,7 +136,7 @@ fn campamento(a: &Almacen, id: &str) -> Option<pb::CampamentoMercenarios> {
 }
 
 /// Su columna, si va en una.
-fn columna(a: &Almacen, yo: &str) -> Option<pb::Ejercito> {
+pub(crate) fn columna(a: &Almacen, yo: &str) -> Option<pb::Ejercito> {
     entidades(a).find_map(|c| match c {
         Cuerpo::Ejercito(e) if e.participantes.iter().any(|p| p.heroe_id == yo) => Some(e.clone()),
         _ => None,
@@ -144,7 +144,7 @@ fn columna(a: &Almacen, yo: &str) -> Option<pb::Ejercito> {
 }
 
 /// Dónde está una columna en `t`: la interpolación de su plan (contrato, `common.proto`).
-fn posicion(e: &pb::Ejercito, t: i64) -> Punto {
+pub(crate) fn posicion(e: &pb::Ejercito, t: i64) -> Punto {
     let v = e.plan.as_ref().map(|p| p.vertices.as_slice()).unwrap_or_default();
     let quieto = || e.posicion.clone().unwrap_or_default();
     let Some(primero) = v.first() else { return quieto() };
@@ -162,7 +162,7 @@ fn posicion(e: &pb::Ejercito, t: i64) -> Punto {
     v.last().and_then(|x| x.p.clone()).unwrap_or_else(quieto)
 }
 
-fn distancia(a: &Punto, b: &Punto) -> i64 {
+pub(crate) fn distancia(a: &Punto, b: &Punto) -> i64 {
     (((a.x - b.x) as f64).hypot((b.y - a.y) as f64)) as i64
 }
 

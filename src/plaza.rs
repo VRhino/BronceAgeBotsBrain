@@ -5,6 +5,8 @@
 //! - **Rey**: toda plaza de su Facción tiene Gobernador (el residente de id más bajo) y adopta las tecnologías que le aparecen.
 //! - **Gobernador**: Tesorero, las granjas mínimas, el mercado, los edificios militares, la taberna y el palacio, el primer recinto y la subida de nivel. El servidor dice si se puede
 //!   (coste, gates, sitio): un rechazo espera y se reintenta.
+//! - **Tesorero**: las caravanas comerciales que le caben, los trueques que le proponen (acepta si le sobra lo que entrega), el trueque de supervivencia a tiempo y el mercado
+//!   (vende lo que sobra, compra lo que escasea).
 //! - **Residente**: recluta la mejor tropa que la plaza sepa hacer y guarnece con sus escuadras más fuertes hasta el cupo, sin dejar nunca fuera ninguna.
 
 use contrato::v1::{self as pb, entidad::Cuerpo, orden::Cuerpo as O, orden_marchar_a, ubicacion_heroe::Donde, EstadoColumna, EstadoEdificio};
@@ -31,6 +33,9 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
     let cargos = plaza.cargos.clone().unwrap_or_default();
     if cargos.gobernador_id.as_deref() == Some(ctx.yo) {
         gobernador(ctx, &plaza, &cargos).await?;
+    }
+    if cargos.tesorero_id.as_deref() == Some(ctx.yo) {
+        tesorero(ctx, &plaza).await?;
     }
     reclutar(ctx, d, &plaza).await?;
     guarnecer(ctx, &plaza).await
@@ -194,4 +199,144 @@ async fn guarnecer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Ase
         }
     }
     Ok(())
+}
+
+// ───────────────────────────── Tesorero ─────────────────────────────
+
+/// Por debajo de esta fracción de su capacidad, de un recurso no sobra (ni para pagar ni para vender); por encima de la primera se vende, por debajo de la segunda se compra.
+const COLCHON: f64 = 0.3;
+const EXCEDENTE: f64 = 0.7;
+const ESCASEZ: f64 = 0.2;
+const FRACCION_A_VENDER: f64 = 0.25;
+/// El trueque de supervivencia salta cuando lo que queda de un recurso que baja no cubre estas horas (§16).
+const HORAS_DE_RESERVA: i64 = 4;
+
+/// Cuánto hay de un recurso ahora: su ritmo evaluado en `t`, entre su mínimo y su capacidad.
+fn cantidad(e: &pb::Existencia, t: i64) -> i64 {
+    let Some(r) = e.cantidad.as_ref() else { return 0 };
+    let mut v = if r.en_escalones { r.valor_en_t0 } else { r.valor_en_t0 + r.por_minuto * (t - r.t0_ms).max(0) / 60_000 };
+    if let Some(max) = r.maximo {
+        v = v.min(max);
+    }
+    v.clamp(r.minimo.unwrap_or(0), e.capacidad.max(0))
+}
+
+fn fraccion(e: &pb::Existencia, t: i64) -> f64 {
+    if e.capacidad <= 0 {
+        0.0
+    } else {
+        cantidad(e, t) as f64 / e.capacidad as f64
+    }
+}
+
+async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let mercado = plaza.edificios.iter().any(|e| e.tipo == "mercado" && e.estado == EstadoEdificio::EdificioActivo as i32);
+    if !mercado {
+        return Ok(());
+    }
+    caravanas_comerciales(ctx, plaza).await?;
+    contestar_trueques(ctx, plaza).await?;
+    mercado_y_supervivencia(ctx, plaza).await
+}
+
+/// Todas las caravanas comerciales que le quepan (carro básico con buey), completando antes las que quedaron a medias. El cupo lo dice el servidor al rechazar la siguiente.
+async fn caravanas_comerciales<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let propias: Vec<pb::Caravana> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaComercial as i32 && x.origen_asentamiento_id == plaza.id => Some(x.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut a_medias = false;
+    for c in &propias {
+        match c.carros.first() {
+            None => {
+                a_medias = true;
+                ctx.intentar(&format!("carro:{}", c.id), O::AgregarCarroCaravana(pb::OrdenAgregarCarroCaravana { caravana_id: c.id.clone(), tipo_carro: "basico".into() }), ESPERA_OBRA_MS).await?;
+            }
+            Some(carro) if carro.animal.is_none() => {
+                a_medias = true;
+                let o = O::ComprarAnimalCaravana(pb::OrdenComprarAnimalCaravana { caravana_id: c.id.clone(), carro_indice: 0, tipo_animal: "buey".into() });
+                ctx.intentar(&format!("animal:{}", c.id), o, ESPERA_OBRA_MS).await?;
+            }
+            _ => {}
+        }
+    }
+    if !a_medias {
+        ctx.intentar(&format!("caravana:{}", plaza.id), O::CrearCaravana(pb::OrdenCrearCaravana { asentamiento_id: plaza.id.clone() }), ESPERA_TRAS_RECHAZO_MS).await?;
+    }
+    Ok(())
+}
+
+/// Acepta los trueques que le proponen si le sobra lo que tendría que entregar; si no, los rechaza.
+async fn contestar_trueques<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let propuestos: Vec<(String, bool)> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::AcuerdoTrueque(x) if x.estado == pb::EstadoTrueque::TruequePropuesto as i32 && x.asentamiento_b_id == plaza.id => {
+                let sobra = x.lineas_b.iter().all(|l| plaza.almacen.get(&l.recurso).is_some_and(|e| fraccion(e, t) > COLCHON && cantidad(e, t) >= l.cantidad_total));
+                Some((x.id.clone(), sobra))
+            }
+            _ => None,
+        })
+        .collect();
+    for (id, sobra) in propuestos {
+        let o = if sobra { O::AceptarTrueque(pb::OrdenAceptarTrueque { acuerdo_id: id.clone() }) } else { O::RechazarTrueque(pb::OrdenRechazarTrueque { acuerdo_id: id.clone() }) };
+        ctx.intentar(&format!("trueque:{id}"), o, ESPERA_OBRA_MS).await?;
+    }
+    Ok(())
+}
+
+/// En su mercado: el trueque de supervivencia (lo que baja y no cubre [`HORAS_DE_RESERVA`] se compra a tiempo), y luego vende lo que le sobra y compra lo que le escasea, sin
+/// duplicar órdenes. ponytail: compra en su propio mercado; el trueque con una plaza que lo vende (TypeScript, la pizarra de mostradores) llega con el explorador de plazas.
+async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let activas: Vec<String> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::OrdenMercado(o) if o.asentamiento_id == plaza.id && o.estado == pb::EstadoOrden::OrdenActiva as i32 => Some(o.recurso.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut recursos: Vec<(&String, &pb::Existencia)> = plaza.almacen.iter().collect();
+    recursos.sort_by_key(|(r, _)| (*r).clone());
+    for (recurso, e) in recursos {
+        if e.capacidad <= 0 || activas.contains(recurso) {
+            continue;
+        }
+        let ahora = cantidad(e, t);
+        let baja = e.cantidad.as_ref().map_or(0, |r| if r.en_escalones { 0 } else { -r.por_minuto });
+        let reserva = baja * 60 * HORAS_DE_RESERVA;
+        let (es_compra, n) = if baja > 0 && ahora < reserva {
+            (true, (reserva - ahora).min(e.capacidad - ahora))
+        } else if fraccion(e, t) >= EXCEDENTE {
+            (false, ((ahora as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64)
+        } else if fraccion(e, t) <= ESCASEZ {
+            (true, (e.capacidad as f64 * ESCASEZ) as i64 - ahora)
+        } else {
+            continue;
+        };
+        // Lo pactado va en unidades enteras.
+        let n = n / 1000 * 1000;
+        if n <= 0 {
+            continue;
+        }
+        let tipo = if es_compra { "compra" } else { "venta" };
+        let o = O::ColocarOrdenMercado(pb::OrdenColocarOrdenMercado { asentamiento_id: plaza.id.clone(), tipo: tipo.into(), recurso: recurso.clone(), cantidad: n, precio: None });
+        ctx.intentar(&format!("{tipo}:{}:{recurso}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_cantidad_sigue_su_ritmo_entre_minimo_y_capacidad() {
+        let ritmo = |v, por_minuto| pb::Existencia { cantidad: Some(pb::Ritmo { valor_en_t0: v, t0_ms: 0, por_minuto, ..Default::default() }), capacidad: 100_000 };
+        assert_eq!(cantidad(&ritmo(50_000, -1_000), 10 * 60_000), 40_000);
+        assert_eq!(cantidad(&ritmo(50_000, -1_000), 90 * 60_000), 0, "no baja de cero");
+        assert_eq!(cantidad(&ritmo(90_000, 1_000), 60 * 60_000), 100_000, "ni pasa de la capacidad");
+        assert_eq!(fraccion(&ritmo(25_000, 0), 0), 0.25);
+    }
 }

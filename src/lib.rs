@@ -2,6 +2,7 @@
 
 pub mod acceso;
 pub mod azar;
+pub mod cerebro;
 pub mod llegadas;
 pub mod puerto;
 pub mod runner;

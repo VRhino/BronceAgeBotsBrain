@@ -13,7 +13,7 @@ use std::{
 use contrato::almacen::{clave_de_ambito, Almacen};
 use contrato::v1::{
     mensaje_de_cliente as mc, mensaje_de_servidor as ms, orden, AmbitoTipo, Aviso, Bienvenida, CambiarVista, DecisionReanudacion, MensajeDeCliente, MensajeDeServidor, Orden,
-    Rectangulo, Reloj, ResultadoOrden, TipoCliente,
+    Rectangulo, Reloj, Resultado, ResultadoOrden, TipoCliente,
 };
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
@@ -28,6 +28,12 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const INTENTOS: u32 = 6;
 /// Lo que se espera la respuesta de una orden o de la `VISTA` antes de darla por cortada.
 const SIN_RESPUESTA: Duration = Duration::from_secs(30);
+
+/// `BOTS_TRAZA=1`: cada orden y su resultado, por la salida de errores.
+fn traza() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("BOTS_TRAZA").is_ok_and(|v| v == "1"))
+}
 
 /// El instante de mundo ahora, desde un reloj recibido en `cuando`.
 pub fn mundo_ms((r, cuando): &(Reloj, Instant)) -> i64 {
@@ -56,11 +62,17 @@ pub struct Puerto {
     vista: Option<Rectangulo>,
     /// Cuántas veces ha conectado (la primera incluida).
     pub conexiones: u32,
+    tipo: TipoCliente,
 }
 
 impl Puerto {
     /// Login con `credenciales` en el servidor de `dir` (`127.0.0.1:7878`) y entrada al contrato 05 como `CLIENTE_BOT`.
     pub async fn entrar(dir: &str, credenciales: Credenciales) -> Result<Self, Fallo> {
+        Self::entrar_como(dir, credenciales, TipoCliente::ClienteBot).await
+    }
+
+    /// Como [`Puerto::entrar`], con otra clase de cliente: el batch entra como `CLIENTE_ADMIN_WEB` (con una cuenta de administrador) para acelerar el reloj.
+    pub async fn entrar_como(dir: &str, credenciales: Credenciales, tipo: TipoCliente) -> Result<Self, Fallo> {
         let token = acceso::iniciar_sesion(dir, &credenciales).await?;
         let ms_epoca = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
         let mut p = Self {
@@ -77,6 +89,7 @@ impl Puerto {
             peticiones: 0,
             vista: None,
             conexiones: 0,
+            tipo,
         };
         p.reconectar().await?;
         Ok(p)
@@ -102,13 +115,19 @@ impl Puerto {
     pub async fn actuar(&mut self, cuerpo: orden::Cuerpo) -> Result<ResultadoOrden, Fallo> {
         self.peticiones += 1;
         let o = Orden { peticion_id: format!("{}-{}", self.prefijo, self.peticiones), cuerpo: Some(cuerpo), ..Default::default() };
-        match self.intentar(&o).await {
+        let r = match self.intentar(&o).await {
             Err(Fallo::Red(_)) => {
                 self.reconectar().await?;
                 self.intentar(&o).await
             }
             r => r,
+        };
+        if traza() {
+            let que = format!("{:?}", o.cuerpo.as_ref().unwrap());
+            let como = r.as_ref().map(|r| r.rechazo.as_ref().map_or_else(|| format!("{:?}", Resultado::try_from(r.resultado).unwrap_or_default()), |x| x.codigo.clone()));
+            eprintln!("{} {} → {como:?}", self.credenciales.nick, que.split('(').next().unwrap_or(&que));
         }
+        r
     }
 
     /// Mira una zona del mapa (en milésimas de unidad) y aplica la `Foto` de su `VISTA`. Se recuerda: al reconectar se vuelve a abrir.
@@ -214,7 +233,7 @@ impl Puerto {
         let (ws, _) = connect_async(format!("ws://{}/", self.dir)).await.map_err(|e| Fallo::Red(e.to_string()))?;
         self.ws = Some(ws);
         self.ultima = 0;
-        let mut hola = self.almacen.hola(&self.token, TipoCliente::ClienteBot);
+        let mut hola = self.almacen.hola(&self.token, self.tipo);
         hola.version_cliente = concat!("bots-", env!("CARGO_PKG_VERSION")).into();
         hola.compresiones = vec!["zstd".into()];
         self.enviar(mc::Cuerpo::Hola(hola)).await?;

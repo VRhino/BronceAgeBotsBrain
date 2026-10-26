@@ -65,7 +65,12 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
     /// La pizarra de su Facción (o la suya, si aún no tiene): lo que se cuentan sus bots, como amigos por el chat de voz.
     pub fn con_pizarra<R>(&self, f: impl FnOnce(&mut C::Pizarra) -> R) -> R {
         let clave = self.faccion().unwrap_or_else(|| format!("sin-faccion:{}", self.yo));
-        f(self.pizarras.lock().unwrap().entry(clave).or_default())
+        self.con_pizarra_en(&clave, f)
+    }
+
+    /// Una pizarra por su nombre, para lo que comparten bots que aún no son de la misma Facción (unos amigos que acaban de llegar).
+    pub fn con_pizarra_en<R>(&self, clave: &str, f: impl FnOnce(&mut C::Pizarra) -> R) -> R {
+        f(self.pizarras.lock().unwrap().entry(clave.into()).or_default())
     }
 
     /// Como [`Puerto::actuar`], pero tras un rechazo no se reintenta la misma `clave` hasta pasados `espera_ms` de mundo (`None`: se dejó sin intentar). El rechazo es información.

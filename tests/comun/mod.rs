@@ -18,6 +18,7 @@ pub async fn servidor(datos: &std::path::Path) -> Option<(tokio::process::Child,
         .env("BRONZEAGE_MUNDO", mundo)
         .env("BRONZEAGE_DATOS", datos)
         .env("CODIGO_REGISTRO_BOTS", "bots")
+        .env("ADMINISTRADORES", "admin")
         .stdout(Stdio::null())
         .kill_on_drop(true)
         .spawn()
@@ -31,3 +32,16 @@ pub async fn servidor(datos: &std::path::Path) -> Option<(tokio::process::Child,
     panic!("el servidor no abrió {dir}");
 }
 
+
+/// Pone el reloj de mundo a `factor` × tiempo real, con la cuenta de administración `admin`.
+#[allow(dead_code)]
+pub async fn acelerar(dir: &str, factor: i64) {
+    use bronce_age_bots_brain::{acceso, Credenciales, Puerto};
+    use contrato::v1::{orden::Cuerpo as O, OrdenControlarReloj, Resultado, TipoCliente};
+    let c = Credenciales { nick: "admin".into(), clave: "clave de admin".into() };
+    let _ = acceso::registrar(dir, &c, "").await;
+    let mut p = Puerto::entrar_como(dir, c, TipoCliente::ClienteAdminWeb).await.expect("entrar como administración");
+    let r = p.actuar(O::ControlarReloj(OrdenControlarReloj { accion: "fijar_factor".into(), factor_milesimas: Some(factor * 1000), hasta_ms: None })).await.unwrap();
+    assert_eq!(r.resultado, Resultado::OrdenAceptada as i32, "{r:?}");
+    p.cerrar().await;
+}

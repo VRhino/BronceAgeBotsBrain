@@ -985,6 +985,16 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     let ajenas = plazas_ajenas(ctx, &mia);
     let plazas_de = |f: &str| ajenas.iter().filter(|(_, x, _)| x == f).count();
     let protegida = |id: &str| entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Asentamiento(a) if a.id == id && a.protegida_hasta_ms.is_some_and(|h| h > t)));
+    if std::env::var("BOTS_DEPURA").is_ok() {
+        for (id, f, _) in &ajenas {
+            if let Some((defensa, heroes, visto)) = ctx.con_pizarra(|p| p.defensas.get(id).copied()) {
+                eprintln!(
+                    "DEPURA campana {} {:?} poder_grupo {poder_grupo} defensa {defensa} heroes {heroes} edad_min {} plazas_de {} aliada {} protegida {} vetado {}",
+                    plaza.id, personalidad, (t - visto) / 60_000, plazas_de(f), aliada(ctx, &mia, f), protegida(id), vetado(ctx, &format!("atacar:{id}"))
+                );
+            }
+        }
+    }
     let objetivo = ajenas
         .iter()
         .filter(|(id, f, _)| plazas_de(f) > 1 && !aliada(ctx, &mia, f) && !protegida(id) && !vetado(ctx, &format!("atacar:{id}")))
@@ -1448,7 +1458,69 @@ async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
     }
     caravanas_comerciales(ctx, plaza).await?;
     contestar_trueques(ctx, plaza).await?;
+    proponer_trueque(ctx, plaza).await?;
     mercado_y_supervivencia(ctx, plaza).await
+}
+
+/// Cada cuánto propone un trueque el Tesorero: el mercantil, más a menudo. ponytail: a calibrar con el batch.
+const ENTRE_TRUEQUES_MS: i64 = 6 * 3_600_000;
+
+/// Comercio entre bots (Comercio_Caravanas §4): el Tesorero propone un trueque a la plaza conocida más cercana, de otra Facción que no esté en guerra con la suya o, si
+/// no hay, de la suya: da de lo que le sobra (por encima de [`EXCEDENTE`]) a cambio de lo que le escasea (por debajo de [`ESCASEZ`]), uno por uno. La otra plaza lo
+/// acepta si le sobra lo que entrega (`contestar_trueques`), y las caravanas comerciales de las dos lo llevan solas. Entre Facciones distintas mueve la reputación.
+async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let clave = format!("proponer:{}", plaza.id);
+    if vetado(ctx, &clave) {
+        return Ok(());
+    }
+    let unidades = |n: i64| n / 1000 * 1000;
+    let mut sobra: Vec<(&String, i64)> = plaza
+        .almacen
+        .iter()
+        .filter(|(_, e)| fraccion(e, t) >= EXCEDENTE)
+        .map(|(r, e)| (r, unidades(((cantidad(e, t) as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    let mut falta: Vec<(&String, i64)> = plaza
+        .almacen
+        .iter()
+        .filter(|(_, e)| fraccion(e, t) <= ESCASEZ)
+        .map(|(r, e)| (r, unidades((e.capacidad as f64 * ESCASEZ) as i64 - cantidad(e, t))))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    sobra.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), (*r).clone()));
+    falta.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), (*r).clone()));
+    let (Some((da, n_da)), Some((pide, n_pide))) = (sobra.first(), falta.first()) else { return Ok(()) };
+    let n = (*n_da).min(*n_pide);
+    if n <= 0 {
+        return Ok(());
+    }
+    // La plaza con la que comerciar: la más cercana de otra Facción que no esté en guerra con la suya; si no, una propia.
+    let mia = plaza.faccion_id.clone();
+    let centro = plaza.posicion.clone().unwrap_or_default();
+    let en_guerra = |ctx: &Contexto<'_, C>, otra: &str| {
+        entidades(ctx.puerto.observar()).any(|c| {
+            matches!(c, Cuerpo::Relacion(r) if r.estado == pb::EstadoRelacion::RelacionActiva as i32 && r.tipo == pb::TipoRelacion::RelacionGuerra as i32
+                && ((r.faccion_a_id == mia && r.faccion_b_id == otra) || (r.faccion_a_id == otra && r.faccion_b_id == mia)))
+        })
+    };
+    let ajena = plazas_ajenas(ctx, &mia).into_iter().filter(|(_, f, _)| !en_guerra(ctx, f)).min_by_key(|(_, _, p)| distancia(p, &centro)).map(|(id, _, _)| id);
+    let propia = entidades(ctx.puerto.observar()).find_map(|c| match c {
+        Cuerpo::Asentamiento(a) if a.faccion_id == mia && a.id != plaza.id => Some(a.id.clone()),
+        _ => None,
+    });
+    let Some(otra) = ajena.or(propia) else { return Ok(()) };
+    let o = O::ProponerTrueque(pb::OrdenProponerTrueque {
+        asentamiento_a_id: plaza.id.clone(),
+        lineas_a: vec![pb::orden_proponer_trueque::LineasA { recurso: (*da).clone(), cantidad: n }],
+        asentamiento_b_id: otra,
+        lineas_b: vec![pb::orden_proponer_trueque::LineasB { recurso: (*pide).clone(), cantidad: n }],
+    });
+    let entre = if Personalidad::de(&mia) == Personalidad::Mercantil { ENTRE_TRUEQUES_MS / 3 } else { ENTRE_TRUEQUES_MS };
+    vetar(ctx, &clave, entre);
+    ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?;
+    Ok(())
 }
 
 /// Presión Fiscal (§15): con el oro escaso (por debajo de [`ESCASEZ`] de su capacidad, o bajando) y la población que pide la subida siguiente ya en la plaza, el Tesorero

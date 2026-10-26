@@ -904,7 +904,8 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
         Cuerpo::Faccion(x) if x.id == f => Some(x.ciudadanos_ids.len()),
         _ => None,
     });
-    let libre = ctx.con_pizarra(|p| p.encargos.get("explorador").is_none_or(|h| *h == yo));
+    // El encargo de explorador caduca: si quien lo tenía perdió el plan (un reinicio, una batida sin camino), otro lo toma al día siguiente.
+    let libre = ctx.con_pizarra(|p| p.encargos.get("explorador").is_none_or(|h| *h == yo)) || !vetado(ctx, "explorador");
     if ciudadanos.unwrap_or(0) < 3 || !libre {
         return Ok(false);
     }
@@ -922,6 +923,7 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
         return Ok(false);
     }
     ctx.con_pizarra(|p| p.encargos.insert("explorador".into(), yo.clone()));
+    vetar(ctx, "explorador", 24 * 3_600_000);
     match objetivo {
         Some(objetivo) => {
             let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(objetivo.clone())) });

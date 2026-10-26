@@ -229,7 +229,8 @@ async fn rey<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> 
         let orden = O::ResponderSolicitud(pb::OrdenResponderSolicitud { faccion_id: f.id.clone(), heroe_id: h.clone(), aceptar: true });
         ctx.intentar(&format!("aceptar:{h}"), orden, 10 * 60_000).await?;
     }
-    Ok(())
+    // La diplomacia, con plaza o sin ella: la Facción derrotada no tiene plazas y su Rey tiene que poder dejarse anexionar.
+    plaza::diplomacia(ctx, &f.id).await
 }
 
 /// Mira el anillo alrededor de donde está y apunta en la pizarra los bandidos que ve.

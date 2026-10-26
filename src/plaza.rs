@@ -45,7 +45,7 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
         gobernador(ctx, d, &plaza, &cargos).await?;
     }
     if cargos.tesorero_id.as_deref() == Some(ctx.yo) {
-        tesorero(ctx, &plaza).await?;
+        tesorero(ctx, d, &plaza).await?;
     }
     let es_rey = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Faccion(f) if f.id == plaza.faccion_id && f.rey_id.as_deref() == Some(ctx.yo)));
     if es_rey || cargos.gobernador_id.as_deref() == Some(ctx.yo) || cargos.sacerdote_id.as_deref() == Some(ctx.yo) {
@@ -187,18 +187,31 @@ async fn rey<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> 
         let o = O::AdoptarTecnologia(pb::OrdenAdoptarTecnologia { faccion_id: f.clone(), tecnologia_id: t.clone() });
         ctx.intentar(&format!("tecnologia:{t}"), o, ESPERA_TRAS_RECHAZO_MS).await?;
     }
-    diplomacia(ctx, &f).await
+    Ok(())
 }
 
 /// La diplomacia mínima del Rey bot (pregunta 6 de la fase 7): acepta la alianza que le proponen (salvo un militarista que tenga más plazas que quien la propone), no
-/// entrega su Facción (rechaza vasallajes, anexiones y fusiones, como el TypeScript) y pide la paz en sus guerras cuando pierde una plaza o cuando se la piden a él.
+/// entrega su Facción (rechaza vasallajes, anexiones y fusiones, como el TypeScript) salvo a quien la derrotó cuando se queda sin plazas, propone la anexión a las que derrota y pide la paz en sus guerras cuando pierde una plaza o cuando se la piden a él.
 /// El resto de la diplomacia queda para `Ideas a diseñar.md`.
-async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: &str) -> Result<(), Fallo> {
+pub(crate) async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: &str) -> Result<(), Fallo> {
     let a = ctx.puerto.observar();
     let plazas = |x: &str| entidades(a).filter(|c| matches!(c, Cuerpo::Asentamiento(p) if p.faccion_id == x)).count();
     let mias = plazas(f);
     let militarista = Personalidad::de(f) == Personalidad::Militarista;
+    let derrotada_por = entidades(a).find_map(|c| match c {
+        Cuerpo::Faccion(x) if x.id == f => x.derrotada_por.clone().filter(|d| !d.is_empty()),
+        _ => None,
+    });
     let mut respuestas: Vec<(String, O)> = Vec::new();
+    // Las que derrotó (sin plazas, `derrotada_por` = la suya): les propone la anexión (§16: una Facción de bots derrotada por otra se le anexiona).
+    // ponytail: la que colapsó sin vencedor (sus plazas en ruinas) sigue como está; sus héroes vuelven a los campamentos por las reglas del motor.
+    for c in entidades(a) {
+        if let Cuerpo::Faccion(x) = c {
+            if x.id != f && x.derrotada_por.as_deref() == Some(f) {
+                respuestas.push((format!("anexar:{}", x.id), O::ProponerAnexion(pb::OrdenProponerAnexion { faccion_a_id: f.into(), faccion_b_id: x.id.clone() })));
+            }
+        }
+    }
     for c in entidades(a) {
         let Cuerpo::Propuesta(p) = c else { continue };
         let o = match &p.clase {
@@ -206,7 +219,10 @@ async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: &str) -> Re
                 let aceptar = r.tipo == pb::TipoRelacion::RelacionAlianza as i32 && !(militarista && mias > plazas(&r.faccion_a_id));
                 O::ResponderRelacion(pb::OrdenResponderRelacion { propuesta_id: p.id.clone(), aceptar })
             }
-            Some(pb::propuesta::Clase::Anexion(x)) if x.absorbida_id == f => O::ResponderAnexion(pb::OrdenResponderAnexion { propuesta_id: p.id.clone(), aceptar: false }),
+            // Sin plazas y derrotada por otra Facción, se deja anexionar por ella (§16); si no, no entrega su Facción.
+            Some(pb::propuesta::Clase::Anexion(x)) if x.absorbida_id == f => {
+                O::ResponderAnexion(pb::OrdenResponderAnexion { propuesta_id: p.id.clone(), aceptar: mias == 0 && derrotada_por.as_deref() == Some(x.absorbente_id.as_str()) })
+            }
             Some(pb::propuesta::Clase::Fusion(x)) if x.faccion_b_id == f => O::ResponderFusion(pb::OrdenResponderFusion { propuesta_id: p.id.clone(), aceptar: false }),
             _ => continue,
         };
@@ -254,7 +270,10 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
             let cuantos = r.minimo.map_or(faltan.len(), |m| m.saturating_sub(hechos));
             q.extend(faltan.into_iter().take(cuantos).cloned());
         }
-        q.extend(["mercado", "barracon", "galeriaDeTiro", "taberna", "palacio"].into_iter().filter(|t| tiene(plaza, t) == 0).map(String::from));
+        // Con el oro escaso, ni taberna ni palacio: el oro, para reclutar (§15).
+        let t = ctx.ahora_ms;
+        let oro_de_sobra = plaza.almacen.get("oro").is_some_and(|e| fraccion(e, t) >= COLCHON);
+        q.extend(["mercado", "barracon", "galeriaDeTiro", "taberna", "palacio"].into_iter().filter(|t| tiene(plaza, t) == 0 && (oro_de_sobra || !matches!(*t, "taberna" | "palacio"))).map(String::from));
         q.retain(|t| d.nivel_para_construir.get(t).copied().unwrap_or(1) <= nivel);
         q
     };
@@ -997,7 +1016,7 @@ async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::As
     let cuenta = ctx.con_pizarra(|p| plazas.iter().map(|id| (p.residencias.values().filter(|r| *r == id).count(), id.clone())).collect::<Vec<_>>());
     let aqui = cuenta.iter().find(|(_, id)| *id == plaza.id).map_or(0, |(n, _)| *n);
     let menos = cuenta.into_iter().filter(|(_, id)| *id != plaza.id).min();
-    let Some((_, destino)) = menos.filter(|(n, _)| aqui >= n + 2) else { return Ok(()) };
+    let Some((_, destino)) = menos.filter(|(n, _)| aqui >= n + 2) else { return rotar_guarnicion(ctx, plaza).await };
     let yo = ctx.yo.to_string();
     let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
     if !aceptada(&ctx.intentar(&format!("mudarse:{destino}"), salida, ESPERA_TRAS_RECHAZO_MS).await?) {
@@ -1005,6 +1024,47 @@ async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::As
     }
     // Ya vive allí: `volver_a_casa` le lleva y le hace entrar.
     ctx.puerto.actuar(O::CambiarResidencia(pb::OrdenCambiarResidencia { destino_id: destino, heroe_id: yo })).await?;
+    Ok(())
+}
+
+/// Rotación de guarnición (§15): con la guarnición de su plaza llena y dos escuadras libres o más, se muda con ellas a la plaza de su Facción que no tiene guarnición, y
+/// al llegar entra como ejército (`guarnecer`): así refuerza la plaza que lo necesita sin esperar a una conquista.
+async fn rotar_guarnicion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let a = ctx.puerto.observar();
+    let dentro: u32 = entidades(a)
+        .filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if plaza.guarnicion_ids.contains(&e.id) => Some(e.cantidad),
+            _ => None,
+        })
+        .sum();
+    let escuadras = libres(ctx);
+    if escuadras.len() < 2 || dentro < plaza.cupo_guarnicion {
+        return Ok(());
+    }
+    let destino = entidades(ctx.puerto.observar()).find_map(|c| match c {
+        Cuerpo::Asentamiento(p) if p.faccion_id == plaza.faccion_id && p.id != plaza.id && p.guarnicion_ids.is_empty() => Some(p.id.clone()),
+        _ => None,
+    });
+    let Some(destino) = destino else { return Ok(()) };
+    let clave = format!("rotar:{destino}");
+    if vetado(ctx, &clave) {
+        return Ok(());
+    }
+    vetar(ctx, &clave, 24 * 3_600_000); // uno por día y plaza
+    let yo = ctx.yo.to_string();
+    let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
+        asentamiento_id: plaza.id.clone(),
+        heroe_id: yo.clone(),
+        escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(),
+        objetivo: None,
+        politica_de_union: None,
+        carga: None,
+    });
+    if aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        repostar(ctx, Some(plaza.id.clone())).await?;
+        // Ya vive allí: `volver_a_casa` le lleva y, en la puerta, entra con `guarnecer`.
+        ctx.puerto.actuar(O::CambiarResidencia(pb::OrdenCambiarResidencia { destino_id: destino, heroe_id: yo })).await?;
+    }
     Ok(())
 }
 
@@ -1335,7 +1395,8 @@ fn fraccion(e: &pb::Existencia, t: i64) -> f64 {
     }
 }
 
-async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    presion_fiscal(ctx, d, plaza).await?;
     let mercado = plaza.edificios.iter().any(|e| e.tipo == "mercado" && e.estado == EstadoEdificio::EdificioActivo as i32);
     if !mercado {
         return Ok(());
@@ -1343,6 +1404,23 @@ async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     caravanas_comerciales(ctx, plaza).await?;
     contestar_trueques(ctx, plaza).await?;
     mercado_y_supervivencia(ctx, plaza).await
+}
+
+/// Presión Fiscal (§15): con el oro escaso (por debajo de [`ESCASEZ`] de su capacidad, o bajando) y la población que pide la subida siguiente ya en la plaza, el Tesorero
+/// activa la política: recauda más a costa de crecer menos, cuando crecer ya no es lo que falta. ponytail: el criterio, a calibrar con el batch.
+async fn presion_fiscal<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    if plaza.politicas_activas.iter().any(|p| p.politica_id == "presion_fiscal") {
+        return Ok(());
+    }
+    let oro_escaso = plaza.almacen.get("oro").is_some_and(|e| fraccion(e, t) < ESCASEZ || e.cantidad.as_ref().is_some_and(|r| r.por_minuto < 0));
+    let pesants = plaza.poblacion.as_ref().and_then(|p| p.pesants.as_ref()).map_or(0, |r| r.valor_en_t0);
+    let poblada = d.requisitos.get(&(plaza.nivel_actual + 1)).is_none_or(|r| pesants >= r.pesants);
+    if oro_escaso && poblada {
+        let o = O::ActivarPolitica(pb::OrdenActivarPolitica { asentamiento_id: plaza.id.clone(), cargo: "tesorero".into(), politica_id: "presion_fiscal".into() });
+        ctx.intentar(&format!("presion_fiscal:{}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
+    }
+    Ok(())
 }
 
 /// Todas las caravanas comerciales que le quepan (carro básico con buey), completando antes las que quedaron a medias. El cupo lo dice el servidor al rechazar la siguiente.

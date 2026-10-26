@@ -57,6 +57,12 @@ pub struct Datos {
     pub nivel_para_construir: HashMap<String, u32>,
     /// Lo que pide subir a cada nivel.
     pub requisitos: HashMap<u32, Requisito>,
+    /// Pueblos extractores: el nivel de la madre que pide y cuántos admite por nivel.
+    pub pueblos_nivel_madre: u32,
+    pub pueblos_por_nivel: HashMap<u32, usize>,
+    /// Avanzadas: el nivel de la madre para la primera (la atalaya) y cuántas admite por nivel de la madre.
+    pub avanzada_nivel_madre: u32,
+    pub avanzadas_por_nivel: usize,
 }
 
 impl Datos {
@@ -102,6 +108,9 @@ impl Datos {
                 Some((n.parse().ok()?, requisito))
             })
             .collect();
+        let pueblos = &eco["PUEBLOS_EXTRACTORES"];
+        let pueblos_por_nivel = pueblos["cupoPorNivel"].as_object().into_iter().flatten().filter_map(|(n, c)| Some((n.parse().ok()?, c.as_u64()? as usize))).collect();
+        let avanzadas = &eco["AVANZADAS"];
         let anillo = &d["Generacion_Del_Mundo"]["CAMPAMENTOS_BANDIDOS"]["anillo"];
         let territorio = &v["reglas"]["territorio"];
         Ok(Self {
@@ -121,6 +130,10 @@ impl Datos {
             techo_nivel_1: territorio["techos"][0].as_i64().ok_or_else(|| falta("techos"))?,
             nivel_para_construir,
             requisitos,
+            pueblos_nivel_madre: pueblos["nivelMadreMinimo"].as_u64().unwrap_or(2) as u32,
+            pueblos_por_nivel,
+            avanzada_nivel_madre: avanzadas["nivelMadre"]["atalaya"].as_u64().unwrap_or(2) as u32,
+            avanzadas_por_nivel: avanzadas["cupoPorNivelDeLaMadre"].as_u64().unwrap_or(1) as usize,
         })
     }
 

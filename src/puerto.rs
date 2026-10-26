@@ -1,0 +1,298 @@
+//! El puerto de un bot (`Docs/Arquitectura/12_NPC_Fuera_Del_Motor.md` §4 del motor): lo único que un cerebro conoce del mundo. **Observar** es lo que el servidor le manda por sus
+//! ámbitos, con su niebla, guardado en un [`Almacen`]; **actuar** es una orden del contrato 05 con la autorización de cualquier jugador. Hay un solo adaptador, el remoto: el WebSocket del
+//! contrato 05, como un jugador, nunca dentro del motor.
+//!
+//! Reanudar es reconectar (contrato 05 §7): ante un corte, un hueco de secuencia o un token caducado, el puerto vuelve a entrar con lo que conserva (`Almacen::hola`) y el servidor manda
+//! solo lo que falta. Una orden cortada se reenvía con el mismo `peticion_id`: si ya se aplicó, vuelve `ORDEN_DUPLICADA` y no se aplica dos veces.
+
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use contrato::almacen::{clave_de_ambito, Almacen};
+use contrato::v1::{
+    mensaje_de_cliente as mc, mensaje_de_servidor as ms, orden, AmbitoTipo, Aviso, Bienvenida, CambiarVista, DecisionReanudacion, MensajeDeCliente, MensajeDeServidor, Orden,
+    Rectangulo, Reloj, ResultadoOrden, TipoCliente,
+};
+use futures_util::{SinkExt, StreamExt};
+use prost::Message as _;
+use tokio::{net::TcpStream, time::timeout};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+use crate::{acceso, Credenciales, Fallo};
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Intentos de conexión antes de rendirse; entre uno y otro la espera se dobla desde 250 ms (≈ 8 s en total).
+const INTENTOS: u32 = 6;
+/// Lo que se espera la respuesta de una orden o de la `VISTA` antes de darla por cortada.
+const SIN_RESPUESTA: Duration = Duration::from_secs(30);
+
+pub struct Puerto {
+    dir: String,
+    credenciales: Credenciales,
+    token: String,
+    ws: Option<Ws>,
+    ultima: u64,
+    /// La `Bienvenida` de la última conexión: héroe, Facción, mundo y, sin héroe, los campamentos donde nacer.
+    pub bienvenida: Bienvenida,
+    almacen: Almacen,
+    /// El último `Reloj` recibido y cuándo llegó.
+    reloj: (Reloj, Instant),
+    /// Los avisos que llegaron (`reloj.cambiado`, `sesion.reemplazada`...).
+    pub avisos: Vec<Aviso>,
+    /// Hace únicos los `peticion_id` de la cuenta también entre reinicios del proceso.
+    prefijo: String,
+    peticiones: u64,
+    vista: Option<Rectangulo>,
+    /// Cuántas veces ha conectado (la primera incluida).
+    pub conexiones: u32,
+}
+
+impl Puerto {
+    /// Login con `credenciales` en el servidor de `dir` (`127.0.0.1:7878`) y entrada al contrato 05 como `CLIENTE_BOT`.
+    pub async fn entrar(dir: &str, credenciales: Credenciales) -> Result<Self, Fallo> {
+        let token = acceso::iniciar_sesion(dir, &credenciales).await?;
+        let ms_epoca = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+        let mut p = Self {
+            dir: dir.into(),
+            prefijo: format!("{}-{ms_epoca}", credenciales.nick),
+            credenciales,
+            token,
+            ws: None,
+            ultima: 0,
+            bienvenida: Bienvenida::default(),
+            almacen: Almacen::default(),
+            reloj: (Reloj::default(), Instant::now()),
+            avisos: Vec::new(),
+            peticiones: 0,
+            vista: None,
+            conexiones: 0,
+        };
+        p.reconectar().await?;
+        Ok(p)
+    }
+
+    /// Lo que ve: sus ámbitos con su niebla y los hechos que le llegaron.
+    pub fn observar(&self) -> &Almacen {
+        &self.almacen
+    }
+
+    /// Los hechos que llegaron desde la última vez, que dejan de guardarse.
+    pub fn hechos(&mut self) -> Vec<(String, contrato::v1::EventoDominio)> {
+        std::mem::take(&mut self.almacen.hechos)
+    }
+
+    /// El instante de mundo ahora, según el último reloj recibido.
+    pub fn mundo_ms(&self) -> i64 {
+        let (r, cuando) = &self.reloj;
+        if r.pausado {
+            return r.mundo_ms;
+        }
+        r.mundo_ms + (cuando.elapsed().as_millis() as i64) * r.factor_milesimas as i64 / 1000
+    }
+
+    /// Da una orden y aplica todo lo que llega hasta su resultado (respuesta causal: al volver, [`Puerto::observar`] ya tiene lo que cambió). Un corte se reintenta una vez tras reconectar,
+    /// con el mismo `peticion_id`: si ya se había aplicado, el resultado es `ORDEN_DUPLICADA`.
+    pub async fn actuar(&mut self, cuerpo: orden::Cuerpo) -> Result<ResultadoOrden, Fallo> {
+        self.peticiones += 1;
+        let o = Orden { peticion_id: format!("{}-{}", self.prefijo, self.peticiones), cuerpo: Some(cuerpo), ..Default::default() };
+        match self.intentar(&o).await {
+            Err(Fallo::Red(_)) => {
+                self.reconectar().await?;
+                self.intentar(&o).await
+            }
+            r => r,
+        }
+    }
+
+    /// Mira una zona del mapa (en milésimas de unidad) y aplica la `Foto` de su `VISTA`. Se recuerda: al reconectar se vuelve a abrir.
+    pub async fn mirar(&mut self, r: Rectangulo) -> Result<(), Fallo> {
+        self.vista = Some(r);
+        match self.abrir_vista().await {
+            Err(Fallo::Red(_)) => self.reconectar().await,
+            Err(f) => {
+                self.vista = None;
+                Err(f)
+            }
+            ok => ok,
+        }
+    }
+
+    /// Aplica lo que llegue sin pedirlo (lo que hacen los demás, el reloj) durante `cuanto` como mucho; devuelve cuántas `Delta` llegaron. Un bot conectado tiene que atender su sesión: el
+    /// servidor descarta a quien no lee.
+    pub async fn atender(&mut self, cuanto: Duration) -> Result<usize, Fallo> {
+        let fin = Instant::now() + cuanto;
+        let mut deltas = 0;
+        while let Some(queda) = fin.checked_duration_since(Instant::now()) {
+            match timeout(queda, self.recibir()).await {
+                Err(_) => break,
+                Ok(Ok(ms::Cuerpo::Delta(_))) => deltas += 1,
+                Ok(Ok(_)) => {}
+                Ok(Err(Fallo::Red(_))) => self.reconectar().await?,
+                Ok(Err(f)) => return Err(f),
+            }
+        }
+        Ok(deltas)
+    }
+
+    /// Corta la conexión sin despedirse, como un corte de red (para probar la reanudación).
+    pub fn cortar(&mut self) {
+        self.ws = None;
+    }
+
+    pub async fn cerrar(mut self) {
+        if let Some(mut ws) = self.ws.take() {
+            let _ = ws.close(None).await;
+        }
+    }
+
+    async fn intentar(&mut self, o: &Orden) -> Result<ResultadoOrden, Fallo> {
+        self.enviar(mc::Cuerpo::Orden(o.clone())).await?;
+        let esperar = async {
+            loop {
+                if let ms::Cuerpo::Resultado(r) = self.recibir().await? {
+                    if r.peticion_id == o.peticion_id {
+                        return Ok(r);
+                    }
+                }
+            }
+        };
+        timeout(SIN_RESPUESTA, esperar).await.unwrap_or_else(|_| Err(Fallo::Red("sin respuesta a la orden".into())))
+    }
+
+    async fn abrir_vista(&mut self) -> Result<(), Fallo> {
+        let r = self.vista.clone();
+        self.enviar(mc::Cuerpo::Vista(CambiarVista { rectangulo: r })).await?;
+        let esperar = async {
+            loop {
+                match self.recibir().await? {
+                    ms::Cuerpo::Foto(f) if f.ambito.as_ref().is_some_and(|a| a.tipo == AmbitoTipo::AmbitoVista as i32) => return Ok(()),
+                    ms::Cuerpo::Aviso(a) if a.codigo.starts_with("vista.") => return Err(Fallo::Vista(a.codigo)),
+                    _ => {}
+                }
+            }
+        };
+        timeout(SIN_RESPUESTA, esperar).await.unwrap_or_else(|_| Err(Fallo::Red("sin respuesta a la vista".into())))
+    }
+
+    /// Vuelve a entrar con lo que conserva, con esperas crecientes; un token caducado o rechazado se renueva con un login.
+    async fn reconectar(&mut self) -> Result<(), Fallo> {
+        let mut espera = Duration::from_millis(250);
+        let mut ultimo = Fallo::Red("sin intentos".into());
+        for _ in 0..INTENTOS {
+            match self.conectar().await {
+                Ok(()) => return Ok(()),
+                Err(Fallo::Sesion(e)) if e.codigo == "token_invalido" => {
+                    self.token = acceso::iniciar_sesion(&self.dir, &self.credenciales).await?;
+                    ultimo = Fallo::Sesion(e);
+                }
+                Err(Fallo::Red(e)) => {
+                    tokio::time::sleep(espera).await;
+                    espera *= 2;
+                    ultimo = Fallo::Red(e);
+                }
+                Err(f) => return Err(f),
+            }
+        }
+        Err(ultimo)
+    }
+
+    async fn conectar(&mut self) -> Result<(), Fallo> {
+        self.ws = None;
+        let (ws, _) = connect_async(format!("ws://{}/", self.dir)).await.map_err(|e| Fallo::Red(e.to_string()))?;
+        self.ws = Some(ws);
+        self.ultima = 0;
+        let mut hola = self.almacen.hola(&self.token, TipoCliente::ClienteBot);
+        hola.version_cliente = concat!("bots-", env!("CARGO_PKG_VERSION")).into();
+        hola.compresiones = vec!["zstd".into()];
+        self.enviar(mc::Cuerpo::Hola(hola)).await?;
+        let b = match timeout(SIN_RESPUESTA, self.siguiente()).await.unwrap_or_else(|_| Err(Fallo::Red("sin Bienvenida".into())))? {
+            ms::Cuerpo::Bienvenida(b) => b,
+            otro => return Err(Fallo::Red(format!("se esperaba la Bienvenida: {otro:?}"))),
+        };
+        self.conexiones += 1;
+        // Lo que ya no le toca (y la `VISTA`, que no se reanuda) se descarta.
+        let suscritos: HashSet<String> = b.ambitos.iter().map(|a| clave_de_ambito(&a.ambito)).collect();
+        self.almacen.ambitos.retain(|k, _| suscritos.contains(k));
+        self.reloj = (b.reloj.clone().unwrap_or_default(), Instant::now());
+        let pendientes = b.ambitos.iter().filter(|a| a.decision != DecisionReanudacion::ReanudaSinNovedad as i32).count();
+        self.bienvenida = b;
+        for _ in 0..pendientes {
+            timeout(SIN_RESPUESTA, self.recibir()).await.unwrap_or_else(|_| Err(Fallo::Red("sin la reanudación".into())))?;
+        }
+        if self.vista.is_some() {
+            self.abrir_vista().await?;
+        }
+        Ok(())
+    }
+
+    /// El siguiente mensaje, aplicado: al almacén lo de los ámbitos, el reloj del `Pong` y de los avisos.
+    async fn recibir(&mut self) -> Result<ms::Cuerpo, Fallo> {
+        let m = self.siguiente().await?;
+        match &m {
+            ms::Cuerpo::Pong(p) => {
+                if let Some(r) = &p.reloj {
+                    self.reloj = (r.clone(), Instant::now());
+                }
+            }
+            ms::Cuerpo::Aviso(a) => {
+                if let Some(r) = &a.reloj {
+                    self.reloj = (r.clone(), Instant::now());
+                }
+                self.avisos.push(a.clone());
+            }
+            otro => self.almacen.aplicar(otro),
+        }
+        Ok(m)
+    }
+
+    /// El siguiente mensaje del servidor, descomprimido y con la secuencia comprobada. Un error fatal es un `Fallo` (`interno`, que es el de un cliente lento descartado, se trata como un
+    /// corte); uno que no lo es se devuelve como mensaje.
+    async fn siguiente(&mut self) -> Result<ms::Cuerpo, Fallo> {
+        let ws = self.ws.as_mut().ok_or_else(|| Fallo::Red("sin conexión".into()))?;
+        let b = loop {
+            match ws.next().await {
+                Some(Ok(Message::Binary(b))) => break b,
+                Some(Ok(Message::Close(_))) | None => return Err(self.caido("el servidor cerró".into())),
+                Some(Err(e)) => return Err(self.caido(e.to_string())),
+                Some(Ok(_)) => {}
+            }
+        };
+        let decodificado = if b.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            zstd::bulk::decompress(&b, 64 << 20).map_err(|e| e.to_string()).and_then(|v| MensajeDeServidor::decode(v.as_slice()).map_err(|e| e.to_string()))
+        } else {
+            MensajeDeServidor::decode(&b[..]).map_err(|e| e.to_string())
+        };
+        let m = decodificado.map_err(|e| self.caido(format!("mensaje ilegible: {e}")))?;
+        if m.secuencia != self.ultima + 1 {
+            return Err(self.caido(format!("hueco de secuencia: {} tras {}", m.secuencia, self.ultima)));
+        }
+        self.ultima = m.secuencia;
+        match m.cuerpo {
+            Some(ms::Cuerpo::Error(e)) if e.fatal && e.codigo == "interno" => Err(self.caido(format!("interno: {}", e.mensaje))),
+            Some(ms::Cuerpo::Error(e)) if e.fatal => {
+                self.ws = None;
+                Err(Fallo::Sesion(e))
+            }
+            Some(c) => Ok(c),
+            None => Err(self.caido("mensaje sin cuerpo".into())),
+        }
+    }
+
+    fn caido(&mut self, por: String) -> Fallo {
+        self.ws = None;
+        Fallo::Red(por)
+    }
+
+    async fn enviar(&mut self, cuerpo: mc::Cuerpo) -> Result<(), Fallo> {
+        let ws = self.ws.as_mut().ok_or_else(|| Fallo::Red("sin conexión".into()))?;
+        // ponytail: se manda sin comprimir (el servidor acepta las dos); comprimir las órdenes si algún día pesan.
+        let bytes = MensajeDeCliente { cuerpo: Some(cuerpo) }.encode_to_vec();
+        if let Err(e) = ws.send(Message::Binary(bytes.into())).await {
+            return Err(self.caido(e.to_string()));
+        }
+        Ok(())
+    }
+}

@@ -10,7 +10,7 @@ use tokio::{
 use crate::Fallo;
 
 /// Con lo que entra una cuenta: el nick (el servidor lo recorta y pasa a minúsculas) y la clave.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Credenciales {
     pub nick: String,
     pub clave: String,

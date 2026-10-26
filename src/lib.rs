@@ -1,10 +1,14 @@
 //! Bots de BronzeAge: juegan desde fuera del motor, solo por el contrato 05, como cualquier jugador.
 
 pub mod acceso;
+pub mod azar;
+pub mod llegadas;
 pub mod puerto;
+pub mod runner;
 
 pub use acceso::Credenciales;
 pub use puerto::Puerto;
+pub use runner::{Cerebro, Contexto, Proceso};
 
 /// Por qué no salió algo.
 #[derive(Debug)]
@@ -17,4 +21,6 @@ pub enum Fallo {
     Acceso { estado: u16, codigo: String },
     /// La `VISTA` no se abre (`vista.invalida`, `vista.sin_derecho`).
     Vista(String),
+    /// El registro del runner no se lee o no se escribe, o no es de esta partida.
+    Registro(String),
 }

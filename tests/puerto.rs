@@ -3,38 +3,11 @@
 //! Necesita el binario del servidor (`cargo build --release -p servicio` en el motor; o `BRONZEAGE_SERVIDOR_BIN`) y un artefacto de mundo (`BRONZEAGE_MUNDO`, por defecto
 //! `../BronzeAgeFase0/generador/salida/mundo`). Sin ellos se omite.
 
-use std::{path::PathBuf, process::Stdio, time::Duration};
-
 use bronce_age_bots_brain::{acceso, Credenciales, Puerto};
 use contrato::v1::{self as pb, orden::Cuerpo as O, DecisionReanudacion, Resultado, TipoEntidad};
 
-fn existe(var: &str, defecto: &str) -> Option<PathBuf> {
-    let p = std::env::var(var).map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(defecto));
-    p.exists().then_some(p)
-}
-
-/// Arranca el servidor en un puerto libre con una carpeta de datos nueva y espera a que conteste.
-async fn servidor(datos: &std::path::Path) -> Option<(tokio::process::Child, String)> {
-    let bin = existe("BRONZEAGE_SERVIDOR_BIN", &format!("../BronzeAgeFase0/target/release/bronzeage-servidor{}", std::env::consts::EXE_SUFFIX))?;
-    let mundo = existe("BRONZEAGE_MUNDO", "../BronzeAgeFase0/generador/salida/mundo")?;
-    let dir = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let hijo = tokio::process::Command::new(bin)
-        .env("BRONZEAGE_DIRECCION", &dir)
-        .env("BRONZEAGE_MUNDO", mundo)
-        .env("BRONZEAGE_DATOS", datos)
-        .env("CODIGO_REGISTRO_BOTS", "bots")
-        .stdout(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("arrancar el servidor");
-    for _ in 0..600 {
-        if tokio::net::TcpStream::connect(&dir).await.is_ok() {
-            return Some((hijo, dir));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("el servidor no abrió {dir}");
-}
+mod comun;
+use comun::servidor;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn un_bot_juega_por_el_contrato_y_reanuda_tras_un_corte() {
@@ -73,7 +46,7 @@ async fn un_bot_juega_por_el_contrato_y_reanuda_tras_un_corte() {
 
     // Lo acumulado es lo que daría una conexión nueva, sin nada guardado.
     let mut ahora = bot.observar().contenido();
-    let nuevo = Puerto::entrar(&dir, c).await.expect("entrar de nuevo");
+    let mut nuevo = Puerto::entrar(&dir, c).await.expect("entrar de nuevo");
     let mut limpio = nuevo.observar().contenido();
     nuevo.cerrar().await;
     ahora.retain(|k, _| !k.starts_with("VISTA:"));

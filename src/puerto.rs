@@ -29,6 +29,14 @@ const INTENTOS: u32 = 6;
 /// Lo que se espera la respuesta de una orden o de la `VISTA` antes de darla por cortada.
 const SIN_RESPUESTA: Duration = Duration::from_secs(30);
 
+/// El instante de mundo ahora, desde un reloj recibido en `cuando`.
+pub fn mundo_ms((r, cuando): &(Reloj, Instant)) -> i64 {
+    if r.pausado {
+        return r.mundo_ms;
+    }
+    r.mundo_ms + (cuando.elapsed().as_millis() as i64) * r.factor_milesimas as i64 / 1000
+}
+
 pub struct Puerto {
     dir: String,
     credenciales: Credenciales,
@@ -86,11 +94,7 @@ impl Puerto {
 
     /// El instante de mundo ahora, según el último reloj recibido.
     pub fn mundo_ms(&self) -> i64 {
-        let (r, cuando) = &self.reloj;
-        if r.pausado {
-            return r.mundo_ms;
-        }
-        r.mundo_ms + (cuando.elapsed().as_millis() as i64) * r.factor_milesimas as i64 / 1000
+        mundo_ms(&self.reloj)
     }
 
     /// Da una orden y aplica todo lo que llega hasta su resultado (respuesta causal: al volver, [`Puerto::observar`] ya tiene lo que cambió). Un corte se reintenta una vez tras reconectar,
@@ -142,7 +146,13 @@ impl Puerto {
         self.ws = None;
     }
 
-    pub async fn cerrar(mut self) {
+    /// El reloj de mundo tal como llegó, con cuándo: para quien lo comparte con otros bots.
+    pub fn reloj(&self) -> (Reloj, Instant) {
+        self.reloj.clone()
+    }
+
+    /// Cierra la conexión como quien cierra el cliente; lo que ve se conserva y la siguiente orden vuelve a entrar con ello.
+    pub async fn cerrar(&mut self) {
         if let Some(mut ws) = self.ws.take() {
             let _ = ws.close(None).await;
         }

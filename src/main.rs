@@ -11,7 +11,7 @@ async fn main() -> Result<(), String> {
         Ok(()) | Err(Fallo::Acceso { estado: 409, .. }) => {}
         Err(f) => return Err(format!("alta: {f:?}")),
     }
-    let p = Puerto::entrar(&dir, c).await.map_err(|f| format!("entrar: {f:?}"))?;
+    let mut p = Puerto::entrar(&dir, c).await.map_err(|f| format!("entrar: {f:?}"))?;
     let b = &p.bienvenida;
     println!("héroe {:?}, Facción {:?}, {} campamentos para elegir", b.heroe_id, b.faccion_id, b.campamentos_para_elegir.len());
     for (k, a) in &p.observar().ambitos {

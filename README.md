@@ -14,3 +14,7 @@ Prueba contra el servidor real (se omite si falta el binario o el artefacto de m
 cargo build --release -p servicio --manifest-path ../BronzeAgeFase0/Cargo.toml
 BRONZEAGE_MUNDO=<carpeta con mundo-*.bin> cargo test
 ```
+
+## El runner (7D)
+
+`Proceso` (`src/runner.rs`) maneja a todos los bots de una partida, cada uno con su conexión: las altas según el plan de llegadas (`src/llegadas.rs`, D56-D57: grupos de cinco amigos al mismo campamento, solitarios y tardíos), el horario de conexión (D55, `conectarse`/`desconectarse`), el ritmo (cada `cada_ms` de mundo, o antes si un hecho nombra a su héroe), la pizarra por Facción y la memoria desechable, que define cada `Cerebro`. Guarda un registro JSON (cuentas, héroes, perfiles y llegadas hechas) para volver con los mismos héroes; si el servidor tiene otro mundo, se niega a arrancar.

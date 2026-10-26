@@ -79,6 +79,9 @@ pub struct Pizarra {
     pub(crate) defensas: BTreeMap<String, (u32, usize, i64)>,
     /// Cuándo salió el explorador a la última batida en busca de plazas ajenas.
     pub(crate) batida_en: Option<i64>,
+    /// Lo que un rechazo vetó para toda la Facción hasta un instante (`fundar` con el cupo de plazas lleno, atacar una plaza protegida): las esperas de cada bot son suyas,
+    /// y sin esto cada residente vuelve a probar lo que a otro ya le dijeron que no.
+    pub(crate) vetos: BTreeMap<String, i64>,
     /// La campaña que sale de cada plaza y espera en la puerta: su columna, a qué plaza va, quién la lleva y hasta cuándo se le puede unir uno.
     pub(crate) campanas: BTreeMap<String, (String, String, String, i64)>,
     /// Cuándo acabó el último explorador su vuelta al anillo de cada campamento.

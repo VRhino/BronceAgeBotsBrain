@@ -270,6 +270,16 @@ const BATIDA: (i64, i64) = (200_000, 600_000);
 const PASOS_DE_BATIDA: u32 = 8;
 const ENTRE_BATIDAS_MS: i64 = 24 * 3_600_000;
 
+fn vetado<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, clave: &str) -> bool {
+    let t = ctx.ahora_ms;
+    ctx.con_pizarra(|p| p.vetos.get(clave).is_some_and(|&hasta| hasta > t))
+}
+
+fn vetar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, clave: &str, ms: i64) {
+    let hasta = ctx.ahora_ms + ms;
+    ctx.con_pizarra(|p| p.vetos.insert(clave.into(), hasta));
+}
+
 /// Sus escuadras propias fuera de la guarnición y con gente.
 fn libres<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
     entidades(ctx.puerto.observar())
@@ -333,9 +343,15 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
     if plaza.nivel_actual < 2 || plaza.casas_compradas.len() < RESIDENTES_PARA_EXPANDIR || !paga || ya || escuadras.is_empty() {
         return Ok(false);
     }
+    if vetado(ctx, "fundar") {
+        return Ok(false);
+    }
     let centro = plaza.posicion.clone().unwrap_or_default();
     let Some(sitio) = crate::cerebro::sitio_para_fundar(ctx, d, &centro, ANILLO_PLAZA).await? else { return Ok(false) };
     let lanzada = ctx.intentar(&format!("fundar:{}", plaza.id), O::LanzarCaravanaFundacion(pb::OrdenLanzarCaravanaFundacion { origen_asentamiento_id: plaza.id.clone() }), 24 * 3_600_000).await?;
+    if lanzada.as_ref().and_then(|r| r.rechazo.as_ref()).is_some_and(|x| x.codigo == "fundacion.cap_alcanzado") {
+        vetar(ctx, "fundar", 24 * 3_600_000);
+    }
     let Some(caravana) = lanzada.filter(|r| r.resultado == pb::Resultado::OrdenAceptada as i32).and_then(|r| r.creadas.first().map(|c| c.id.clone())) else { return Ok(false) };
     let yo = ctx.yo.to_string();
     // Sin objetivo (`objetivo.no_soportado`): el rumbo, después, con `marchar_a`.
@@ -478,7 +494,7 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     let protegida = |id: &str| entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Asentamiento(a) if a.id == id && a.protegida_hasta_ms.is_some_and(|h| h > t)));
     let objetivo = ajenas
         .iter()
-        .filter(|(id, f, _)| plazas_de(f) > 1 && !aliada(ctx, &mia, f) && !protegida(id))
+        .filter(|(id, f, _)| plazas_de(f) > 1 && !aliada(ctx, &mia, f) && !protegida(id) && !vetado(ctx, &format!("atacar:{id}")))
         .filter(|(id, _, _)| {
             ctx.con_pizarra(|p| {
                 p.defensas.get(id).is_some_and(|&(defensa, heroes, visto)| t - visto <= VIGENCIA_INSPECCION_MS && poder as f64 > defensa as f64 * MARGEN_SOBRE_DEFENSA * (1 + heroes) as f64)
@@ -705,6 +721,10 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                 Some((_, p)) if distancia(&p, &aqui) <= d.radio_encuentro => {
                     let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::AsentamientoId(plaza.clone())) });
                     let r = ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: yo, objetivo, declara_guerra: Some(true) })).await?;
+                    // Protegida (recién fundada o conquistada): nadie de la Facción vuelve a por ella en un día.
+                    if r.rechazo.as_ref().is_some_and(|x| x.codigo == "combate.plaza_protegida") {
+                        vetar(ctx, &format!("atacar:{plaza}"), 24 * 3_600_000);
+                    }
                     // Aceptado: el resultado se ve la próxima vez.
                     let sigue = r.resultado == pb::Resultado::OrdenAceptada as i32;
                     if sigue {

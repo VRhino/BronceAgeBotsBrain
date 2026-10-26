@@ -3,7 +3,7 @@
 //! con lo que puede vencer, abre los alijos que pisa, vuelve, vacía el carro y, si su Facción ya tiene una plaza, se muda a ella.
 //!
 //! El orden de las órdenes sigue a los bots del batch de Rust (`crates/batch/src/simmil/pol.rs`) y las decisiones al cerebro TypeScript (`typescript-final`,
-//! `src/bots/cerebro/sinPlaza.ts`). Las cifras de reglas que el contrato no manda van aquí como placeholders marcados (`ponytail:`).
+//! `src/bots/cerebro/sinPlaza.ts`). Las cifras de reglas salen del archivo de datos de juego del motor ([`crate::datos`]) y el terreno, del mapa público ([`crate::mapa`]).
 
 use std::collections::BTreeMap;
 
@@ -13,21 +13,25 @@ use contrato::v1::{
 };
 
 use crate::{
+    datos::{self, Datos},
     llegadas::Perfil,
+    mapa,
     runner::{Cerebro, Contexto, ESPERA_TRAS_RECHAZO_MS},
     Fallo,
 };
 
 /// La leva que pide prestada: la milicia de lanceros (con las tres tropas comería el triple).
 const PRESTAMO: &str = "milicia_lanceros";
-/// ponytail: poder de un lancero de leva (TypeScript: 25 de poder 2 = 50 por escuadra); sacarlo del catálogo de tropas cuando el contrato lo publique.
-const PODER_POR_LANCERO: u32 = 2;
-/// ponytail: el anillo de bandidos de un campamento (`crates/batch/src/sim.rs`, `ANILLO_CAMPAMENTO`), en milésimas.
-const ANILLO: (i64, i64) = (30_000, 120_000);
-/// ponytail: a qué distancia de un sitio se está en él (la puerta, un alijo), en milésimas.
-const RADIO_PUERTA: i64 = 3_000;
-/// Lo que mira alrededor al pensar: el anillo entero.
-const MIRA: i64 = ANILLO.1 + 20_000;
+/// Una unidad en las `Cantidades` del contrato (milésimas): lo almacenado va en unidades enteras.
+const UNIDAD: i64 = 1000;
+/// Lo que mira alrededor al pensar, más allá del anillo de bandidos.
+const MARGEN_VISTA: i64 = 20_000;
+/// Dónde buscar otro sitio para fundar si `fundar` dice que no: cerca de donde está (`crates/batch/src/simmil/pol.rs`); y cuántas veces.
+const OTRO_SITIO: (i64, i64) = (20_000, 60_000);
+const INTENTOS_DE_FUNDAR: u32 = 3;
+/// Lo que vale «estoy dentro y listo» en la pizarra, y lo que el que lleva al grupo espera en la puerta a que se le unan.
+const LISTO_MS: i64 = 15 * 60_000;
+const ESPERA_GRUPO_MS: i64 = 10 * 60_000;
 /// Puntos de la vuelta al anillo del explorador.
 const VUELTA: u32 = 8;
 /// Lo que vale un bandido apuntado en la pizarra, y lo que espera respuesta a una solicitud de ingreso antes de fundar la suya.
@@ -39,6 +43,8 @@ const ESPERA_SOLICITUD_MS: i64 = 2 * 3_600_000;
 pub struct Memoria {
     plan: Option<Plan>,
     solicitud: Option<(String, i64)>,
+    /// Los lanceros que llegó a tener en su leva: con menos, la repone.
+    leva_max: u32,
 }
 
 enum Plan {
@@ -46,10 +52,16 @@ enum Plan {
     Explorar { inicio: u32, paso: u32 },
     /// Va a por un campamento de bandidos.
     Cazar { bandidos: String },
+    /// Lleva al grupo: espera en la puerta, desde `desde`, a que se le unan `cuantos` para ir a por `bandidos`.
+    Esperar { bandidos: String, cuantos: usize, desde: i64 },
+    /// Va en la columna de un compañero; `salio`, ya se alejó de la puerta (volver a ella es volver a casa).
+    Unirse { salio: bool },
     /// Vuelve a su campamento.
     Volver,
     /// Va a vivir a la plaza de su Facción.
     Mudarse,
+    /// Lleva la Caravana de Fundación a `sitio` para fundar; `intentos`, los sitios donde `fundar` ya dijo que no.
+    Fundar { sitio: Punto, intentos: u32 },
 }
 
 /// Lo que se cuentan los bots de una Facción: los bandidos que vieron (los campamentos de bandidos no tienen memoria en la vista) y quién explora qué anillo.
@@ -59,6 +71,10 @@ pub struct Pizarra {
     explorador: BTreeMap<String, String>,
     /// Cuándo acabó el último explorador su vuelta al anillo de cada campamento.
     explorado: BTreeMap<String, i64>,
+    /// Quién está dentro de qué campamento, listo para salir a cazar, con el poder de su leva y hasta cuándo vale.
+    listos: BTreeMap<String, (String, u32, i64)>,
+    /// La columna que sale de un campamento a cazar en grupo y espera en la puerta: la columna, quién la lleva y hasta cuándo.
+    salidas: BTreeMap<String, (String, String, i64)>,
     /// La Facción de cada Rey que la apuntó: los amigos buscan la de su líder; los tardíos, una cualquiera. ponytail: hace de la lista pública de Facciones, que el contrato no manda.
     facciones: BTreeMap<String, String>,
 }
@@ -86,9 +102,10 @@ pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), 
     if h.residencia_id.as_deref().is_some_and(|r| r.starts_with("as-")) {
         return Ok(()); // con plaza: los cerebros de la plaza (siguiente paso de 7E)
     }
+    let d = datos::de(ctx.puerto).await?;
     rey(ctx).await?;
-    mirar(ctx, &h).await?;
-    sin_plaza(ctx, h).await
+    mirar(ctx, &d, &h).await?;
+    sin_plaza(ctx, &d, h).await
 }
 
 // ───────────────────────────── Lecturas ─────────────────────────────
@@ -160,11 +177,11 @@ fn tropa_en_campamento(a: &Almacen, yo: &str) -> Vec<pb::Escuadron> {
 }
 
 /// El poder de la leva que lleva en su columna.
-fn poder_en_columna(a: &Almacen, yo: &str, columna: &str) -> u32 {
+fn poder_en_columna(d: &Datos, a: &Almacen, yo: &str, columna: &str) -> u32 {
     entidades(a)
         .filter_map(|c| match c {
             Cuerpo::Escuadron(e) if e.heroe_id == yo && matches!(e.contenedor.as_ref().and_then(|c| c.donde.as_ref()), Some(Contenedor::EjercitoId(x)) if x == columna) => {
-                Some(e.cantidad * PODER_POR_LANCERO)
+                Some(d.poder_de(e))
             }
             _ => None,
         })
@@ -197,14 +214,15 @@ async fn rey<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> 
 }
 
 /// Mira el anillo alrededor de donde está y apunta en la pizarra los bandidos que ve.
-async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) -> Result<(), Fallo> {
+async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
     let aqui = match h.ubicacion.as_ref().and_then(|u| u.donde.as_ref()) {
         Some(Donde::CampamentoId(k)) => campamento(ctx.puerto.observar(), k).and_then(|k| k.posicion),
         _ => columna(ctx.puerto.observar(), ctx.yo).map(|e| posicion(&e, t)),
     };
     let Some(p) = aqui else { return Ok(()) };
-    let r = pb::Rectangulo { min: Some(Punto { x: p.x - MIRA, y: p.y - MIRA }), max: Some(Punto { x: p.x + MIRA, y: p.y + MIRA }) };
+    let mira = d.anillo.1 + MARGEN_VISTA;
+    let r = pb::Rectangulo { min: Some(Punto { x: p.x - mira, y: p.y - mira }), max: Some(Punto { x: p.x + mira, y: p.y + mira }) };
     match ctx.puerto.mirar(r).await {
         Err(Fallo::Vista(_)) => return Ok(()), // sin derecho a ver: piensa con lo que tiene
         r => r?,
@@ -222,7 +240,7 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) -> R
     Ok(())
 }
 
-async fn sin_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: pb::Heroe) -> Result<(), Fallo> {
+async fn sin_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: pb::Heroe) -> Result<(), Fallo> {
     let dentro = match h.ubicacion.as_ref().and_then(|u| u.donde.as_ref()) {
         Some(Donde::CampamentoId(k)) => Some(k.clone()),
         _ => None,
@@ -239,8 +257,8 @@ async fn sin_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: pb::Heroe) -
     }
     let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("camp-")) else { return Ok(()) };
     match dentro {
-        Some(_) => en_el_campamento(ctx, &casa).await,
-        None => en_campo(ctx, &h, &casa).await,
+        Some(_) => en_el_campamento(ctx, d, &casa).await,
+        None => en_campo(ctx, d, &h, &casa).await,
     }
 }
 
@@ -309,36 +327,88 @@ async fn mudarse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, faccion_id: &str,
 
 /// Sale del campamento, con su tropa (`con_tropa`) o sin ella; el rumbo se da después con `marchar_a`, como el batch.
 async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool) -> Result<bool, Fallo> {
+    salir_con(ctx, campamento, con_tropa, None).await
+}
+
+/// Como [`salir`], con la política de unión de su columna (`aceptar`: los compañeros se le unen en la puerta).
+async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool, politica: Option<&str>) -> Result<bool, Fallo> {
     let escuadron_ids = if con_tropa { tropa_en_campamento(ctx.puerto.observar(), ctx.yo).into_iter().map(|e| e.id).collect() } else { vec![] };
-    let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: campamento.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union: None, objetivo: None });
-    Ok(aceptada(&ctx.intentar(&format!("salir:{campamento}"), o, 10 * 60_000).await?))
+    let politica_de_union = politica.map(String::from);
+    let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: campamento.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union, objetivo: None });
+    let sale = aceptada(&ctx.intentar(&format!("salir:{campamento}"), o, 10 * 60_000).await?);
+    if sale {
+        let yo = ctx.yo.to_string();
+        ctx.con_pizarra(|p| p.listos.remove(&yo));
+    }
+    Ok(sale)
 }
 
 /// Dentro de su campamento: la leva, y salir a cazar lo que puede vencer o, sin presa conocida, a explorar el anillo.
-async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str) -> Result<(), Fallo> {
+async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<(), Fallo> {
     let a = ctx.puerto.observar();
-    let tropa = tropa_en_campamento(a, ctx.yo);
-    if !tropa.iter().any(|e| e.prestada_por_campamento_id.is_some()) {
+    let leva: Vec<u32> = tropa_en_campamento(a, ctx.yo).iter().filter(|e| e.prestada_por_campamento_id.is_some()).map(|e| e.cantidad).collect();
+    let lanceros: u32 = leva.iter().sum();
+    ctx.memoria.leva_max = ctx.memoria.leva_max.max(lanceros);
+    if leva.is_empty() {
         ctx.intentar("prestamo", O::PedirPrestamo(pb::OrdenPedirPrestamo { tropa_ids: vec![PRESTAMO.into()] }), ESPERA_TRAS_RECHAZO_MS).await?;
-    } else {
+    } else if lanceros < ctx.memoria.leva_max {
         ctx.intentar("reponer", O::ReponerPrestamo(pb::OrdenReponerPrestamo {}), ESPERA_TRAS_RECHAZO_MS).await?;
     }
     let a = ctx.puerto.observar();
-    let Some(puerta) = campamento(a, casa).and_then(|k| k.posicion) else { return Ok(()) };
-    let poder: u32 = tropa_en_campamento(a, ctx.yo).iter().map(|e| e.cantidad * PODER_POR_LANCERO).sum();
+    let Some(k) = campamento(a, casa) else { return Ok(()) };
+    let puerta = k.posicion.clone().unwrap_or_default();
+    // Su Facción aún no tiene plaza (si la tuviera, ya se habría mudado): el fondo, la caravana y fundar.
+    if let Some(caravana) = caravana_propia(a, ctx.yo) {
+        return salir_a_fundar(ctx, d, casa, &caravana, &puerta).await;
+    }
+    if let Some(f) = heroe(a, ctx.yo).and_then(|h| h.faccion_id) {
+        if aportar_y_comprar(ctx, d, &k, &f).await? {
+            return Ok(());
+        }
+    }
+    let a = ctx.puerto.observar();
+    let poder: u32 = tropa_en_campamento(a, ctx.yo).iter().map(|e| d.poder_de(e)).sum();
     let t = ctx.ahora_ms;
-    // La presa: el bandido apuntado del anillo más cercano que puede vencer.
+    let yo = ctx.yo.to_string();
+    // Un compañero acaba de salir y le espera en la puerta: se le une.
+    let salida = ctx.con_pizarra(|p| p.salidas.get(casa).filter(|(_, lider, hasta)| *lider != yo && *hasta > t).map(|(e, _, _)| e.clone()));
+    if let Some(ejercito_id) = salida {
+        if poder > 0 && salir(ctx, casa, true).await? {
+            let r = ctx.puerto.actuar(O::UnirseEnCampo(pb::OrdenUnirseEnCampo { ejercito_id, heroe_id: yo.clone() })).await?;
+            ctx.memoria.plan = (r.resultado == Resultado::OrdenAceptada as i32).then_some(Plan::Unirse { salio: false });
+        }
+        return Ok(());
+    }
+    // Los que están dentro y listos, con su poder: juntos pueden con más.
+    let grupo: Vec<(String, u32)> = ctx.con_pizarra(|p| {
+        if poder > 0 {
+            p.listos.insert(yo.clone(), (casa.into(), poder, t + LISTO_MS));
+        }
+        p.listos.retain(|_, (_, _, hasta)| *hasta > t);
+        p.listos.iter().filter(|(_, (k, _, _))| k == casa).map(|(h, (_, poder, _))| (h.clone(), *poder)).collect()
+    });
+    let juntos: u32 = grupo.iter().map(|(_, p)| p).sum();
+    // La presa: el bandido apuntado del anillo más cercano que pueden vencer los que están listos.
     let presa = ctx.con_pizarra(|p| {
         p.bandidos
             .iter()
-            .filter(|(_, (pos, poder_b, _))| *poder_b < poder && distancia(pos, &puerta) <= ANILLO.1)
+            .filter(|(_, (pos, poder_b, _))| *poder_b < juntos && distancia(pos, &puerta) <= d.anillo.1)
             .min_by_key(|(id, (pos, _, _))| (distancia(pos, &puerta), (*id).clone()))
-            .map(|(id, (pos, _, _))| (id.clone(), pos.clone()))
+            .map(|(id, (pos, poder_b, _))| (id.clone(), pos.clone(), *poder_b))
     });
-    if let Some((bandidos, sitio)) = presa {
-        if salir(ctx, casa, true).await? {
-            ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: ctx.yo.into(), objetivo: a_punto(sitio) })).await?;
-            ctx.memoria.plan = Some(Plan::Cazar { bandidos });
+    if let Some((bandidos, sitio, poder_b)) = presa {
+        if poder_b < poder {
+            // Solo puede: sale derecho a ella.
+            if salir(ctx, casa, true).await? {
+                ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(sitio) })).await?;
+                ctx.memoria.plan = Some(Plan::Cazar { bandidos });
+            }
+        } else if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar")).await? {
+            // Lleva al grupo el de menor id: sale, espera en la puerta y los demás se le unen al pensar.
+            if let Some(col) = columna(ctx.puerto.observar(), &yo) {
+                ctx.con_pizarra(|p| p.salidas.insert(casa.into(), (col.id, yo, t + ESPERA_GRUPO_MS)));
+                ctx.memoria.plan = Some(Plan::Esperar { bandidos, cuantos: grupo.len(), desde: t });
+            }
         }
         return Ok(());
     }
@@ -354,7 +424,7 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &s
 }
 
 /// Fuera: abre los alijos que pisa y sigue su plan; sin plan, vuelve a casa.
-async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe, casa: &str) -> Result<(), Fallo> {
+async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe, casa: &str) -> Result<(), Fallo> {
     let a = ctx.puerto.observar();
     let Some(col) = columna(a, ctx.yo) else { return Ok(()) };
     let Some(puerta) = campamento(a, casa).and_then(|k| k.posicion) else { return Ok(()) };
@@ -362,7 +432,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe, c
     let parada = col.estado == EstadoColumna::ColumnaEstacionada as i32;
     let alijos: Vec<String> = entidades(a)
         .filter_map(|c| match c {
-            Cuerpo::Alijo(x) if x.posicion.as_ref().is_some_and(|p| distancia(p, &aqui) <= RADIO_PUERTA) && !h.alijos_abiertos.contains(&x.id) => Some(x.id.clone()),
+            Cuerpo::Alijo(x) if x.posicion.as_ref().is_some_and(|p| distancia(p, &aqui) <= d.radio_puerta) && !h.alijos_abiertos.contains(&x.id) => Some(x.id.clone()),
             _ => None,
         })
         .collect();
@@ -370,18 +440,46 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe, c
         ctx.intentar(&format!("alijo:{alijo}"), O::AbrirAlijo(pb::OrdenAbrirAlijo { alijo_id: alijo.clone() }), ESPERA_TRAS_RECHAZO_MS).await?;
     }
     let yo = ctx.yo.to_string();
+    if col.lider_id != yo {
+        // Va donde va quien la lleva; de vuelta en la puerta, se separa y entra (se entra solo).
+        let lejos = distancia(&puerta, &aqui) > d.radio_puerta;
+        let salio = matches!(ctx.memoria.plan, Some(Plan::Unirse { salio: true })) || lejos;
+        if salio && !lejos && parada {
+            ctx.puerto.actuar(O::SepararseDelEjercito(pb::OrdenSepararseDelEjercito { heroe_id: yo.clone() })).await?;
+            ctx.puerto.actuar(O::EntrarEnCampamento(pb::OrdenEntrarEnCampamento { campamento_id: casa.into(), heroe_id: yo })).await?;
+            ctx.memoria.plan = None;
+        } else {
+            ctx.memoria.plan = Some(Plan::Unirse { salio });
+        }
+        return Ok(());
+    }
     let marchar = |p: Punto| O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: a_punto(p) });
     match ctx.memoria.plan.take() {
+        Some(Plan::Esperar { bandidos, cuantos, desde }) if col.participantes.len() < cuantos && ctx.ahora_ms - desde < ESPERA_GRUPO_MS => {
+            ctx.memoria.plan = Some(Plan::Esperar { bandidos, cuantos, desde });
+        }
+        Some(Plan::Esperar { bandidos, .. }) => {
+            // Ya están (o no vienen más): a por ella.
+            ctx.con_pizarra(|p| p.salidas.remove(casa));
+            let sitio = ctx.con_pizarra(|p| p.bandidos.get(&bandidos).map(|b| b.0.clone()));
+            match sitio {
+                Some(s) => {
+                    ctx.puerto.actuar(marchar(s)).await?;
+                    ctx.memoria.plan = Some(Plan::Cazar { bandidos });
+                }
+                None => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
+            }
+        }
         Some(Plan::Explorar { inicio, paso }) if !parada => ctx.memoria.plan = Some(Plan::Explorar { inicio, paso }),
         Some(Plan::Explorar { inicio, paso }) if paso >= inicio + VUELTA => {
             // Vuelta acabada: el anillo queda explorado para la pizarra, y a casa.
             let t = ctx.ahora_ms;
             ctx.con_pizarra(|p| p.explorado.insert(casa.into(), t));
-            volver(ctx, casa, &puerta, &aqui, parada).await?;
+            volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?;
         }
         Some(Plan::Explorar { inicio, paso }) => {
             // El siguiente punto de la vuelta, a mitad del anillo.
-            let radio = (ANILLO.0 + ANILLO.1) as f64 / 2.0;
+            let radio = (d.anillo.0 + d.anillo.1) as f64 / 2.0;
             let angulo = paso as f64 * std::f64::consts::TAU / VUELTA as f64;
             let p = Punto { x: puerta.x + (radio * angulo.cos()) as i64, y: puerta.y + (radio * angulo.sin()) as i64 };
             // Un punto en el agua o fuera del mapa se rechaza: se salta.
@@ -391,7 +489,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe, c
         Some(Plan::Cazar { bandidos }) => {
             let sitio = ctx.con_pizarra(|p| p.bandidos.get(&bandidos).map(|b| b.0.clone()));
             match sitio {
-                Some(s) if parada && distancia(&s, &aqui) <= 2 * RADIO_PUERTA => {
+                Some(s) if parada && distancia(&s, &aqui) <= d.radio_encuentro => {
                     let objetivo = Some(orden_atacar::Objetivo { tipo: Some(orden_atacar::objetivo::Tipo::CampamentoId(bandidos.clone())) });
                     let r = ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: ctx.yo.into(), objetivo, declara_guerra: None })).await?;
                     if r.resultado == Resultado::OrdenAceptada as i32 {
@@ -401,7 +499,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe, c
                     ctx.puerto.actuar(marchar(puerta)).await?;
                 }
                 // De camino: sigue (su columna ya va); si el bandido ya no está apuntado, vuelve.
-                Some(_) if !parada || poder_en_columna(ctx.puerto.observar(), ctx.yo, &col.id) > 0 => {
+                Some(_) if !parada || poder_en_columna(d, ctx.puerto.observar(), ctx.yo, &col.id) > 0 => {
                     if parada {
                         ctx.puerto.actuar(marchar(sitio.unwrap())).await?;
                     }
@@ -414,29 +512,149 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe, c
             }
         }
         Some(Plan::Mudarse) => ctx.memoria.plan = Some(Plan::Mudarse),
-        _ => volver(ctx, casa, &puerta, &aqui, parada).await?,
+        Some(Plan::Fundar { sitio, intentos }) => fundar(ctx, d, sitio, intentos, aqui, parada).await?,
+        _ => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
     }
     Ok(())
 }
 
 /// A casa: en la puerta, entra y vacía el carro en su almacén personal; si no, marcha a ella.
-async fn volver<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str, puerta: &Punto, aqui: &Punto, parada: bool) -> Result<(), Fallo> {
+async fn volver<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str, col: &pb::Ejercito, puerta: &Punto, aqui: &Punto, parada: bool) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
     ctx.con_pizarra(|p| {
         if p.explorador.get(casa) == Some(&yo) {
             p.explorador.remove(casa);
         }
     });
-    if distancia(puerta, aqui) > RADIO_PUERTA {
+    if distancia(puerta, aqui) > d.radio_puerta {
         ctx.memoria.plan = Some(Plan::Volver);
         if parada {
             ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(puerta.clone()) })).await?;
         }
         return Ok(());
     }
-    if parada {
+    // Con compañeros en la columna, espera a que se separen: el último entra.
+    if parada && col.participantes.len() > 1 {
+        ctx.memoria.plan = Some(Plan::Volver);
+    } else if parada {
         ctx.puerto.actuar(O::EntrarEnCampamento(pb::OrdenEntrarEnCampamento { campamento_id: casa.into(), heroe_id: yo.clone() })).await?;
         ctx.puerto.actuar(O::VaciarCarro(pb::OrdenVaciarCarro { heroe_id: yo })).await?;
     }
+    Ok(())
+}
+
+// ───────────────────────────── Fundar ─────────────────────────────
+
+/// Su Caravana de Fundación, disponible para sacarla.
+fn caravana_propia(a: &Almacen, yo: &str) -> Option<String> {
+    entidades(a).find_map(|c| match c {
+        Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.titular_id.as_deref() == Some(yo) && x.estado == pb::EstadoCaravana::CaravanaDisponible as i32 => {
+            Some(x.id.clone())
+        }
+        _ => None,
+    })
+}
+
+/// El fondo de su Facción en este campamento (D39): si ya alcanza, compra la caravana; si no, pone lo que falta de lo que tiene, comprando en el mercado con el oro de su almacén
+/// personal lo que no tenga, y el oro al final. Devuelve si compró la caravana.
+async fn aportar_y_comprar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, k: &pb::CampamentoMercenarios, faccion: &str) -> Result<bool, Fallo> {
+    let fondo = k.fondos.get(faccion).map(|c| c.por_id.clone()).unwrap_or_default();
+    let falta = |r: &str, n: i64| (n - fondo.get(r).copied().unwrap_or(0)).max(0);
+    let mut coste = d.costo_refundacion.clone();
+    coste.sort_by_key(|(r, _)| r == "oro");
+    if coste.iter().all(|(r, n)| falta(r, *n) == 0) {
+        let r = ctx.intentar(&format!("caravana:{}", k.id), O::ComprarCaravanaDeRefundacion(pb::OrdenComprarCaravanaDeRefundacion {}), 10 * 60_000).await?;
+        return Ok(aceptada(&r));
+    }
+    let materiales_listos = coste.iter().all(|(r, n)| r == "oro" || falta(r, *n) == 0);
+    for (recurso, n) in &coste {
+        let recurso = recurso.as_str();
+        let pide = falta(recurso, *n);
+        // El oro paga primero los materiales en el mercado; al fondo, el que sobre cuando ya estén.
+        if pide == 0 || (recurso == "oro" && !materiales_listos) {
+            continue;
+        }
+        if recurso != "oro" && tiene(ctx, recurso) < pide && tiene(ctx, "oro") > 0 {
+            let compra = pb::OrdenComprarEnCampamento { recurso: recurso.into(), cantidad: pide - tiene(ctx, recurso), campamento_id: Some(k.id.clone()) };
+            ctx.intentar(&format!("comprar:{recurso}"), O::ComprarEnCampamento(compra), 60 * 60_000).await?;
+        }
+        let pon = pide.min(tiene(ctx, recurso));
+        if pon > 0 {
+            let aporte = pb::OrdenAportarARefundacion { recurso: recurso.into(), cantidad: pon, lado: "almacen".into() };
+            ctx.intentar(&format!("aportar:{recurso}"), O::AportarARefundacion(aporte), 10 * 60_000).await?;
+        }
+    }
+    Ok(false)
+}
+
+/// Lo que tiene de `recurso` en su almacén personal, en unidades enteras (en milésimas).
+fn tiene<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, recurso: &str) -> i64 {
+    heroe(ctx.puerto.observar(), ctx.yo).and_then(|h| h.almacen_personal).and_then(|c| c.por_id.get(recurso).copied()).unwrap_or(0) / UNIDAD * UNIDAD
+}
+
+/// Un sitio fundable al azar a entre `radios` de `centro`, con el mapa público y las plazas que conoce; `None` si no da con ninguno.
+async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, centro: &Punto, radios: (i64, i64)) -> Result<Option<Punto>, Fallo> {
+    let mapa = mapa::de(ctx.puerto).await?;
+    let plazas: Vec<Punto> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(a) => a.posicion.clone(),
+            Cuerpo::FichaConocida(f) => f.posicion.clone(),
+            _ => None,
+        })
+        .collect();
+    Ok((0..64).map(|_| punto_en_anillo(ctx, centro, radios)).find(|p| mapa.fundable(p, &plazas, d.separacion_plazas, d.exclusion_campamento)))
+}
+
+/// Un punto al azar a entre `min` y `max` de `centro`.
+fn punto_en_anillo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto, (min, max): (i64, i64)) -> Punto {
+    let angulo = ctx.azar.real() * std::f64::consts::TAU;
+    let radio = min as f64 + ctx.azar.real() * (max - min) as f64;
+    Punto { x: centro.x + (radio * angulo.cos()) as i64, y: centro.y + (radio * angulo.sin()) as i64 }
+}
+
+/// El titular sale con su tropa de escolta (los bandidos atacan una caravana sin ella), reposta en la puerta, engancha la caravana y marcha a un sitio del anillo, como el batch.
+/// ponytail: sale solo; los cofundadores que esperan en el campamento (TypeScript, `salirAFundar`) llegan con la caza en grupo ya hecha, en otra tanda.
+async fn salir_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str, caravana: &str, puerta: &Punto) -> Result<(), Fallo> {
+    // Como ejército (que admite compañía): una columna personal no lleva caravanas.
+    if !salir_con(ctx, casa, true, Some("aceptar")).await? {
+        return Ok(());
+    }
+    let yo = ctx.yo.to_string();
+    let Some(col) = columna(ctx.puerto.observar(), &yo) else { return Ok(()) };
+    ctx.puerto.actuar(O::RepostarEnCampamento(pb::OrdenRepostarEnCampamento { campamento_id: Some(casa.into()) })).await?;
+    let r = ctx.puerto.actuar(O::AdjuntarCaravana(pb::OrdenAdjuntarCaravana { ejercito_id: col.id, caravana_id: caravana.into(), heroe_id: yo.clone() })).await?;
+    if r.resultado != Resultado::OrdenAceptada as i32 {
+        return Ok(()); // fuera y sin ella: sin plan, vuelve
+    }
+    // Un sitio fundable del anillo al que se pueda llegar (sin camino, `ruta.imposible`).
+    for _ in 0..8 {
+        let Some(sitio) = sitio_para_fundar(ctx, d, puerta, d.anillo).await? else { break };
+        if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: a_punto(sitio.clone()) })).await?.resultado == Resultado::OrdenAceptada as i32 {
+            ctx.memoria.plan = Some(Plan::Fundar { sitio, intentos: 0 });
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Con la caravana enganchada: de camino, sigue; parado, funda donde está. Si `fundar` dice que no, prueba otro sitio cerca, hasta [`INTENTOS_DE_FUNDAR`]; después vuelve.
+async fn fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, sitio: Punto, intentos: u32, aqui: Punto, parada: bool) -> Result<(), Fallo> {
+    if !parada {
+        ctx.memoria.plan = Some(Plan::Fundar { sitio, intentos });
+        return Ok(());
+    }
+    let yo = ctx.yo;
+    let lleva = entidades(ctx.puerto.observar()).any(|c| {
+        matches!(c, Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.titular_id.as_deref() == Some(yo) && x.estado == pb::EstadoCaravana::CaravanaAdjunta as i32)
+    });
+    if lleva && ctx.puerto.actuar(O::Fundar(pb::OrdenFundar {})).await?.resultado == Resultado::OrdenAceptada as i32 {
+        return Ok(()); // ya reside en la plaza nueva: la siguiente vez piensa con plaza
+    }
+    if !lleva || intentos + 1 >= INTENTOS_DE_FUNDAR {
+        return Ok(()); // sin plan: vuelve a casa
+    }
+    let Some(otro) = sitio_para_fundar(ctx, d, &aqui, OTRO_SITIO).await? else { return Ok(()) };
+    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: ctx.yo.into(), objetivo: a_punto(otro.clone()) })).await?;
+    ctx.memoria.plan = Some(Plan::Fundar { sitio: otro, intentos: intentos + 1 });
     Ok(())
 }

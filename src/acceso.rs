@@ -33,6 +33,21 @@ fn rechazo(estado: u16, r: &Value) -> Fallo {
     Fallo::Acceso { estado, codigo: r["error"].as_str().unwrap_or("").into() }
 }
 
+/// Un `GET` del mismo servidor (el artefacto de mundo): el cuerpo, o el estado si no es 200.
+pub(crate) async fn get(dir: &str, ruta: &str) -> Result<Vec<u8>, Fallo> {
+    let red = |e: std::io::Error| Fallo::Red(format!("{ruta}: {e}"));
+    let mut tcp = TcpStream::connect(dir).await.map_err(red)?;
+    tcp.write_all(format!("GET {ruta} HTTP/1.1\r\nHost: {dir}\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(red)?;
+    let mut r = Vec::new();
+    tcp.read_to_end(&mut r).await.map_err(red)?;
+    let fin = r.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| Fallo::Red(format!("{ruta}: respuesta sin cabecera")))?;
+    let estado: u16 = String::from_utf8_lossy(&r[..fin]).split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    if estado != 200 {
+        return Err(Fallo::Acceso { estado, codigo: ruta.into() });
+    }
+    Ok(r.split_off(fin + 4))
+}
+
 /// `POST /v1/registro`. Con el código de bots la cuenta nace de bot. Un nick ya dado es `Fallo::Acceso{409, nick_repetido}`.
 pub async fn registrar(dir: &str, c: &Credenciales, codigo: &str) -> Result<(), Fallo> {
     let (estado, r) = post(dir, "/v1/registro", json!({ "nick": c.nick, "clave": c.clave, "codigo": codigo })).await?;

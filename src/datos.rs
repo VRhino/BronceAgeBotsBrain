@@ -1,0 +1,70 @@
+//! Las cifras de las reglas: el archivo común de datos de juego que sirve el motor (`Bienvenida.mundo.url_datos_de_juego`, `GET /v1/datos`; `08_Consumo_del_Contrato.md`). Son las
+//! mismas con las que juega el núcleo. Se baja una vez por versión y lo comparten todos los bots; aquí, solo lo que usan los cerebros, en milésimas.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use serde_json::Value;
+
+use crate::{acceso, Fallo, Puerto};
+
+pub struct Datos {
+    /// El coste de la Caravana de Fundación desde un campamento, por recurso.
+    pub costo_refundacion: Vec<(String, i64)>,
+    /// El poder de un soldado de cada tropa (`poderBase`).
+    pub poder: HashMap<String, u32>,
+    pub radio_puerta: i64,
+    pub radio_encuentro: i64,
+    /// El anillo de bandidos de un campamento.
+    pub anillo: (i64, i64),
+    pub separacion_plazas: i64,
+    pub exclusion_campamento: i64,
+}
+
+impl Datos {
+    pub fn desde_json(v: &Value) -> Result<Self, Fallo> {
+        let falta = |que: &str| Fallo::Registro(format!("datos de juego sin {que}"));
+        let d = &v["documentos"];
+        // Los documentos van en unidades del juego; las distancias, a milésimas.
+        let mil = |x: &Value, que: &str| x.as_f64().map(|f| (f * 1000.0).round() as i64).ok_or_else(|| falta(que));
+        let costo_refundacion = v["derivados"]["costo_refundacion"].as_object().ok_or_else(|| falta("costo_refundacion"))?.iter().filter_map(|(r, n)| Some((r.clone(), n.as_i64()?))).collect();
+        let poder = d["Heroe_Y_Tropa"]["TROPAS_RECLUTABLES"]
+            .as_array()
+            .ok_or_else(|| falta("TROPAS_RECLUTABLES"))?
+            .iter()
+            .filter_map(|t| Some((t["id"].as_str()?.to_string(), t["poderBase"].as_u64()? as u32)))
+            .collect();
+        let anillo = &d["Generacion_Del_Mundo"]["CAMPAMENTOS_BANDIDOS"]["anillo"];
+        let territorio = &v["reglas"]["territorio"];
+        Ok(Self {
+            costo_refundacion,
+            poder,
+            radio_puerta: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioPuerta"], "radioPuerta")?,
+            radio_encuentro: mil(&d["Movimiento_Ejercitos"]["LOGISTICA"]["radioEncuentro"], "radioEncuentro")?,
+            anillo: (mil(&anillo["radioMin"], "anillo")?, mil(&anillo["radioMax"], "anillo")?),
+            separacion_plazas: territorio["separacion_plazas"].as_i64().ok_or_else(|| falta("separacion_plazas"))?,
+            exclusion_campamento: territorio["exclusion_campamento"].as_i64().ok_or_else(|| falta("exclusion_campamento"))?,
+        })
+    }
+
+    /// El poder de una escuadra: sus soldados por el poder de su tropa.
+    pub fn poder_de(&self, e: &contrato::v1::Escuadron) -> u32 {
+        e.cantidad * self.poder.get(&e.tropa_id).copied().unwrap_or(0)
+    }
+}
+
+/// Los datos de juego del servidor de `puerto`: se bajan la primera vez y se guardan por versión.
+pub async fn de(puerto: &Puerto) -> Result<Arc<Datos>, Fallo> {
+    static DATOS: Mutex<Option<HashMap<String, Arc<Datos>>>> = Mutex::new(None);
+    let info = puerto.bienvenida.mundo.clone().unwrap_or_default();
+    if let Some(d) = DATOS.lock().unwrap().get_or_insert_with(HashMap::new).get(&info.version_datos_de_juego) {
+        return Ok(d.clone());
+    }
+    let ruta = if info.url_datos_de_juego.is_empty() { "/v1/datos".to_string() } else { info.url_datos_de_juego };
+    let v: Value = serde_json::from_slice(&acceso::get(puerto.servidor(), &ruta).await?).map_err(|e| Fallo::Registro(format!("datos de juego: {e}")))?;
+    let d = Arc::new(Datos::desde_json(&v)?);
+    DATOS.lock().unwrap().get_or_insert_with(HashMap::new).insert(info.version_datos_de_juego, d.clone());
+    Ok(d)
+}

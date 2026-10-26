@@ -11,10 +11,14 @@ Contrato: `proto/bronzeage/v1/` en BronzeAgeFase0 (D8). Plan: `Consideraciones/R
 Prueba contra el servidor real (se omite si falta el binario o el artefacto de mundo):
 
 ```sh
-cargo build --release -p servicio --manifest-path ../BronzeAgeFase0/Cargo.toml
+cargo build --release -p servicio --manifest-path ../BronzeAgeFase0/Cargo.toml --target-dir target/motor
 BRONZEAGE_MUNDO=<carpeta con mundo-*.bin> cargo test
 ```
 
 ## El runner (7D)
 
 `Proceso` (`src/runner.rs`) maneja a todos los bots de una partida, cada uno con su conexión: las altas según el plan de llegadas (`src/llegadas.rs`, D56-D57: grupos de cinco amigos al mismo campamento, solitarios y tardíos), el horario de conexión (D55, `conectarse`/`desconectarse`), el ritmo (cada `cada_ms` de mundo, o antes si un hecho nombra a su héroe), la pizarra por Facción y la memoria desechable, que define cada `Cerebro`. Guarda un registro JSON (cuentas, héroes, perfiles y llegadas hechas) para volver con los mismos héroes; si el servidor tiene otro mundo, se niega a arrancar.
+
+## Los cerebros (7E)
+
+`src/cerebro.rs`: hoy el bot **sin plaza**. Forma su Facción según su perfil (el Rey acepta toda solicitud), pide la leva, explora el anillo, caza en grupo lo que pueden vencer los que están listos, junta el fondo, compra la Caravana de Fundación, funda en un sitio que el mapa da por bueno y los suyos se mudan a la plaza nueva. Las cifras salen de `GET /v1/datos` del motor (`src/datos.rs`) y el terreno del artefacto de mundo (`src/mapa.rs`); ninguna va copiada. Prueba a mano: `BOTS_FACTOR=360 BOTS_TRAZA=1 cargo test --test cerebro -- --ignored --nocapture` (seis horas de mundo).

@@ -16,8 +16,8 @@ use contrato::v1::entidad::Cuerpo;
 
 mod comun;
 
-/// Lo que se vio de cada héroe al pensar: su Facción y si salió alguna vez del campamento.
-type Visto = Arc<Mutex<BTreeMap<String, (Option<String>, bool)>>>;
+/// Lo que se vio de cada héroe al pensar: su Facción, si salió alguna vez del campamento y dónde reside.
+type Visto = Arc<Mutex<BTreeMap<String, (Option<String>, bool, Option<String>)>>>;
 
 struct Mira(Visto);
 
@@ -32,6 +32,10 @@ impl Cerebro for Mira {
         let e = v.entry(ctx.yo.to_string()).or_default();
         e.0 = ctx.faccion();
         e.1 |= fuera;
+        e.2 = ctx.puerto.observar().ambitos.values().flat_map(|a| a.entidades.values()).find_map(|c| match c {
+            Cuerpo::Heroe(h) if h.id == ctx.yo => h.residencia_id.clone(),
+            _ => None,
+        });
         r
     }
 }
@@ -68,15 +72,49 @@ async fn sin_plaza_forman_faccion_y_salen() {
     assert!(listo, "{v:#?}\n{:#?}", Registro::leer(&ruta).unwrap());
 }
 
-/// A mano: una hora de mundo con el reloj ×60 y la traza de órdenes (`BOTS_TRAZA=1 cargo test --test cerebro -- --ignored --nocapture`).
+/// A mano: un minuto real con el reloj ×`BOTS_FACTOR` (60: una hora de mundo) y la traza de órdenes (`BOTS_TRAZA=1 cargo test --test cerebro -- --ignored --nocapture`).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn una_hora_a_x60() {
     let datos = tempfile::tempdir().unwrap();
     let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
-    comun::acelerar(&dir, 60).await;
+    comun::acelerar(&dir, std::env::var("BOTS_FACTOR").ok().and_then(|f| f.parse().ok()).unwrap_or(60)).await;
     let cfg = Config { servidor: dir, codigo_bots: "bots".into(), registro: datos.path().join("registro.json"), total: 12, dias_llegada: 0.01, semilla: 3, cada_ms: 300_000, siempre: true };
     let p = Proceso::arrancar(cfg, Mira(Default::default())).await.expect("arrancar");
     tokio::time::sleep(Duration::from_secs(60)).await;
     p.parar().await.expect("parar");
+}
+
+/// Con el fondo ya en su almacén (dado por la administración, solo para la prueba), un solitario lo aporta, compra la Caravana de Fundación, sale con ella y funda.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_el_fondo_compra_la_caravana_y_funda() {
+    let datos = tempfile::tempdir().unwrap();
+    let Some((_servidor, dir)) = comun::servidor(datos.path()).await else {
+        eprintln!("sin binario del servidor o sin artefacto de mundo: se omite");
+        return;
+    };
+    comun::acelerar(&dir, 60).await;
+    let ruta = datos.path().join("registro.json");
+    let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 1, dias_llegada: 1.0 / 86_400.0, semilla: 3, cada_ms: 60_000, siempre: true };
+    let visto: Visto = Default::default();
+    let p = Proceso::arrancar(cfg, Mira(visto.clone())).await.expect("arrancar");
+    let heroe = loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(b) = Registro::leer(&ruta).unwrap().and_then(|r| r.bots.first().cloned()) {
+            break b.heroe_id;
+        }
+    };
+    for (recurso, n) in [("madera", 64), ("piedra", 8), ("trigo", 40), ("oro", 40)] {
+        comun::dar_almacen(&dir, &heroe, recurso, (n * 1000) as f64).await;
+    }
+    let mut fundo = false;
+    for _ in 0..1200 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if visto.lock().unwrap().get(&heroe).is_some_and(|x| x.2.as_deref().is_some_and(|r| r.starts_with("as-"))) {
+            fundo = true;
+            break;
+        }
+    }
+    p.parar().await.expect("parar");
+    assert!(fundo, "{:#?}", visto.lock().unwrap());
 }

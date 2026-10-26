@@ -39,6 +39,7 @@ dependencies = [
  "contrato",
  "futures-util",
  "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "tempfile",

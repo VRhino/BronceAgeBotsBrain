@@ -95,6 +95,11 @@ impl Puerto {
         Ok(p)
     }
 
+    /// El servidor al que habla (`127.0.0.1:7878`).
+    pub fn servidor(&self) -> &str {
+        &self.dir
+    }
+
     /// Lo que ve: sus ámbitos con su niebla y los hechos que le llegaron.
     pub fn observar(&self) -> &Almacen {
         &self.almacen

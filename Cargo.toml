@@ -15,5 +15,6 @@ tokio-tungstenite = "0.30.0"
 zstd = "0.14.2"
 
 [dev-dependencies]
+prost-types = "0.13"
 tempfile = "3"
 tokio = { version = "1.53.2", features = ["process"] }

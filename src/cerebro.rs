@@ -73,8 +73,14 @@ enum Plan {
 pub struct Pizarra {
     bandidos: BTreeMap<String, (Punto, u32, i64)>,
     explorador: BTreeMap<String, String>,
-    /// Quién lleva qué, para no ir dos al mismo sitio (`bandido:<id>`).
+    /// Quién lleva qué, para no ir dos al mismo sitio (`bandido:<id>`, `explorador`).
     pub(crate) encargos: BTreeMap<String, String>,
+    /// La defensa de las plazas ajenas inspeccionadas: el poder de su guarnición, los héroes que había dentro y cuándo se vio.
+    pub(crate) defensas: BTreeMap<String, (u32, usize, i64)>,
+    /// Cuándo salió el explorador a la última batida en busca de plazas ajenas.
+    pub(crate) batida_en: Option<i64>,
+    /// La campaña que sale de cada plaza y espera en la puerta: su columna, a qué plaza va, quién la lleva y hasta cuándo se le puede unir uno.
+    pub(crate) campanas: BTreeMap<String, (String, String, String, i64)>,
     /// Cuándo acabó el último explorador su vuelta al anillo de cada campamento.
     explorado: BTreeMap<String, i64>,
     /// Quién está dentro de qué campamento, listo para salir a cazar, con el poder de su leva y hasta cuándo vale.
@@ -279,7 +285,7 @@ async fn buscar_faccion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::He
         (Some((_, desde)), _) => ctx.ahora_ms - desde >= ESPERA_SOLICITUD_MS,
         (None, Perfil::Solitario) => true,
         (None, Perfil::Amigos { lider }) => lider == ctx.yo,
-        (None, Perfil::Tardio) => false,
+        (None, Perfil::Tardio | Perfil::Refuerzo { .. }) => false,
     };
     if funda {
         ctx.memoria.solicitud = None;
@@ -298,10 +304,13 @@ async fn buscar_faccion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::He
         Perfil::Amigos { lider } => Some(lider.clone()),
         _ => None,
     };
-    let destino = ctx.con_pizarra_en("facciones", |p| match &lider {
-        Some(l) => p.facciones.get(l).cloned(),
-        None => p.facciones.values().next().cloned(),
-    });
+    let destino = match ctx.perfil {
+        Perfil::Refuerzo { faccion } => Some(faccion.clone()),
+        _ => ctx.con_pizarra_en("facciones", |p| match &lider {
+            Some(l) => p.facciones.get(l).cloned(),
+            None => p.facciones.values().next().cloned(),
+        }),
+    };
     let Some(destino) = destino else { return Ok(()) }; // el líder aún no la ha creado
     let r = ctx.intentar("solicitar_ingreso", O::SolicitarIngreso(pb::OrdenSolicitarIngreso { faccion_id: destino.clone() }), 10 * 60_000).await?;
     if aceptada(&r) {
@@ -603,7 +612,7 @@ fn tiene<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, recurso: &str) -> i64 {
 }
 
 /// Un sitio fundable al azar a entre `radios` de `centro`, con el mapa público y las plazas que conoce; `None` si no da con ninguno.
-async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, centro: &Punto, radios: (i64, i64)) -> Result<Option<Punto>, Fallo> {
+pub(crate) async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, centro: &Punto, radios: (i64, i64)) -> Result<Option<Punto>, Fallo> {
     let mapa = mapa::de(ctx.puerto).await?;
     let plazas: Vec<Punto> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
@@ -660,6 +669,9 @@ async fn fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, sitio: 
         matches!(c, Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.titular_id.as_deref() == Some(yo) && x.estado == pb::EstadoCaravana::CaravanaAdjunta as i32)
     });
     if lleva && ctx.puerto.actuar(O::Fundar(pb::OrdenFundar {})).await?.resultado == Resultado::OrdenAceptada as i32 {
+        if let Some(f) = ctx.faccion() {
+            ctx.pedir_refuerzos(&f);
+        }
         return Ok(()); // ya reside en la plaza nueva: la siguiente vez piensa con plaza
     }
     if !lleva || intentos + 1 >= INTENTOS_DE_FUNDAR {

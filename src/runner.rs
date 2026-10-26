@@ -51,6 +51,7 @@ pub struct Contexto<'a, C: Cerebro + ?Sized> {
     pub ahora_ms: i64,
     esperas: &'a mut HashMap<String, i64>,
     pizarras: &'a Mutex<HashMap<String, C::Pizarra>>,
+    refuerzos: &'a Mutex<Vec<String>>,
 }
 
 /// Lo que espera un bot tras un rechazo, por defecto: media hora de mundo.
@@ -71,6 +72,11 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
     /// Una pizarra por su nombre, para lo que comparten bots que aún no son de la misma Facción (unos amigos que acaban de llegar).
     pub fn con_pizarra_en<R>(&self, clave: &str, f: impl FnOnce(&mut C::Pizarra) -> R) -> R {
         f(self.pizarras.lock().unwrap().entry(clave.into()).or_default())
+    }
+
+    /// Una plaza nueva de `faccion`: el runner da de alta [`REFUERZOS`] cuentas que piden entrar en ella (§16).
+    pub fn pedir_refuerzos(&self, faccion: &str) {
+        self.refuerzos.lock().unwrap().push(faccion.into());
     }
 
     /// No intenta `clave` hasta pasados `espera_ms` de mundo, aunque lo último saliera bien (una orden de mercado que ya está puesta).
@@ -148,6 +154,10 @@ impl Registro {
 
 type Pizarras<C> = Arc<Mutex<HashMap<String, <C as Cerebro>::Pizarra>>>;
 type RelojCompartido = Arc<Mutex<(Reloj, Instant)>>;
+type Refuerzos = Arc<Mutex<Vec<String>>>;
+
+/// Los héroes nuevos que trae cada fundación de un bot (§16; pregunta 5 de la fase 7: altas del runner, que llegan por el camino de cualquier jugador).
+pub const REFUERZOS: u32 = 5;
 
 /// El proceso en marcha.
 pub struct Proceso {
@@ -196,9 +206,10 @@ impl Proceso {
 async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: Puerto, cerebro: Arc<C>, mut parar: watch::Receiver<bool>) -> Result<(), Fallo> {
     let pizarras: Pizarras<C> = Default::default();
     let compartido: RelojCompartido = Arc::new(Mutex::new(reloj.reloj()));
+    let refuerzos: Refuerzos = Default::default();
     let mut bots = JoinSet::new();
     for b in &registro.bots {
-        bots.spawn(jugar(cfg.clone(), b.clone(), None, cerebro.clone(), pizarras.clone(), compartido.clone(), parar.clone()));
+        bots.spawn(jugar(cfg.clone(), b.clone(), None, cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), parar.clone()));
     }
     let plan = llegadas::plan_de_llegadas(cfg.semilla, cfg.total, cfg.dias_llegada);
     let resultado = loop {
@@ -210,10 +221,18 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
         let ahora = reloj.mundo_ms();
         while let Some(l) = plan.get(registro.llegadas_hechas).filter(|l| registro.inicio_ms + l.en_ms <= ahora) {
             for (b, p) in alta(&cfg, &mut registro, l).await {
-                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), parar.clone()));
+                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), parar.clone()));
             }
             registro.llegadas_hechas += 1;
             registro.guardar(&cfg.registro)?;
+        }
+        // ponytail: una petición de refuerzos que llega justo antes de parar se pierde; guardarla en el registro si importa.
+        let pedidos: Vec<String> = std::mem::take(&mut *refuerzos.lock().unwrap());
+        for faccion in pedidos {
+            let l = Llegada { en_ms: 0, grupo: 0, perfil: TipoPerfil::Refuerzo(faccion), cuantos: REFUERZOS };
+            for (b, p) in alta(&cfg, &mut registro, &l).await {
+                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), parar.clone()));
+            }
         }
         while let Some(r) = bots.try_join_next() {
             match r {
@@ -254,10 +273,11 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
         match nacer.await {
             Ok((p, heroe_id, elegido)) => {
                 campamento = Some(elegido);
-                let perfil = match l.perfil {
+                let perfil = match &l.perfil {
                     TipoPerfil::Amigos => Perfil::Amigos { lider: creados.first().map_or(heroe_id.clone(), |(b, _)| b.heroe_id.clone()) },
                     TipoPerfil::Solitario => Perfil::Solitario,
                     TipoPerfil::Tardio => Perfil::Tardio,
+                    TipoPerfil::Refuerzo(f) => Perfil::Refuerzo { faccion: f.clone() },
                 };
                 let b = BotRegistrado { cuenta: cuenta.clone(), heroe_id, perfil };
                 registro.bots.push(b.clone());
@@ -280,6 +300,7 @@ async fn jugar<C: Cerebro>(
     cerebro: Arc<C>,
     pizarras: Pizarras<C>,
     reloj: RelojCompartido,
+    refuerzos: Refuerzos,
     mut parar: watch::Receiver<bool>,
 ) -> Result<(), Fallo> {
     // Uno recién nacido trae la conexión en la que creó su héroe (su `Bienvenida` aún es la de antes); uno del registro vuelve a entrar, y su héroe tiene que seguir ahí.
@@ -334,6 +355,7 @@ async fn jugar<C: Cerebro>(
                 ahora_ms: t,
                 esperas: &mut esperas,
                 pizarras: &pizarras,
+                refuerzos: &refuerzos,
             };
             if let Err(f) = cerebro.pensar(&mut ctx).await {
                 eprintln!("bots: {} al pensar: {f:?}", b.cuenta.nick);

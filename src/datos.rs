@@ -15,6 +15,8 @@ pub struct Tropa {
     /// El edificio que la recluta (`centroUrbano`, `barracon`...).
     pub edificio: String,
     pub escalon: u32,
+    /// El nivel que tiene que tener su edificio (`nivelRequerido`).
+    pub nivel_edificio: u32,
     /// La tecnología que la desbloquea.
     pub tecnologia: Option<String>,
 }
@@ -29,14 +31,17 @@ pub struct Requisito {
 }
 
 pub struct Datos {
-    /// El coste de la Caravana de Fundación desde un campamento, por recurso.
+    /// El coste de la Caravana de Fundación desde un campamento, y desde una plaza, por recurso.
     pub costo_refundacion: Vec<(String, i64)>,
+    pub costo_caravana_fundacion: Vec<(String, i64)>,
     /// El poder de un soldado de cada tropa (`poderBase`).
     pub poder: HashMap<String, u32>,
     /// El catálogo de tropas reclutables.
     pub tropas: Vec<Tropa>,
     pub radio_puerta: i64,
     pub radio_encuentro: i64,
+    /// Desde dónde se inspecciona.
+    pub radio_inspeccion: i64,
     /// El anillo de bandidos de un campamento.
     pub anillo: (i64, i64),
     pub separacion_plazas: i64,
@@ -57,6 +62,8 @@ impl Datos {
         // Los documentos van en unidades del juego; las distancias, a milésimas.
         let mil = |x: &Value, que: &str| x.as_f64().map(|f| (f * 1000.0).round() as i64).ok_or_else(|| falta(que));
         let costo_refundacion = v["derivados"]["costo_refundacion"].as_object().ok_or_else(|| falta("costo_refundacion"))?.iter().filter_map(|(r, n)| Some((r.clone(), n.as_i64()?))).collect();
+        let costo_caravana_fundacion =
+            v["derivados"]["costo_caravana_fundacion"].as_object().ok_or_else(|| falta("costo_caravana_fundacion"))?.iter().filter_map(|(r, n)| Some((r.clone(), n.as_i64()?))).collect();
         let catalogo = d["Heroe_Y_Tropa"]["TROPAS_RECLUTABLES"].as_array().ok_or_else(|| falta("TROPAS_RECLUTABLES"))?;
         let poder = catalogo.iter().filter_map(|t| Some((t["id"].as_str()?.to_string(), t["poderBase"].as_u64()? as u32))).collect();
         let tropas = catalogo
@@ -66,6 +73,7 @@ impl Datos {
                     id: t["id"].as_str()?.into(),
                     edificio: t["edificio"].as_str()?.into(),
                     escalon: t["escalon"].as_u64()? as u32,
+                    nivel_edificio: t["nivelRequerido"].as_u64().unwrap_or(1) as u32,
                     tecnologia: t["tecnologia"].as_str().map(String::from),
                 })
             })
@@ -91,10 +99,12 @@ impl Datos {
         let territorio = &v["reglas"]["territorio"];
         Ok(Self {
             costo_refundacion,
+            costo_caravana_fundacion,
             poder,
             tropas,
             radio_puerta: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioPuerta"], "radioPuerta")?,
             radio_encuentro: mil(&d["Movimiento_Ejercitos"]["LOGISTICA"]["radioEncuentro"], "radioEncuentro")?,
+            radio_inspeccion: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioInspeccion"], "radioInspeccion")?,
             anillo: (mil(&anillo["radioMin"], "anillo")?, mil(&anillo["radioMax"], "anillo")?),
             separacion_plazas: territorio["separacion_plazas"].as_i64().ok_or_else(|| falta("separacion_plazas"))?,
             exclusion_campamento: territorio["exclusion_campamento"].as_i64().ok_or_else(|| falta("exclusion_campamento"))?,

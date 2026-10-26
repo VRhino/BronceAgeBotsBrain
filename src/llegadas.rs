@@ -15,13 +15,16 @@ pub enum Perfil {
     Solitario,
     /// Llega en la segunda mitad y pide entrar en una Facción que ya exista.
     Tardio,
+    /// Llega porque un bot de `faccion` fundó una plaza (§16: cada fundación de un bot trae 5 héroes nuevos) y pide entrar en ella.
+    Refuerzo { faccion: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TipoPerfil {
     Amigos,
     Solitario,
     Tardio,
+    Refuerzo(String),
 }
 
 /// Una llegada: a los `en_ms` de mundo desde que el proceso empezó en la partida, los `cuantos` del grupo `grupo`.
@@ -49,7 +52,7 @@ pub fn plan_de_llegadas(semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
         let r = azar.real();
         let sorteo = if r < REPARTO_AMIGOS { TipoPerfil::Amigos } else if r < REPARTO_AMIGOS + REPARTO_SOLITARIO { TipoPerfil::Solitario } else { TipoPerfil::Tardio };
         // El primer grupo funda siempre, para que los tardíos tengan a quién pedir entrar; unos amigos que ya no caben, a tardíos.
-        let perfil = match (grupo, sorteo) {
+        let perfil = match (grupo, sorteo.clone()) {
             (0, _) if quedan >= AMIGOS_POR_GRUPO => TipoPerfil::Amigos,
             (0, _) => TipoPerfil::Solitario,
             (_, TipoPerfil::Amigos) if quedan < AMIGOS_POR_GRUPO => TipoPerfil::Tardio,

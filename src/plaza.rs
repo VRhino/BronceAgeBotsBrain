@@ -1453,11 +1453,12 @@ fn fraccion(e: &pb::Existencia, t: i64) -> f64 {
 async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     presion_fiscal(ctx, d, plaza).await?;
     let mercado = plaza.edificios.iter().any(|e| e.tipo == "mercado" && e.estado == EstadoEdificio::EdificioActivo as i32);
+    // Contesta aunque no tenga mercado: sin él no tiene caravanas para su parte, y lo rechaza para que el otro no espere a que caduque.
+    contestar_trueques(ctx, plaza, mercado).await?;
     if !mercado {
         return Ok(());
     }
     caravanas_comerciales(ctx, plaza).await?;
-    contestar_trueques(ctx, plaza).await?;
     proponer_trueque(ctx, plaza).await?;
     mercado_y_supervivencia(ctx, plaza).await
 }
@@ -1465,38 +1466,45 @@ async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
 /// Cada cuánto propone un trueque el Tesorero: el mercantil, más a menudo. ponytail: a calibrar con el batch.
 const ENTRE_TRUEQUES_MS: i64 = 6 * 3_600_000;
 
-/// Comercio entre bots (Comercio_Caravanas §4): el Tesorero propone un trueque a la plaza conocida más cercana, de otra Facción que no esté en guerra con la suya o, si
-/// no hay, de la suya: da de lo que le sobra (por encima de [`EXCEDENTE`]) a cambio de lo que le escasea (por debajo de [`ESCASEZ`]), uno por uno. La otra plaza lo
-/// acepta si le sobra lo que entrega (`contestar_trueques`), y las caravanas comerciales de las dos lo llevan solas. Entre Facciones distintas mueve la reputación.
+/// Lo que cada plaza con mercado anuncia en su mostrador: lo que le sobra y lo que le falta, con cuánto (milésimas), y cuándo lo anunció. Como el tablón de mostradores
+/// del TypeScript: lo que un jugador sabría preguntando en el mercado. Por servidor y plaza. ponytail: global del proceso; a la pizarra si los bots se reparten en procesos.
+type Mostrador = (Vec<(String, i64)>, Vec<(String, i64)>, i64);
+static MOSTRADORES: std::sync::Mutex<BTreeMap<(String, String), Mostrador>> = std::sync::Mutex::new(BTreeMap::new());
+/// Un mostrador más viejo que esto ya no cuenta.
+const MOSTRADOR_VALE_MS: i64 = 12 * 3_600_000;
+
+/// Comercio entre bots (Comercio_Caravanas §4): el Tesorero anuncia su mostrador y propone un trueque a la plaza más cercana (de otra Facción que no esté en guerra con la
+/// suya, o de la suya) cuyo mostrador ofrezca lo que a él le escasea (por debajo de [`ESCASEZ`]); a cambio da de lo que le sobra (por encima de [`EXCEDENTE`]), mejor si es
+/// lo que a la otra le falta. La otra plaza lo acepta si de verdad le sobra (`contestar_trueques`), y las caravanas comerciales de las dos lo llevan solas.
 async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
-    let clave = format!("proponer:{}", plaza.id);
-    if vetado(ctx, &clave) {
-        return Ok(());
-    }
     let unidades = |n: i64| n / 1000 * 1000;
-    let mut sobra: Vec<(&String, i64)> = plaza
+    let mut sobra: Vec<(String, i64)> = plaza
         .almacen
         .iter()
         .filter(|(_, e)| fraccion(e, t) >= EXCEDENTE)
-        .map(|(r, e)| (r, unidades(((cantidad(e, t) as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64)))
+        .map(|(r, e)| (r.clone(), unidades(((cantidad(e, t) as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64)))
         .filter(|(_, n)| *n > 0)
         .collect();
-    let mut falta: Vec<(&String, i64)> = plaza
+    let mut falta: Vec<(String, i64)> = plaza
         .almacen
         .iter()
         .filter(|(_, e)| fraccion(e, t) <= ESCASEZ)
-        .map(|(r, e)| (r, unidades((e.capacidad as f64 * ESCASEZ) as i64 - cantidad(e, t))))
+        .map(|(r, e)| (r.clone(), unidades((e.capacidad as f64 * ESCASEZ) as i64 - cantidad(e, t))))
         .filter(|(_, n)| *n > 0)
         .collect();
-    sobra.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), (*r).clone()));
-    falta.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), (*r).clone()));
-    let (Some((da, n_da)), Some((pide, n_pide))) = (sobra.first(), falta.first()) else { return Ok(()) };
-    let n = (*n_da).min(*n_pide);
-    if n <= 0 {
+    sobra.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), r.clone()));
+    falta.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), r.clone()));
+    let servidor = ctx.puerto.servidor().to_string();
+    let mostradores: BTreeMap<String, Mostrador> = {
+        let mut m = MOSTRADORES.lock().unwrap();
+        m.insert((servidor.clone(), plaza.id.clone()), (sobra.clone(), falta.clone(), t));
+        m.iter().filter(|((s, id), (_, _, en))| *s == servidor && *id != plaza.id && t - en <= MOSTRADOR_VALE_MS).map(|((_, id), x)| (id.clone(), x.clone())).collect()
+    };
+    let clave = format!("proponer:{}", plaza.id);
+    if vetado(ctx, &clave) || sobra.is_empty() || falta.is_empty() {
         return Ok(());
     }
-    // La plaza con la que comerciar: la más cercana de otra Facción que no esté en guerra con la suya; si no, una propia.
     let mia = plaza.faccion_id.clone();
     let centro = plaza.posicion.clone().unwrap_or_default();
     let en_guerra = |ctx: &Contexto<'_, C>, otra: &str| {
@@ -1505,17 +1513,35 @@ async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &
                 && ((r.faccion_a_id == mia && r.faccion_b_id == otra) || (r.faccion_a_id == otra && r.faccion_b_id == mia)))
         })
     };
-    let ajena = plazas_ajenas(ctx, &mia).into_iter().filter(|(_, f, _)| !en_guerra(ctx, f)).min_by_key(|(_, _, p)| distancia(p, &centro)).map(|(id, _, _)| id);
-    let propia = entidades(ctx.puerto.observar()).find_map(|c| match c {
-        Cuerpo::Asentamiento(a) if a.faccion_id == mia && a.id != plaza.id => Some(a.id.clone()),
+    // Las que le rechazaron uno en el último día, fuera.
+    let rechazan: Vec<String> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::AcuerdoTrueque(x) if x.asentamiento_a_id == plaza.id && x.estado == pb::EstadoTrueque::TruequeRechazado as i32 && t - x.creado_en_ms < 86_400_000 => {
+                Some(x.asentamiento_b_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut candidatas: Vec<(String, Punto)> = plazas_ajenas(ctx, &mia).into_iter().filter(|(_, f, _)| !en_guerra(ctx, f)).map(|(id, _, p)| (id, p)).collect();
+    candidatas.extend(entidades(ctx.puerto.observar()).filter_map(|c| match c {
+        Cuerpo::Asentamiento(a) if a.faccion_id == mia && a.id != plaza.id => Some((a.id.clone(), a.posicion.clone().unwrap_or_default())),
         _ => None,
+    }));
+    candidatas.retain(|(id, _)| !rechazan.contains(id));
+    candidatas.sort_by_key(|(id, p)| (distancia(p, &centro), id.clone()));
+    // La primera que ofrezca algo de lo que le falta: lo que pide, cuánto, y lo que da (lo que a ella le falta si puede).
+    let trato = candidatas.iter().find_map(|(id, _)| {
+        let (su_sobra, su_falta, _) = mostradores.get(id)?;
+        let (pide, n_pide) = falta.iter().find_map(|(r, n)| su_sobra.iter().find(|(s, _)| s == r).map(|(_, m)| (r.clone(), (*n).min(*m))))?;
+        let (da, n_da) = sobra.iter().find(|(r, _)| su_falta.iter().any(|(f, _)| f == r)).or(sobra.first())?;
+        Some((id.clone(), pide, da.clone(), n_pide.min(*n_da)))
     });
-    let Some(otra) = ajena.or(propia) else { return Ok(()) };
+    let Some((otra, pide, da, n)) = trato.filter(|(_, _, _, n)| *n > 0) else { return Ok(()) };
     let o = O::ProponerTrueque(pb::OrdenProponerTrueque {
         asentamiento_a_id: plaza.id.clone(),
-        lineas_a: vec![pb::orden_proponer_trueque::LineasA { recurso: (*da).clone(), cantidad: n }],
+        lineas_a: vec![pb::orden_proponer_trueque::LineasA { recurso: da, cantidad: n }],
         asentamiento_b_id: otra,
-        lineas_b: vec![pb::orden_proponer_trueque::LineasB { recurso: (*pide).clone(), cantidad: n }],
+        lineas_b: vec![pb::orden_proponer_trueque::LineasB { recurso: pide, cantidad: n }],
     });
     let entre = if Personalidad::de(&mia) == Personalidad::Mercantil { ENTRE_TRUEQUES_MS / 3 } else { ENTRE_TRUEQUES_MS };
     vetar(ctx, &clave, entre);
@@ -1564,18 +1590,19 @@ async fn caravanas_comerciales<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, pla
         }
     }
     if !a_medias {
-        ctx.intentar(&format!("caravana:{}", plaza.id), O::CrearCaravana(pb::OrdenCrearCaravana { asentamiento_id: plaza.id.clone() }), ESPERA_TRAS_RECHAZO_MS).await?;
+        // Con el cupo lleno, no vuelve a probar hasta el día siguiente (sube con el nivel del mercado).
+        ctx.intentar(&format!("caravana:{}", plaza.id), O::CrearCaravana(pb::OrdenCrearCaravana { asentamiento_id: plaza.id.clone() }), 86_400_000).await?;
     }
     Ok(())
 }
 
-/// Acepta los trueques que le proponen si le sobra lo que tendría que entregar; si no, los rechaza.
-async fn contestar_trueques<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+/// Acepta los trueques que le proponen si tiene mercado (sus caravanas llevan su parte) y le sobra lo que tendría que entregar; si no, los rechaza.
+async fn contestar_trueques<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento, mercado: bool) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
     let propuestos: Vec<(String, bool)> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
             Cuerpo::AcuerdoTrueque(x) if x.estado == pb::EstadoTrueque::TruequePropuesto as i32 && x.asentamiento_b_id == plaza.id => {
-                let sobra = x.lineas_b.iter().all(|l| plaza.almacen.get(&l.recurso).is_some_and(|e| fraccion(e, t) > COLCHON && cantidad(e, t) >= l.cantidad_total));
+                let sobra = mercado && x.lineas_b.iter().all(|l| plaza.almacen.get(&l.recurso).is_some_and(|e| fraccion(e, t) > COLCHON && cantidad(e, t) >= l.cantidad_total));
                 Some((x.id.clone(), sobra))
             }
             _ => None,

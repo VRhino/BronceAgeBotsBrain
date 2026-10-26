@@ -402,12 +402,14 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         politica_de_union: None,
         carga: None,
     });
-    if aceptada(&ctx.intentar(&format!("cazar:{}", b.id), o, ESPERA_TRAS_RECHAZO_MS).await?) {
-        let destino = b.posicion.clone().map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
-        ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?;
-        ctx.con_pizarra(|p| p.encargos.insert(clave, yo));
-        ctx.memoria.salida = Some(Salida::Cazar { bandidos: b.id });
+    // Rechazada, no sale: que el resto de `salir` (explorar, campaña, repartirse) siga su turno.
+    if !aceptada(&ctx.intentar(&format!("cazar:{}", b.id), o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        return Ok(false);
     }
+    let destino = b.posicion.clone().map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
+    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?;
+    ctx.con_pizarra(|p| p.encargos.insert(clave, yo));
+    ctx.memoria.salida = Some(Salida::Cazar { bandidos: b.id });
     Ok(true)
 }
 
@@ -875,6 +877,14 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
             _ => None,
         })
         .collect();
+    // Las órdenes de otras plazas que ve: solo pone la suya si hay quien esté al otro lado (sin contraparte, caducan todas).
+    // ponytail: sin una orden contraria a la vista no comercia; los trueques entre bots llegan con su paso.
+    let contrarias: Vec<(String, bool)> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::OrdenMercado(o) if o.asentamiento_id != plaza.id && o.estado == pb::EstadoOrden::OrdenActiva as i32 => Some((o.recurso.clone(), o.es_compra)),
+            _ => None,
+        })
+        .collect();
     let mut recursos: Vec<(&String, &pb::Existencia)> = plaza.almacen.iter().collect();
     recursos.sort_by_key(|(r, _)| (*r).clone());
     for (recurso, e) in recursos {
@@ -896,7 +906,7 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
         };
         // Lo pactado va en unidades enteras.
         let n = n / 1000 * 1000;
-        if n <= 0 {
+        if n <= 0 || !contrarias.iter().any(|(r, compra)| r == recurso && *compra != es_compra) {
             continue;
         }
         let tipo = if es_compra { "compra" } else { "venta" };

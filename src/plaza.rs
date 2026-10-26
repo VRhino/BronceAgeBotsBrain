@@ -29,6 +29,8 @@ const GRANJAS_MINIMAS: usize = 2;
 const ESPERA_OBRA_MS: i64 = 10 * 60_000;
 
 pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: pb::Heroe, casa: &str) -> Result<(), Fallo> {
+    let (yo, c) = (ctx.yo.to_string(), casa.to_string());
+    ctx.con_pizarra(|p| p.residencias.insert(yo, c));
     rey(ctx).await?;
     let dentro = matches!(h.ubicacion.as_ref().and_then(|u| u.donde.as_ref()), Some(Donde::AsentamientoId(a)) if a == casa);
     if !dentro {
@@ -906,13 +908,17 @@ async fn unirse_a_la_campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza
 
 /// Reparto de la defensa (§16): si su plaza tiene 2 residentes o más que la de su Facción que menos tiene, se muda a ella.
 async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
-    let menos = entidades(ctx.puerto.observar())
+    // Quién vive dónde lo dice la pizarra: la plaza ajena a su interior llega sin sus residentes.
+    let plazas: Vec<String> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
-            Cuerpo::Asentamiento(p) if p.faccion_id == plaza.faccion_id => Some((p.casas_compradas.len(), p.id.clone())),
+            Cuerpo::Asentamiento(p) if p.faccion_id == plaza.faccion_id => Some(p.id.clone()),
             _ => None,
         })
-        .min();
-    let Some((_, destino)) = menos.filter(|(n, id)| *id != plaza.id && plaza.casas_compradas.len() >= n + 2) else { return Ok(()) };
+        .collect();
+    let cuenta = ctx.con_pizarra(|p| plazas.iter().map(|id| (p.residencias.values().filter(|r| *r == id).count(), id.clone())).collect::<Vec<_>>());
+    let aqui = cuenta.iter().find(|(_, id)| *id == plaza.id).map_or(0, |(n, _)| *n);
+    let menos = cuenta.into_iter().filter(|(_, id)| *id != plaza.id).min();
+    let Some((_, destino)) = menos.filter(|(n, _)| aqui >= n + 2) else { return Ok(()) };
     let yo = ctx.yo.to_string();
     let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
     if !aceptada(&ctx.intentar(&format!("mudarse:{destino}"), salida, ESPERA_TRAS_RECHAZO_MS).await?) {

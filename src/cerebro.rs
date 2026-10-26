@@ -84,6 +84,8 @@ pub struct Pizarra {
     pub(crate) vetos: BTreeMap<String, i64>,
     /// Cuántas plazas tenía la Facción la última vez que miró su Rey: si baja, ha perdido una y pide la paz.
     pub(crate) plazas_propias: Option<usize>,
+    /// Dónde reside cada bot de la Facción: cada uno apunta la suya al pensar (lo que la Facción ve de una plaza ajena a su interior no lleva quién vive en ella).
+    pub(crate) residencias: BTreeMap<String, String>,
     /// La campaña que sale de cada plaza y espera en la puerta: su columna, a qué plaza va, quién la lleva y hasta cuándo se le puede unir uno.
     pub(crate) campanas: BTreeMap<String, (String, String, String, i64)>,
     /// Cuándo acabó el último explorador su vuelta al anillo de cada campamento.
@@ -329,10 +331,14 @@ async fn mudarse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, faccion_id: &str,
     if matches!(ctx.memoria.plan, Some(Plan::Mudarse)) {
         return Ok(true);
     }
-    let plaza = entidades(ctx.puerto.observar()).find_map(|c| match c {
-        Cuerpo::Asentamiento(a) if a.faccion_id == faccion_id => Some(a.id.clone()),
-        _ => None,
-    });
+    // La de su Facción con menos residentes, según la pizarra (§16: reparte sus héroes entre sus plazas).
+    let plazas: Vec<String> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(a) if a.faccion_id == faccion_id => Some(a.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let plaza = ctx.con_pizarra(|p| plazas.iter().map(|id| (p.residencias.values().filter(|r| *r == id).count(), id.clone())).min().map(|(_, id)| id));
     let Some(plaza) = plaza else { return Ok(false) };
     if let Some(k) = dentro {
         if !salir(ctx, k, false).await? {

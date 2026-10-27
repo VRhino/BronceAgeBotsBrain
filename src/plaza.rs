@@ -702,17 +702,13 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         objetivo: None,
         politica_de_union: None,
         carga: None,
+        // Espera dentro: se la lleva el ejército al salir.
+        caravana_fundacion_id: Some(caravana.clone()),
     });
-    let sale = ctx.puerto.actuar(o).await?.resultado == pb::Resultado::OrdenAceptada as i32;
-    let col = columna(ctx.puerto.observar(), &yo);
-    let engancha = match (sale, col) {
-        (true, Some(col)) => ctx.puerto.actuar(O::AdjuntarCaravana(pb::OrdenAdjuntarCaravana { ejercito_id: col.id, caravana_id: caravana.clone(), heroe_id: yo.clone() })).await?.resultado == pb::Resultado::OrdenAceptada as i32,
-        _ => false,
-    };
-    if !engancha {
-        // Sin columna con que llevarla, la deshace en la puerta y recupera lo que costó.
+    if ctx.puerto.actuar(o).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
+        // Sin ejército con que llevarla, la deshace y recupera lo que costó.
         ctx.puerto.actuar(O::DesarmarCaravanaFundacion(pb::OrdenDesarmarCaravanaFundacion { caravana_id: caravana })).await?;
-        return Ok(sale);
+        return Ok(false);
     }
     repostar(ctx, Some(plaza.id.clone())).await?;
     ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio.clone())) }) })).await?;
@@ -760,6 +756,7 @@ async fn guarnecer_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza:
         objetivo: None,
         politica_de_union: None,
         carga: None,
+        caravana_fundacion_id: None,
     });
     if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
         vetar(ctx, &clave, 6 * 3_600_000);
@@ -836,6 +833,7 @@ async fn saquear<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         objetivo: None,
         politica_de_union: None,
         carga: None,
+        caravana_fundacion_id: None,
     });
     if !aceptada(&ctx.intentar(&format!("saquear:{pueblo}"), o, ESPERA_TRAS_RECHAZO_MS).await?) {
         return Ok(false);
@@ -874,6 +872,7 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         objetivo: None,
         politica_de_union: None,
         carga: None,
+        caravana_fundacion_id: None,
     });
     // Rechazada, no sale: que el resto de `salir` (explorar, campaña, repartirse) siga su turno.
     if !aceptada(&ctx.intentar(&format!("cazar:{}", b.id), o, ESPERA_TRAS_RECHAZO_MS).await?) {
@@ -1016,6 +1015,7 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         objetivo: None,
         politica_de_union: Some("aceptar".into()),
         carga: None,
+        caravana_fundacion_id: None,
     });
     if !aceptada(&ctx.intentar(&format!("campana:{objetivo}"), o, ESPERA_TRAS_RECHAZO_MS).await?) {
         return Ok(false);
@@ -1101,6 +1101,7 @@ async fn rotar_guarnicion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &
         objetivo: None,
         politica_de_union: None,
         carga: None,
+        caravana_fundacion_id: None,
     });
     if aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
         repostar(ctx, Some(plaza.id.clone())).await?;

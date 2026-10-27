@@ -379,14 +379,14 @@ async fn mudarse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, faccion_id: &str,
 
 /// Sale del campamento, con su tropa (`con_tropa`) o sin ella; el rumbo se da después con `marchar_a`, como el batch.
 async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool) -> Result<bool, Fallo> {
-    salir_con(ctx, campamento, con_tropa, None).await
+    salir_con(ctx, campamento, con_tropa, None, None).await
 }
 
-/// Como [`salir`], con la política de unión de su columna (`aceptar`: los compañeros se le unen en la puerta).
-async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool, politica: Option<&str>) -> Result<bool, Fallo> {
+/// Como [`salir`], con la política de unión de su columna (`aceptar`: los compañeros se le unen en la puerta) y la Caravana de Fundación que espera dentro y se lleva.
+async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool, politica: Option<&str>, caravana: Option<&str>) -> Result<bool, Fallo> {
     let escuadron_ids = if con_tropa { tropa_en_campamento(ctx.puerto.observar(), ctx.yo).into_iter().map(|e| e.id).collect() } else { vec![] };
     let politica_de_union = politica.map(String::from);
-    let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: campamento.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union, objetivo: None });
+    let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: campamento.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union, objetivo: None, caravana_fundacion_id: caravana.map(String::from) });
     let sale = aceptada(&ctx.intentar(&format!("salir:{campamento}"), o, 10 * 60_000).await?);
     if sale {
         let yo = ctx.yo.to_string();
@@ -455,7 +455,7 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
                 ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(sitio) })).await?;
                 ctx.memoria.plan = Some(Plan::Cazar { bandidos });
             }
-        } else if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar")).await? {
+        } else if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar"), None).await? {
             // Lleva al grupo el de menor id: sale, espera en la puerta y los demás se le unen al pensar.
             if let Some(col) = columna(ctx.puerto.observar(), &yo) {
                 ctx.con_pizarra(|p| p.salidas.insert(casa.into(), (col.id, yo, t + ESPERA_GRUPO_MS)));
@@ -666,20 +666,15 @@ fn punto_en_anillo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto,
     Punto { x: centro.x + (radio * angulo.cos()) as i64, y: centro.y + (radio * angulo.sin()) as i64 }
 }
 
-/// El titular sale con su tropa de escolta (los bandidos atacan una caravana sin ella), reposta en la puerta, engancha la caravana y marcha a un sitio del anillo, como el batch.
+/// El titular sale con su tropa de escolta (los bandidos atacan una caravana sin ella) llevándose la caravana, que espera dentro; reposta en la puerta y marcha a un sitio del anillo, como el batch.
 /// ponytail: sale solo; los cofundadores que esperan en el campamento (TypeScript, `salirAFundar`) llegan con la caza en grupo ya hecha, en otra tanda.
 async fn salir_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str, caravana: &str, puerta: &Punto) -> Result<(), Fallo> {
     // Como ejército (que admite compañía): una columna personal no lleva caravanas.
-    if !salir_con(ctx, casa, true, Some("aceptar")).await? {
+    if !salir_con(ctx, casa, true, Some("aceptar"), Some(caravana)).await? {
         return Ok(());
     }
     let yo = ctx.yo.to_string();
-    let Some(col) = columna(ctx.puerto.observar(), &yo) else { return Ok(()) };
     ctx.puerto.actuar(O::RepostarEnCampamento(pb::OrdenRepostarEnCampamento { campamento_id: Some(casa.into()) })).await?;
-    let r = ctx.puerto.actuar(O::AdjuntarCaravana(pb::OrdenAdjuntarCaravana { ejercito_id: col.id, caravana_id: caravana.into(), heroe_id: yo.clone() })).await?;
-    if r.resultado != Resultado::OrdenAceptada as i32 {
-        return Ok(()); // fuera y sin ella: sin plan, vuelve
-    }
     // Un sitio fundable del anillo al que se pueda llegar (sin camino, `ruta.imposible`).
     for _ in 0..8 {
         let Some(sitio) = sitio_para_fundar(ctx, d, puerta, d.anillo).await? else { break };

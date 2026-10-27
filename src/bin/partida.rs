@@ -159,7 +159,7 @@ async fn main() -> Result<(), String> {
     let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido });
     let base = salida.join(format!("partida-{semilla}"));
     std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&informe).unwrap()).map_err(|e| e.to_string())?;
-    let mut md = format!("# Partida con bots (semilla {semilla}, {dias} días a ×{factor})\n\n| Día | Facciones | Plazas | Niveles | Héroes (con plaza) | Escuadras (soldados) | Batallas | Caravanas |\n|---|---|---|---|---|---|---|---|\n");
+    let mut md = format!("# Partida con bots (semilla {semilla}, {dias} días a ×{factor})\n\n| Día | Facciones | Plazas | Niveles | Héroes (con plaza) | Escuadras (soldados) | Batallas en curso | Caravanas |\n|---|---|---|---|---|---|---|---|\n");
     for f in &informe["filas"].as_array().unwrap().clone() {
         let _ = writeln!(md, "| {} | {} | {} | {} | {} ({}) | {} ({}) | {} | {} |", f["dia"], f["facciones"], f["plazas"], f["niveles"], f["heroes"], f["heroes_con_plaza"], f["escuadras"], f["soldados"], f["batallas"], f["caravanas"]);
     }

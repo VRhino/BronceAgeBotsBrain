@@ -341,7 +341,12 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
             let mut p = Puerto::entrar(&cfg.servidor, cuenta.clone()).await?;
             let elegido = campamento.clone().or_else(|| {
                 let mut c = p.bienvenida.campamentos_para_elegir.clone();
-                c.sort_by(|a, b| a.residentes.cmp(&b.residentes).then_with(|| a.campamento_id.cmp(&b.campamento_id)));
+                // Para pruebas, `BOTS_CAMPAMENTO_UNICO`: todas las llegadas nacen en el mismo campamento (el primero por id) y se tienen cerca para atacarse.
+                if std::env::var("BOTS_CAMPAMENTO_UNICO").is_ok() {
+                    c.sort_by(|a, b| a.campamento_id.cmp(&b.campamento_id));
+                } else {
+                    c.sort_by(|a, b| a.residentes.cmp(&b.residentes).then_with(|| a.campamento_id.cmp(&b.campamento_id)));
+                }
                 c.first().map(|c| c.campamento_id.clone())
             });
             let elegido = elegido.ok_or_else(|| Fallo::Registro("no hay campamentos donde nacer".into()))?;

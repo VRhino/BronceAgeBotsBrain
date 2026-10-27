@@ -79,6 +79,8 @@ pub struct Pizarra {
     pub(crate) defensas: BTreeMap<String, (u32, usize, i64)>,
     /// Las plazas ajenas que vio algún bot de la Facción, con su dueña y dónde están: la vista solo trae lo que cae en su rectángulo, y el motor no manda la `MemoriaFaccion`.
     pub(crate) ajenas: BTreeMap<String, (String, Punto)>,
+    /// Los pueblos que vio algún bot de la Facción, por lo mismo: su madre (si se vio el pueblo) o su Facción (si se recuerda), dónde están y si tenían guarnición o batalla.
+    pub(crate) pueblos: BTreeMap<String, (String, String, Punto, bool)>,
     /// Cuándo salió el explorador a la última batida en busca de plazas ajenas.
     pub(crate) batida_en: Option<i64>,
     /// Lo que un rechazo vetó para toda la Facción hasta un instante (`fundar` con el cupo de plazas lleno, atacar una plaza protegida): las esperas de cada bot son suyas,
@@ -259,9 +261,26 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
             _ => None,
         })
         .collect();
+    let pueblos: Vec<_> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Pueblo(p) => Some((p.id.clone(), (p.asentamiento_madre_id.clone(), String::new(), p.posicion.clone()?, p.guarnicion_escuadron_id.is_some() || p.batalla_id.is_some()))),
+            Cuerpo::FichaConocida(f) if f.asentamiento_id.starts_with("pueblo-") && !f.faccion_id.is_empty() => Some((f.asentamiento_id.clone(), (String::new(), f.faccion_id.clone(), f.posicion.clone()?, false))),
+            _ => None,
+        })
+        .collect();
     ctx.con_pizarra(|pz| {
         pz.bandidos.retain(|_, (_, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS);
         pz.bandidos.extend(vistos);
+        for (id, (madre, faccion, p, defendido)) in pueblos {
+            let e = pz.pueblos.entry(id).or_insert_with(|| (String::new(), String::new(), p.clone(), false));
+            if !madre.is_empty() {
+                (e.0, e.3) = (madre, defendido);
+            }
+            if !faccion.is_empty() {
+                e.1 = faccion;
+            }
+            e.2 = p;
+        }
     });
     Ok(())
 }

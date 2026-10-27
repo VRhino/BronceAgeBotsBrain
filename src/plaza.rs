@@ -808,24 +808,19 @@ async fn asaltar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asent
 async fn saquear<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let mia = plaza.faccion_id.clone();
     let centro = plaza.posicion.clone().unwrap_or_default();
-    let faccion_de = |ctx: &Contexto<'_, C>, madre: &str| {
-        entidades(ctx.puerto.observar()).find_map(|c| match c {
-            Cuerpo::Asentamiento(a) if a.id == madre => Some(a.faccion_id.clone()),
-            Cuerpo::FichaConocida(f) if f.asentamiento_id == madre => Some(f.faccion_id.clone()),
-            _ => None,
-        })
-    };
-    let candidatos: Vec<(i64, String, String)> = entidades(ctx.puerto.observar())
-        .filter_map(|c| match c {
-            Cuerpo::Pueblo(p) if p.guarnicion_escuadron_id.is_none() && p.batalla_id.is_none() => Some((distancia(p.posicion.as_ref()?, &centro), p.id.clone(), p.asentamiento_madre_id.clone())),
-            _ => None,
-        })
-        .collect();
+    // Los pueblos que recuerda la Facción (la vista solo trae los de su rectángulo): su Facción es la que se recuerda o la de su madre.
+    let madres: BTreeMap<String, String> = plazas_ajenas(ctx, &mia).into_iter().map(|(id, f, _)| (id, f)).collect();
+    let pueblos = ctx.con_pizarra(|p| p.pueblos.clone());
     let mut objetivo = None;
-    for (dist, id, madre) in candidatos.into_iter().filter(|(dist, _, _)| *dist <= 2 * plaza.radio_potencial.max(1)) {
-        let Some(f) = faccion_de(ctx, &madre) else { continue };
-        if f != mia && !aliada(ctx, &mia, &f) && !vetado(ctx, &format!("saquear:{id}")) && objetivo.as_ref().is_none_or(|(d0, _): &(i64, String)| dist < *d0) {
-            objetivo = Some((dist, id));
+    for (id, (madre, f, p, defendido)) in &pueblos {
+        let dist = distancia(p, &centro);
+        // Con la madre conocida manda su dueña de ahora (la recordada puede ser de antes de una conquista); una madre propia no está en `madres`.
+        let f = if madre.is_empty() { f.clone() } else { madres.get(madre).cloned().unwrap_or_default() };
+        if *defendido || f.is_empty() || f == mia || dist > 2 * plaza.radio_potencial.max(1) {
+            continue;
+        }
+        if !aliada(ctx, &mia, &f) && !vetado(ctx, &format!("saquear:{id}")) && objetivo.as_ref().is_none_or(|(d0, _): &(i64, String)| dist < *d0) {
+            objetivo = Some((dist, id.clone()));
         }
     }
     let Some((_, pueblo)) = objetivo else { return Ok(false) };
@@ -846,10 +841,7 @@ async fn saquear<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         return Ok(false);
     }
     repostar(ctx, Some(plaza.id.clone())).await?;
-    let sitio = entidades(ctx.puerto.observar()).find_map(|c| match c {
-        Cuerpo::Pueblo(p) if p.id == pueblo => p.posicion.clone(),
-        _ => None,
-    });
+    let sitio = pueblos.get(&pueblo).map(|(_, _, p, _)| p.clone());
     let Some(sitio) = sitio.filter(|s| le_llega(ctx, d, s)) else {
         vetar(ctx, &format!("saquear:{pueblo}"), 24 * 3_600_000);
         ctx.puerto.actuar(O::Guarnecer(pb::OrdenGuarnecer { asentamiento_id: plaza.id.clone(), heroe_id: yo })).await?;
@@ -931,9 +923,9 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     vetar(ctx, "explorador", 24 * 3_600_000);
     match objetivo {
         Some(objetivo) => {
-            let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(objetivo.clone())) });
-            ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino })).await?;
-            ctx.memoria.salida = Some(Salida::Explorar { plaza: objetivo });
+            if marchar_a_plaza(ctx, &objetivo).await? {
+                ctx.memoria.salida = Some(Salida::Explorar { plaza: objetivo });
+            }
         }
         None => {
             ctx.con_pizarra(|p| p.batida_en = Some(t));
@@ -1159,10 +1151,10 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
             }
             // Ya conoce alguna: a inspeccionarla. Si no, otro tramo o, acabada la batida, a casa.
             if let Some(otra) = siguiente_a_explorar(ctx, &ctx.faccion().unwrap_or_default(), &aqui) {
-                let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(otra.clone())) });
-                ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino })).await?;
-                ctx.memoria.salida = Some(Salida::Explorar { plaza: otra });
-                return Ok(true);
+                if marchar_a_plaza(ctx, &otra).await? {
+                    ctx.memoria.salida = Some(Salida::Explorar { plaza: otra });
+                    return Ok(true);
+                }
             }
             if paso < PASOS_DE_BATIDA {
                 batir(ctx, &aqui, paso).await?;
@@ -1196,10 +1188,11 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                 // La siguiente; sin más que mirar, a casa.
                 match siguiente_a_explorar(ctx, &ctx.faccion().unwrap_or_default(), &aqui) {
                     Some(otra) => {
-                        let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(otra.clone())) });
-                        ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino })).await?;
-                        ctx.memoria.salida = Some(Salida::Explorar { plaza: otra });
-                        Ok(true)
+                        let sale = marchar_a_plaza(ctx, &otra).await?;
+                        if sale {
+                            ctx.memoria.salida = Some(Salida::Explorar { plaza: otra });
+                        }
+                        Ok(sale)
                     }
                     None => {
                         soltar(ctx, "explorador".into());
@@ -1209,7 +1202,11 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
             } else {
                 if parada {
                     let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(plaza.clone())) });
-                    ctx.intentar(&format!("explorar:{plaza}"), O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino }), 10 * 60_000).await?;
+                    let r = ctx.intentar(&format!("explorar:{plaza}"), O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino }), 10 * 60_000).await?;
+                    if r.is_some_and(|r| olvidar_si_desconocida(ctx, &plaza, &r)) {
+                        soltar(ctx, "explorador".into());
+                        return Ok(false);
+                    }
                 }
                 ctx.memoria.salida = Some(Salida::Explorar { plaza });
                 Ok(true)
@@ -1283,10 +1280,7 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
             Ok(false)
         }
         Salida::Saquear { pueblo } => {
-            let sitio = entidades(ctx.puerto.observar()).find_map(|c| match c {
-                Cuerpo::Pueblo(p) if p.id == pueblo => p.posicion.clone(),
-                _ => None,
-            });
+            let sitio = ctx.con_pizarra(|p| p.pueblos.get(&pueblo).map(|(_, _, q, _)| q.clone()));
             match sitio {
                 Some(_) if !parada => {
                     ctx.memoria.salida = Some(Salida::Saquear { pueblo });
@@ -1348,8 +1342,7 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                         vetar(ctx, &format!("atacar:{plaza}"), 24 * 3_600_000);
                         return Ok(false);
                     }
-                    let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(plaza.clone())) });
-                    if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino })).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
+                    if !marchar_a_plaza(ctx, &plaza).await? {
                         return Ok(false);
                     }
                 }
@@ -1388,6 +1381,25 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
             }
         }
     }
+}
+
+/// Marcha hacia una plaza ajena. Si el servidor no la conoce (cayó en ruinas), la Facción la olvida: si no, sus bots vuelven a por ella cada vez que piensan.
+async fn marchar_a_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &str) -> Result<bool, Fallo> {
+    let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::AsentamientoId(plaza.into())) });
+    let r = ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: ctx.yo.to_string(), objetivo: destino })).await?;
+    olvidar_si_desconocida(ctx, plaza, &r);
+    Ok(r.resultado == pb::Resultado::OrdenAceptada as i32)
+}
+
+fn olvidar_si_desconocida<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str, r: &pb::ResultadoOrden) -> bool {
+    let desconocida = r.rechazo.as_ref().is_some_and(|x| x.codigo == "asentamiento.desconocido");
+    if desconocida {
+        ctx.con_pizarra(|p| {
+            p.ajenas.remove(plaza);
+            p.defensas.remove(plaza);
+        });
+    }
+    desconocida
 }
 
 fn plaza_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, id: &str) -> Option<Punto> {

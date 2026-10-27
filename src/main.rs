@@ -16,7 +16,8 @@ async fn main() -> Result<(), String> {
     let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.into());
     let num = |k: &str, d: &str| var(k, d).parse::<f64>().map_err(|e| format!("{k}: {e}"));
     let cfg = Config {
-        servidor: var("BOTS_SERVIDOR", "127.0.0.1:7878"),
+        // El panel del motor la pasa como URL (`http://localhost:7878`), como al TypeScript.
+        servidor: var("BOTS_SERVIDOR", "127.0.0.1:7878").trim_start_matches("http://").trim_start_matches("ws://").trim_end_matches('/').into(),
         codigo_bots: var("CODIGO_REGISTRO_BOTS", ""),
         registro: var("BOTS_REGISTRO", "bots-registro.json").into(),
         total: num("BOTS_TOTAL", "30")? as u32,
@@ -32,7 +33,9 @@ async fn main() -> Result<(), String> {
             "cadaMs": cfg.cada_ms, "horario": if cfg.siempre { "siempre" } else { "por-semilla" },
         });
         let s = Servicio::new(Ajustes { token, codigo_bots: cfg.codigo_bots, registros: var("BOTS_REGISTROS", ".").into(), cada_ms: cfg.cada_ms, por_defecto });
+        // El panel pasa solo el número de puerto.
         let dir = var("BOTS_PUERTO", "0.0.0.0:4000");
+        let dir = if dir.contains(':') { dir } else { format!("0.0.0.0:{dir}") };
         println!("servicio de bots en {dir}/control");
         return s.escuchar(&dir).await.map_err(|e| e.to_string());
     }

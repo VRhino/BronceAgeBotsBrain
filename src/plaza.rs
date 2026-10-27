@@ -609,19 +609,24 @@ fn aceptada(r: &Option<pb::ResultadoOrden>) -> bool {
 
 /// Las plazas ajenas que conoce (las que ve y las que recuerda su Facción): id, Facción y posición. Lo visto gana.
 fn plazas_ajenas<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str) -> Vec<(String, String, Punto)> {
-    let mut v: BTreeMap<String, (String, Punto)> = BTreeMap::new();
+    // Lo que se ve ahora gana a lo apuntado (una plaza conquistada cambia de dueña, también a la propia); lo apuntado cubre lo que cae fuera de la vista.
+    let mut vistas: BTreeMap<String, (String, Punto)> = BTreeMap::new();
     for c in entidades(ctx.puerto.observar()) {
         match c {
-            Cuerpo::FichaConocida(f) if !f.faccion_id.is_empty() && f.faccion_id != mia && f.asentamiento_id.starts_with("as-") => {
-                v.entry(f.asentamiento_id.clone()).or_insert((f.faccion_id.clone(), f.posicion.clone().unwrap_or_default()));
+            Cuerpo::FichaConocida(f) if !f.faccion_id.is_empty() && f.asentamiento_id.starts_with("as-") => {
+                vistas.entry(f.asentamiento_id.clone()).or_insert((f.faccion_id.clone(), f.posicion.clone().unwrap_or_default()));
             }
-            Cuerpo::Asentamiento(a) if a.faccion_id != mia => {
-                v.insert(a.id.clone(), (a.faccion_id.clone(), a.posicion.clone().unwrap_or_default()));
+            Cuerpo::Asentamiento(a) => {
+                vistas.insert(a.id.clone(), (a.faccion_id.clone(), a.posicion.clone().unwrap_or_default()));
             }
             _ => {}
         }
     }
-    v.into_iter().map(|(id, (f, p))| (id, f, p)).collect()
+    let todas = ctx.con_pizarra(|p| {
+        p.ajenas.extend(vistas);
+        p.ajenas.clone()
+    });
+    todas.into_iter().filter(|(_, (f, _))| f != mia).map(|(id, (f, p))| (id, f, p)).collect()
 }
 
 /// ¿Es aliada o vasalla (o señora) de su Facción?
@@ -968,6 +973,10 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     let t = ctx.ahora_ms;
     let ya = ctx.con_pizarra(|p| p.campanas.get(&plaza.id).is_some_and(|(_, _, _, hasta)| *hasta > t));
     let personalidad = Personalidad::de(&plaza.faccion_id);
+    if std::env::var("BOTS_DEPURA").is_ok() {
+        let todas = entidades(ctx.puerto.observar()).filter(|c| matches!(c, Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0)).count();
+        eprintln!("DEPURA entra {} {:?} nivel {} casas {} ya {ya} libres {} mias {todas} ajenas {}", plaza.id, personalidad, plaza.nivel_actual, plaza.casas_compradas.len(), libres(ctx).len(), plazas_ajenas(ctx, &plaza.faccion_id).len());
+    }
     if plaza.nivel_actual < personalidad.nivel_para_campana() || plaza.casas_compradas.len() < 2 || ya {
         return Ok(false);
     }

@@ -2,6 +2,7 @@
 name = "bronce-age-bots-brain"
 version = "0.1.0"
 edition = "2021"
+default-run = "bronce-age-bots-brain"
 
 [dependencies]
 # Contrato 05 del repo del servidor (ruta local mientras no haya remoto).

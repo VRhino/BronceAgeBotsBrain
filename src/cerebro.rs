@@ -77,6 +77,8 @@ pub struct Pizarra {
     pub(crate) encargos: BTreeMap<String, String>,
     /// La defensa de las plazas ajenas inspeccionadas: el poder de su guarnición, los héroes que había dentro y cuándo se vio.
     pub(crate) defensas: BTreeMap<String, (u32, usize, i64)>,
+    /// Las plazas ajenas que vio algún bot de la Facción, con su dueña y dónde están: la vista solo trae lo que cae en su rectángulo, y el motor no manda la `MemoriaFaccion`.
+    pub(crate) ajenas: BTreeMap<String, (String, Punto)>,
     /// Cuándo salió el explorador a la última batida en busca de plazas ajenas.
     pub(crate) batida_en: Option<i64>,
     /// Lo que un rechazo vetó para toda la Facción hasta un instante (`fundar` con el cupo de plazas lleno, atacar una plaza protegida): las esperas de cada bot son suyas,

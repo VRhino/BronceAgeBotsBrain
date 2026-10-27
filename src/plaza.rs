@@ -302,6 +302,7 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
     if plaza.ascenso.is_none() {
         ctx.intentar(&format!("ascenso:{id}"), O::SolicitarAscenso(pb::OrdenSolicitarAscenso { asentamiento_id: id }), ESPERA_TRAS_RECHAZO_MS).await?;
     }
+    marcar_aldea(ctx, plaza).await?;
     marcar_pueblo(ctx, d, plaza).await?;
     reponer_carros(ctx, plaza).await
 }
@@ -321,6 +322,46 @@ fn obras_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str) -> (usize, us
         }
     }
     (pueblos, avanzadas)
+}
+
+/// Sin aldea agrícola (el nivel 2 la pide, `ascenso.falta_aldea`), el Gobernador la marca. El bot no sabe la fertilidad del suelo: prueba puntos en anillos desde 3,5 u
+/// del centro (la separación mínima es 3 u) y el servidor rechaza los poco fértiles, fuera de la zona o sin ruta; cada punto rechazado se veta un día.
+/// ponytail: unos cuantos puntos por turno y a ciegas; el más fértil (como el panel del motor) si el contrato llega a dar la fertilidad.
+async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let tiene = entidades(ctx.puerto.observar()).any(|c| match c {
+        Cuerpo::Pueblo(p) => p.asentamiento_madre_id == plaza.id && p.tipo_extractor == "aldeaAgricola",
+        Cuerpo::Obra(o) => o.asentamiento_madre_id == plaza.id && o.tipo == pb::TipoObra::ObraAldea as i32,
+        _ => false,
+    });
+    if tiene {
+        return Ok(());
+    }
+    let centro = plaza.posicion.clone().unwrap_or_default();
+    let puntos = (0..).map(|k| 3_500 + k * 1_000).take_while(|r| *r <= plaza.radio_potencial).flat_map(|r| (0..12).map(move |g| (r, g)));
+    let mut probados = 0;
+    for (r, g) in puntos {
+        let a = (g as f64 * 30.0).to_radians();
+        let punto = Punto { x: centro.x + (r as f64 * a.cos()) as i64, y: centro.y + (r as f64 * a.sin()) as i64 };
+        let clave = format!("aldea:{}:{}:{}", plaza.id, punto.x, punto.y);
+        if vetado(ctx, &clave) {
+            continue;
+        }
+        let o = O::MarcarAldea(pb::OrdenMarcarAldea { asentamiento_id: plaza.id.clone(), heroe_id: ctx.yo.into(), punto: Some(punto) });
+        let r = ctx.puerto.actuar(o).await?;
+        if r.resultado == pb::Resultado::OrdenAceptada as i32 {
+            return Ok(());
+        }
+        // Sin cargo, sin nivel o sin cupo no es cosa del punto: lo intenta el turno que viene.
+        if r.rechazo.as_ref().is_some_and(|x| ["no_autorizado", "pueblo.sin_cupo", "pueblo.nivel_insuficiente"].contains(&x.codigo.as_str())) {
+            return Ok(());
+        }
+        vetar(ctx, &clave, 24 * 3_600_000);
+        probados += 1;
+        if probados == 6 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// El Gobernador marca un pueblo extractor (Economia_Construccion §14) en el yacimiento libre más cercano de la zona, hasta el cupo de su nivel: la obra queda pendiente

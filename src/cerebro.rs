@@ -66,6 +66,8 @@ enum Plan {
     Mudarse,
     /// Lleva la Caravana de Fundación a `sitio` para fundar; `intentos`, los sitios donde `fundar` ya dijo que no.
     Fundar { sitio: Punto, intentos: u32 },
+    /// Sale a fundar en grupo: espera en la puerta, desde `desde`, a que se le unan `cuantos` (la caravana se defiende con el poder de la columna que la lleva).
+    EsperarFundar { cuantos: usize, desde: i64 },
 }
 
 /// Lo que se cuentan los bots de una Facción: los bandidos que vieron (los campamentos de bandidos no tienen memoria en la vista) y quién explora qué anillo.
@@ -411,7 +413,7 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     let puerta = k.posicion.clone().unwrap_or_default();
     // Su Facción aún no tiene plaza (si la tuviera, ya se habría mudado): el fondo, la caravana y fundar.
     if let Some(caravana) = caravana_propia(a, ctx.yo) {
-        return salir_a_fundar(ctx, d, casa, &caravana, &puerta).await;
+        return salir_a_fundar(ctx, casa, &caravana).await;
     }
     if let Some(f) = heroe(a, ctx.yo).and_then(|h| h.faccion_id) {
         if aportar_y_comprar(ctx, d, &k, &f).await? {
@@ -493,6 +495,14 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
     }
     let yo = ctx.yo.to_string();
     if col.lider_id != yo {
+        // Su Facción ya tiene plaza (la fundó quien llevaba la columna): se separa y sigue por su cuenta (vuelve y se muda).
+        let f = ctx.faccion();
+        let con_plaza = f.is_some() && entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Asentamiento(x) if Some(&x.faccion_id) == f.as_ref()));
+        if con_plaza {
+            ctx.puerto.actuar(O::SepararseDelEjercito(pb::OrdenSepararseDelEjercito { heroe_id: yo })).await?;
+            ctx.memoria.plan = None;
+            return Ok(());
+        }
         // Va donde va quien la lleva; de vuelta en la puerta, se separa y entra (se entra solo).
         let lejos = distancia(&puerta, &aqui) > d.radio_puerta;
         let salio = matches!(ctx.memoria.plan, Some(Plan::Unirse { salio: true })) || lejos;
@@ -565,6 +575,13 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         }
         Some(Plan::Mudarse) => ctx.memoria.plan = Some(Plan::Mudarse),
         Some(Plan::Fundar { sitio, intentos }) => fundar(ctx, d, sitio, intentos, aqui, parada).await?,
+        Some(Plan::EsperarFundar { cuantos, desde }) if col.participantes.len() < cuantos && ctx.ahora_ms - desde < ESPERA_GRUPO_MS => {
+            ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde });
+        }
+        Some(Plan::EsperarFundar { .. }) => {
+            ctx.con_pizarra(|p| p.salidas.remove(casa));
+            marchar_a_fundar(ctx, d, &puerta).await?;
+        }
         _ => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
     }
     Ok(())
@@ -666,15 +683,26 @@ fn punto_en_anillo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto,
     Punto { x: centro.x + (radio * angulo.cos()) as i64, y: centro.y + (radio * angulo.sin()) as i64 }
 }
 
-/// El titular sale con su tropa de escolta (los bandidos atacan una caravana sin ella) llevándose la caravana, que espera dentro; reposta en la puerta y marcha a un sitio del anillo, como el batch.
-/// ponytail: sale solo; los cofundadores que esperan en el campamento (TypeScript, `salirAFundar`) llegan con la caza en grupo ya hecha, en otra tanda.
-async fn salir_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str, caravana: &str, puerta: &Punto) -> Result<(), Fallo> {
+/// El titular sale con su tropa llevándose la caravana, que espera dentro, y reposta en la puerta. Los bandidos acosan la caravana con el poder de la columna que la lleva y
+/// el anillo está lleno de ellos, así que espera a los que están listos en el campamento (como la caza en grupo, TypeScript `salirAFundar`); después marcha a fundar.
+async fn salir_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str, caravana: &str) -> Result<(), Fallo> {
+    let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
+    let cuantos = ctx.con_pizarra(|p| p.listos.iter().filter(|(h, (k, _, hasta))| k == casa && *hasta > t && **h != yo).count()) + 1;
     // Como ejército (que admite compañía): una columna personal no lleva caravanas.
     if !salir_con(ctx, casa, true, Some("aceptar"), Some(caravana)).await? {
         return Ok(());
     }
-    let yo = ctx.yo.to_string();
     ctx.puerto.actuar(O::RepostarEnCampamento(pb::OrdenRepostarEnCampamento { campamento_id: Some(casa.into()) })).await?;
+    if let Some(col) = columna(ctx.puerto.observar(), &yo) {
+        ctx.con_pizarra(|p| p.salidas.insert(casa.into(), (col.id, yo, t + ESPERA_GRUPO_MS)));
+        ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde: t });
+    }
+    Ok(())
+}
+
+/// Con el grupo en la columna (o sin más que esperar): a un sitio fundable del anillo al que se pueda llegar.
+async fn marchar_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto) -> Result<(), Fallo> {
+    let yo = ctx.yo.to_string();
     // Un sitio fundable del anillo al que se pueda llegar (sin camino, `ruta.imposible`).
     for _ in 0..8 {
         let Some(sitio) = sitio_para_fundar(ctx, d, puerta, d.anillo).await? else { break };

@@ -23,6 +23,10 @@ pub struct Mapa {
     celda: i64,
     terreno: Vec<u8>,
     transitable: Vec<u8>,
+    /// La densidad de bosque (0-255), con su propia rejilla; vacía en un artefacto sin la capa.
+    bosque: Vec<u8>,
+    bosque_columnas: usize,
+    bosque_celda: i64,
     /// Los campamentos de mercenarios: no se funda cerca de ellos.
     pub campamentos: Vec<Punto>,
     /// Los centros de las parcelas de bosque (la madera del mantenimiento) y los yacimientos de piedra.
@@ -37,7 +41,14 @@ impl Mapa {
         let a = ArtefactoDeMundo::decode(bytes).map_err(|e| Fallo::Red(format!("artefacto de mundo: {e}")))?;
         let (terreno, r) = capa(&a.terreno)?;
         let (transitable, _) = capa(&a.transitable)?;
+        let (bosque, bosque_columnas, bosque_celda) = match capa(&a.densidad_bosque) {
+            Ok((b, r)) => (b, r.columnas as usize, r.tamano_celda.max(1) as i64),
+            Err(_) => (vec![], 0, 1),
+        };
         Ok(Self {
+            bosque,
+            bosque_columnas,
+            bosque_celda,
             columnas: r.columnas as usize,
             filas: r.filas as usize,
             celda: r.tamano_celda.max(1) as i64,
@@ -63,15 +74,24 @@ impl Mapa {
         ClaseTerreno::try_from(*self.terreno.get(self.indice(p)?)? as i32).ok()
     }
 
+    fn bosque(&self, p: &Punto) -> u8 {
+        let (c, f) = ((p.x.max(0) / self.bosque_celda) as usize, (p.y.max(0) / self.bosque_celda) as usize);
+        if c >= self.bosque_columnas {
+            return 0;
+        }
+        self.bosque.get(f * self.bosque_columnas + c).copied().unwrap_or(0)
+    }
+
     pub fn transitable(&self, p: &Punto) -> bool {
         self.indice(p).is_some_and(|i| self.transitable.get(i >> 3).is_some_and(|b| b >> (i & 7) & 1 == 1))
     }
 
     /// Se puede fundar aquí, según lo que se sabe: tierra firme que se pisa, a `exclusion` de los campamentos y a `separacion` de las `plazas` que conoce (Doc 1.2; `fundacion.*`).
-    pub fn fundable(&self, p: &Punto, plazas: &[Punto], separacion: i64, exclusion: i64) -> bool {
+    pub fn fundable(&self, p: &Punto, plazas: &[Punto], separacion: i64, exclusion: i64, bosque_denso: u8) -> bool {
         let lejos = |q: &Punto, d: i64| ((p.x - q.x) as f64).hypot((p.y - q.y) as f64) >= d as f64;
         matches!(self.terreno(p), Some(ClaseTerreno::TerrenoLlano | ClaseTerreno::TerrenoColina | ClaseTerreno::TerrenoCosta))
             && self.transitable(p)
+            && self.bosque(p) < bosque_denso
             && self.campamentos.iter().all(|c| lejos(c, exclusion))
             && plazas.iter().all(|q| lejos(q, separacion))
     }

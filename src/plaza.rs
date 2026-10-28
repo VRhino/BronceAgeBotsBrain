@@ -290,6 +290,16 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
         q.retain(|t| d.nivel_para_construir.get(t).copied().unwrap_or(1) <= nivel);
         q
     };
+    // Lo que la subida pide a cierto nivel: mejora el más alto de ese tipo si ninguno llega (el servidor dice si hay recursos o ya mejora).
+    for (tipo, minimo) in d.requisitos.get(&(nivel + 1)).map_or(&[][..], |r| &r.con_nivel[..]) {
+        let de_tipo = plaza.edificios.iter().filter(|e| e.tipo == *tipo);
+        if de_tipo.clone().all(|e| e.nivel_interno.unwrap_or(1) < *minimo) {
+            if let Some(e) = de_tipo.max_by_key(|e| e.nivel_interno.unwrap_or(1)) {
+                let o = O::MejorarEdificioAhora(pb::OrdenMejorarEdificioAhora { asentamiento_id: id.clone(), cargo: "gobernador".into(), edificio_id: e.id.clone() });
+                ctx.intentar(&format!("mejorar:{}", e.id), o, ESPERA_OBRA_MS).await?;
+            }
+        }
+    }
     for tipo in quiere {
         let o = O::AnadirEdificioManualmente(pb::OrdenAnadirEdificioManualmente { asentamiento_id: id.clone(), cargo: "gobernador".into(), tipo: tipo.clone() });
         ctx.intentar(&format!("edificio:{id}:{tipo}"), o, ESPERA_OBRA_MS).await?;

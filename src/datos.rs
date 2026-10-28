@@ -28,6 +28,8 @@ pub struct Requisito {
     /// Los edificios que cuentan; con `minimo`, basta con tantos distintos de la lista (si no, todos).
     pub edificios: Vec<String>,
     pub minimo: Option<usize>,
+    /// Los que tienen que estar a un nivel (`edificiosConNivel`: la Granja a 2 para subir al nivel 2).
+    pub con_nivel: Vec<(String, u32)>,
 }
 
 pub struct Datos {
@@ -52,6 +54,8 @@ pub struct Datos {
     pub anillo: (i64, i64),
     pub separacion_plazas: i64,
     pub exclusion_campamento: i64,
+    /// Desde qué densidad de bosque (0-255 de la capa del artefacto) no se funda (`fundacion.bosque_denso`).
+    pub bosque_denso: u8,
     /// La zona con la que nace una plaza y la que alcanza en el nivel 1.
     pub radio_inicial: i64,
     pub techo_nivel_1: i64,
@@ -106,7 +110,8 @@ impl Datos {
             .iter()
             .filter_map(|(n, r)| {
                 let edificios = r["edificios"].as_array()?.iter().filter_map(|e| e.as_str().map(String::from)).collect();
-                let requisito = Requisito { pesants: r["pesants"].as_i64()? * 1000, edificios, minimo: r["edificiosMinimo"].as_u64().map(|m| m as usize) };
+                let con_nivel = r["edificiosConNivel"].as_object().into_iter().flatten().filter_map(|(t, n)| Some((t.clone(), n.as_u64()? as u32))).collect();
+                let requisito = Requisito { pesants: r["pesants"].as_i64()? * 1000, edificios, minimo: r["edificiosMinimo"].as_u64().map(|m| m as usize), con_nivel };
                 Some((n.parse().ok()?, requisito))
             })
             .collect();
@@ -129,6 +134,7 @@ impl Datos {
             anillo: (mil(&anillo["radioMin"], "anillo")?, mil(&anillo["radioMax"], "anillo")?),
             separacion_plazas: territorio["separacion_plazas"].as_i64().ok_or_else(|| falta("separacion_plazas"))?,
             exclusion_campamento: territorio["exclusion_campamento"].as_i64().ok_or_else(|| falta("exclusion_campamento"))?,
+            bosque_denso: (eco["FUNDACION"]["densidadBosqueMaximaParaFundar"].as_f64().unwrap_or(1.0) * 255.0).ceil().min(255.0) as u8,
             radio_inicial: territorio["radio_inicial"].as_i64().ok_or_else(|| falta("radio_inicial"))?,
             techo_nivel_1: territorio["techos"][0].as_i64().ok_or_else(|| falta("techos"))?,
             nivel_para_construir,

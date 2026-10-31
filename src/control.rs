@@ -282,11 +282,15 @@ impl Servicio {
         let heroe = || v["heroeId"].as_str().map(String::from).ok_or("falta heroeId");
         let en_marcha = |i: &Interno| if i.proceso.is_some() { Ok(()) } else { Err("el servicio no está corriendo".to_string()) };
         match v["accion"].as_str().unwrap_or_default() {
-            "iniciar" => {
+            // `iniciar` empieza una partida con su plan de llegadas; `conectar` solo reconecta a los bots que ya están en ella (registro de la partida) y sigue su plan.
+            accion @ ("iniciar" | "conectar") => {
                 if !matches!(i.fase, "inactivo" | "error") {
                     return Err(format!("ya está {}", i.fase));
                 }
                 let c: ConfigBots = serde_json::from_value(v["config"].clone()).map_err(|e| format!("config: {e}"))?;
+                if accion == "conectar" && !self.ruta_registro(&c.partida).exists() {
+                    return Err(format!("no hay bots registrados en la partida {}: usa iniciar", c.partida));
+                }
                 self.clone().lanzar(&mut i, c, false);
                 Ok(Value::Null)
             }

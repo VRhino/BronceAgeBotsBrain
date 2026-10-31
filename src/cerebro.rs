@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::json;
+
 use contrato::almacen::Almacen;
 use contrato::v1::{
     self as pb, contenedor_escuadron::Donde as Contenedor, entidad::Cuerpo, orden::Cuerpo as O, orden_atacar, orden_marchar_a, ubicacion_heroe::Donde, EstadoColumna, Punto, Resultado,
@@ -114,6 +116,33 @@ impl Cerebro for Bot {
 
     async fn pensar(&self, ctx: &mut Contexto<'_, Self>) -> Result<(), Fallo> {
         pensar(ctx).await
+    }
+
+    fn volcar(m: &Memoria) -> serde_json::Value {
+        let mut v = json!({ "leva": m.leva_max });
+        if let Some(plan) = m.salida.as_ref().map(plaza::Salida::volcar).or(m.plan.as_ref().map(Plan::volcar)) {
+            v["plan"] = plan;
+        }
+        if let Some((faccion, desde)) = &m.solicitud {
+            v["solicitud"] = json!({ "faccionId": faccion, "desde": desde });
+        }
+        v
+    }
+}
+
+impl Plan {
+    /// Para el panel: los `tipo` que conoce llevan sus campos; el resto es una frase, que pinta tal cual.
+    fn volcar(&self) -> serde_json::Value {
+        match self {
+            Plan::Explorar { paso, .. } => json!({ "tipo": format!("Recorrer el anillo de su campamento sin tropa (paso {paso})") }),
+            Plan::Cazar { bandidos } => json!({ "tipo": "cazar", "campamentoId": bandidos }),
+            Plan::Esperar { bandidos, cuantos, .. } => json!({ "tipo": format!("Esperar en la puerta a {cuantos} para cazar {bandidos}") }),
+            Plan::Unirse { salio } => json!({ "tipo": format!("Ir en la columna de un compañero{}", if *salio { " · ya salió de la puerta" } else { "" }) }),
+            Plan::Volver => json!({ "tipo": "Volver a su campamento" }),
+            Plan::Mudarse => json!({ "tipo": "Mudarse a la plaza de su Facción" }),
+            Plan::Fundar { sitio, intentos } => json!({ "tipo": format!("Fundar en ({}, {}), {intentos} sitios descartados", sitio.x / 1000, sitio.y / 1000) }),
+            Plan::EsperarFundar { cuantos, .. } => json!({ "tipo": format!("Esperar en la puerta a {cuantos} para salir a fundar") }),
+        }
     }
 }
 

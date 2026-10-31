@@ -35,6 +35,10 @@ pub trait Cerebro: Send + Sync + 'static {
     type Memoria: Default + Send + 'static;
     type Pizarra: Default + Send + 'static;
     fn pensar(&self, ctx: &mut Contexto<'_, Self>) -> impl Future<Output = Result<(), Fallo>> + Send;
+    /// Su memoria para el panel (`volcarMemoria`), en el formato del servicio TypeScript. Se toma al acabar de pensar.
+    fn volcar(_memoria: &Self::Memoria) -> serde_json::Value {
+        serde_json::json!({})
+    }
 }
 
 /// Lo que recibe un cerebro al pensar.
@@ -135,6 +139,17 @@ pub struct Registro {
     pub llegadas_hechas: usize,
     pub reloj: Credenciales,
     pub bots: Vec<BotRegistrado>,
+    /// El plan de llegadas de esta partida: lo fija el primer arranque y los reinicios lo respetan (un registro de antes no lo trae: se queda con el de su siguiente arranque).
+    #[serde(default)]
+    pub plan: Option<PlanLlegadas>,
+}
+
+/// Lo que define las llegadas de una partida: `llegadas_hechas` es un índice de este plan, y `semilla` da además el horario de cada bot.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanLlegadas {
+    pub total: u32,
+    pub dias_llegada: f64,
+    pub semilla: u64,
 }
 
 impl Registro {
@@ -205,6 +220,8 @@ pub struct Control {
     pub llegadas: Mutex<(usize, usize)>,
     /// El instante de mundo en la última vuelta del bucle.
     pub mundo_ms: std::sync::atomic::AtomicI64,
+    /// La memoria de cada bot la última vez que pensó, con sus esperas (`volcarMemoria`).
+    pub memorias: Mutex<HashMap<String, serde_json::Value>>,
 }
 
 type Pizarras<C> = Arc<Mutex<HashMap<String, <C as Cerebro>::Pizarra>>>;
@@ -218,16 +235,18 @@ pub const REFUERZOS: u32 = 5;
 pub struct Proceso {
     parar: watch::Sender<bool>,
     tarea: tokio::task::JoinHandle<Result<(), Fallo>>,
+    /// El plan de llegadas que sigue: el del registro, si ya había uno.
+    pub plan: PlanLlegadas,
 }
 
 impl Proceso {
-    /// Recupera el registro (o lo crea, con su cuenta del reloj), vuelve a poner a jugar a sus bots y sigue con las llegadas.
+    /// Recupera el registro (o lo crea, con su cuenta del reloj), vuelve a poner a jugar a sus bots y sigue con las llegadas de su plan: reconectar no configura llegadas nuevas.
     pub async fn arrancar<C: Cerebro>(cfg: Config, cerebro: C) -> Result<Self, Fallo> {
         Self::arrancar_con(cfg, cerebro, Default::default()).await
     }
 
     /// Como [`Proceso::arrancar`], con el control que maneja el canal de control.
-    pub async fn arrancar_con<C: Cerebro>(cfg: Config, cerebro: C, control: Arc<Control>) -> Result<Self, Fallo> {
+    pub async fn arrancar_con<C: Cerebro>(mut cfg: Config, cerebro: C, control: Arc<Control>) -> Result<Self, Fallo> {
         let guardado = Registro::leer(&cfg.registro)?;
         let nuevo = guardado.is_none();
         let serie = guardado.as_ref().map_or_else(|| format!("{:x}", ms_epoca() % 0xff_ffff), |r| r.serie.clone());
@@ -241,19 +260,22 @@ impl Proceso {
         };
         let reloj = Puerto::entrar(&cfg.servidor, cuenta_reloj.clone()).await?;
         let hash_mundo = reloj.bienvenida.mundo.as_ref().map(|m| m.hash.clone()).unwrap_or_default();
-        let registro = match guardado {
+        let mut registro = match guardado {
             Some(r) if r.mundo_hash != hash_mundo => {
                 return Err(Fallo::Registro(format!("{} es del mundo {} y el servidor tiene {hash_mundo}: si la partida se regeneró, bórralo", cfg.registro.display(), r.mundo_hash)))
             }
             Some(r) => r,
-            None => Registro { mundo_hash: hash_mundo, serie, inicio_ms: reloj.mundo_ms(), llegadas_hechas: 0, reloj: cuenta_reloj, bots: Vec::new() },
+            None => Registro { mundo_hash: hash_mundo, serie, inicio_ms: reloj.mundo_ms(), llegadas_hechas: 0, reloj: cuenta_reloj, bots: Vec::new(), plan: None },
         };
-        if nuevo {
+        let plan = registro.plan.unwrap_or(PlanLlegadas { total: cfg.total, dias_llegada: cfg.dias_llegada, semilla: cfg.semilla });
+        (cfg.total, cfg.dias_llegada, cfg.semilla) = (plan.total, plan.dias_llegada, plan.semilla);
+        if nuevo || registro.plan.is_none() {
+            registro.plan = Some(plan);
             registro.guardar(&cfg.registro)?;
         }
         let (parar, rx) = watch::channel(false);
         let tarea = tokio::spawn(bucle(Arc::new(cfg), registro, reloj, Arc::new(cerebro), control, rx));
-        Ok(Self { parar, tarea })
+        Ok(Self { parar, tarea, plan })
     }
 
     /// Para el bucle y a los bots (cada uno da `desconectarse` y cierra) y espera a que acaben.
@@ -474,6 +496,9 @@ async fn jugar<C: Cerebro>(
                 refuerzos: &refuerzos,
             };
             let r = cerebro.pensar(&mut ctx).await;
+            let mut volcado = C::volcar(&memoria);
+            volcado["esperas"] = serde_json::json!(esperas.iter().filter(|(_, h)| **h > t).collect::<Vec<_>>());
+            control.memorias.lock().unwrap().insert(b.heroe_id.clone(), volcado);
             let fase = info_de(&puerto, &b.heroe_id);
             apuntar(&mut |i| {
                 i.pensamientos += 1;
@@ -534,4 +559,19 @@ fn clave_nueva(serie: &str) -> String {
     let n = CUENTAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut a = Azar::new(ms_epoca() ^ hash(serie) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     format!("{:016x}{:016x}", a.siguiente(), a.siguiente())
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn un_registro_sin_plan_se_sigue_leyendo_y_el_plan_guardado_vuelve() {
+        let viejo = r#"{"mundo_hash":"m","serie":"s","inicio_ms":1,"llegadas_hechas":2,"reloj":{"nick":"r","clave":"c"},"bots":[]}"#;
+        let mut r: Registro = serde_json::from_str(viejo).unwrap();
+        assert_eq!(r.plan, None);
+        r.plan = Some(PlanLlegadas { total: 12, dias_llegada: 1.5, semilla: 7 });
+        let otra: Registro = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(otra.plan, r.plan);
+    }
 }

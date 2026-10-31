@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn verde_con_bosque_y_piedra_en_la_zona() {
         let p = |x, y| Punto { x, y };
-        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], campamentos: vec![], parcelas: vec![p(3_000, 0), p(0, 9_000)], piedras: vec![p(0, 5_000)], nodos: vec![] };
+        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], bosque: vec![], bosque_columnas: 0, bosque_celda: 1, campamentos: vec![], parcelas: vec![p(3_000, 0), p(0, 9_000)], piedras: vec![p(0, 5_000)], nodos: vec![] };
         assert!(m.viable(&p(0, 0), 6_000, 10_000));
         assert!(!m.viable(&p(0, 0), 4_000, 10_000), "sin piedra en la zona con la que nace");
         assert!(!m.viable(&p(0, 0), 6_000, 8_000), "con un solo bosque al alcance del techo del nivel 1");

@@ -5,7 +5,7 @@
 use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -22,7 +22,7 @@ use crate::{
     llegadas::{self, TipoPerfil},
     puerto,
     runner::{Config, Control, Modo},
-    Proceso,
+    Fallo, Proceso,
 };
 
 /// Lo que el servicio sabe de su entorno.
@@ -38,12 +38,13 @@ pub struct Ajustes {
     pub por_defecto: Value,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ConfigBots {
     servidor: String,
     partida: String,
-    #[serde(default)]
+    // No se guarda en disco ni vuelve en el estado.
+    #[serde(default, skip_serializing)]
     codigo_registro_bots: Option<String>,
     total: u32,
     dias_llegada: f64,
@@ -200,6 +201,77 @@ impl Servicio {
         }
     }
 
+    /// Lo que dice que el servicio estaba en marcha: apagar el proceso no cuenta como parar (12_NPC §14).
+    fn ruta_en_marcha(&self) -> PathBuf {
+        self.ajustes.registros.join("servicio-bots.json")
+    }
+
+    /// Si se apagó con los bots en marcha, los retoma con su registro.
+    pub async fn retomar(self: &Arc<Self>) {
+        let Ok(t) = std::fs::read_to_string(self.ruta_en_marcha()) else { return };
+        match serde_json::from_str::<ConfigBots>(&t) {
+            Ok(c) => {
+                self.registrar("info", format!("retomando los bots de la partida {}", c.partida));
+                let mut i = self.interno.lock().await;
+                self.clone().lanzar(&mut i, c, true);
+            }
+            Err(e) => self.registrar("error", format!("servicio-bots.json: {e}")),
+        }
+    }
+
+    /// Arranca un [`Proceso`]. Con un registro de esta partida es reconectar sus bots: se queda con su plan de llegadas, no con el de `c`. Al retomar (`esperar`), espera a que
+    /// el servidor del juego esté levantado.
+    fn lanzar(self: Arc<Self>, i: &mut Interno, c: ConfigBots, esperar: bool) {
+        let codigo = c.codigo_registro_bots.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| self.ajustes.codigo_bots.clone());
+        let servidor: String = c.servidor.trim_start_matches("http://").trim_start_matches("ws://").trim_end_matches('/').trim_end_matches("/v1").into();
+        let registro = self.ruta_registro(&c.partida);
+        let control = Arc::new(Control::default());
+        (i.fase, i.error, i.config, i.control) = ("arrancando", None, Some(c.clone()), control.clone());
+        let yo = self;
+        tokio::spawn(async move {
+            let r = loop {
+                let cfg = Config {
+                    servidor: servidor.clone(),
+                    codigo_bots: codigo.clone(),
+                    registro: registro.clone(),
+                    total: c.total,
+                    dias_llegada: c.dias_llegada,
+                    semilla: c.semilla,
+                    cada_ms: yo.ajustes.cada_ms,
+                    siempre: c.horario == "siempre",
+                };
+                match Proceso::arrancar_con(cfg, Bot, control.clone()).await {
+                    Err(Fallo::Red(_)) if esperar => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        // Lo pararon desde el panel mientras esperaba.
+                        if yo.interno.lock().await.fase != "arrancando" {
+                            return;
+                        }
+                    }
+                    r => break r,
+                }
+            };
+            let mut i = yo.interno.lock().await;
+            match r {
+                Ok(p) => {
+                    let conf = i.config.as_mut().unwrap();
+                    (conf.total, conf.dias_llegada, conf.semilla) = (p.plan.total, p.plan.dias_llegada, p.plan.semilla);
+                    if let Err(e) = serde_json::to_string(conf).map_err(|e| e.to_string()).and_then(|t| std::fs::write(yo.ruta_en_marcha(), t).map_err(|e| e.to_string())) {
+                        eprintln!("bots: servicio-bots.json: {e}");
+                    }
+                    (i.fase, i.iniciado_en, i.proceso) = ("corriendo", Some(ahora()), Some(p));
+                    drop(i);
+                    yo.registrar("info", "bots en marcha".into());
+                }
+                Err(f) => {
+                    (i.fase, i.error) = ("error", Some(format!("{f:?}")));
+                    drop(i);
+                    yo.registrar("error", format!("al arrancar: {f:?}"));
+                }
+            }
+        });
+    }
+
     fn ruta_registro(&self, partida: &str) -> PathBuf {
         let limpia: String = partida.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         self.ajustes.registros.join(format!("bots-{limpia}.json"))
@@ -215,37 +287,7 @@ impl Servicio {
                     return Err(format!("ya está {}", i.fase));
                 }
                 let c: ConfigBots = serde_json::from_value(v["config"].clone()).map_err(|e| format!("config: {e}"))?;
-                let codigo = c.codigo_registro_bots.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| self.ajustes.codigo_bots.clone());
-                let cfg = Config {
-                    servidor: c.servidor.trim_start_matches("http://").trim_start_matches("ws://").trim_end_matches('/').trim_end_matches("/v1").into(),
-                    codigo_bots: codigo,
-                    registro: self.ruta_registro(&c.partida),
-                    total: c.total,
-                    dias_llegada: c.dias_llegada,
-                    semilla: c.semilla,
-                    cada_ms: self.ajustes.cada_ms,
-                    siempre: c.horario == "siempre",
-                };
-                let control = Arc::new(Control::default());
-                (i.fase, i.error, i.config, i.control) = ("arrancando", None, Some(c), control.clone());
-                drop(i);
-                let yo = self.clone();
-                tokio::spawn(async move {
-                    let r = Proceso::arrancar_con(cfg, Bot, control).await;
-                    let mut i = yo.interno.lock().await;
-                    match r {
-                        Ok(p) => {
-                            (i.fase, i.iniciado_en, i.proceso) = ("corriendo", Some(ahora()), Some(p));
-                            drop(i);
-                            yo.registrar("info", "bots en marcha".into());
-                        }
-                        Err(f) => {
-                            (i.fase, i.error) = ("error", Some(format!("{f:?}")));
-                            drop(i);
-                            yo.registrar("error", format!("al arrancar: {f:?}"));
-                        }
-                    }
-                });
+                self.clone().lanzar(&mut i, c, false);
                 Ok(Value::Null)
             }
             "pausar" | "reanudar" => {
@@ -256,6 +298,12 @@ impl Servicio {
                 Ok(Value::Null)
             }
             "parar" => {
+                let _ = std::fs::remove_file(self.ruta_en_marcha());
+                // Retomando, aún sin servidor: deja de esperarlo.
+                if i.fase == "arrancando" && i.proceso.is_none() {
+                    i.fase = "inactivo";
+                    return Ok(Value::Null);
+                }
                 let p = i.proceso.take().ok_or("el servicio no está corriendo")?;
                 i.fase = "parando";
                 let r = p.parar().await;
@@ -309,8 +357,16 @@ impl Servicio {
                 i.control.pensar_ya.lock().unwrap().insert(heroe()?);
                 Ok(Value::Null)
             }
-            // ponytail: la memoria es de cada cerebro y no se serializa; volcarla si el panel la llega a usar.
-            "volcarMemoria" => Err("volcarMemoria no está en el servicio Rust".into()),
+            "volcarMemoria" => {
+                let id = heroe()?;
+                let bots = i.control.bots.lock().unwrap();
+                let b = bots.get(&id).ok_or("ese bot no está en el servicio")?;
+                let mut memoria = i.control.memorias.lock().unwrap().get(&id).cloned().unwrap_or_else(|| json!({}));
+                memoria["residenciaId"] = json!(b.residencia_id);
+                memoria["pizarra"] = json!(b.faccion_id.clone().unwrap_or_else(|| format!("sin-faccion:{id}")));
+                let diag = json!({"nombre": b.nombre, "fase": b.fase, "modo": b.modo, "retirado": b.retirado, "faccionId": b.faccion_id, "vistaEn": b.vista_en, "pensamientos": b.pensamientos});
+                Ok(json!({"heroeId": id, "conectado": b.conectado, "sesiones": b.sesiones, "diag": diag, "memoria": memoria}))
+            }
             otra => Err(format!("acción desconocida: {otra}")),
         }
     }
@@ -319,6 +375,7 @@ impl Servicio {
         let i = self.interno.lock().await;
         let ultimas: std::collections::HashMap<String, Value> =
             self.acciones.lock().unwrap().iter().filter_map(|a| Some((a["heroeId"].as_str()?.to_string(), a.clone()))).collect();
+        let memorias = i.control.memorias.lock().unwrap();
         let bots: Vec<Value> = i
             .control
             .bots
@@ -327,12 +384,13 @@ impl Servicio {
             .values()
             .map(|b| {
                 let mut v = serde_json::to_value(b).unwrap_or_default();
-                v["esperas"] = json!([]);
+                v["esperas"] = memorias.get(&b.heroe_id).and_then(|m| m["esperas"].as_array()).map_or(json!([]), |e| json!(e.iter().map(|x| json!({"clave": x[0], "hasta": x[1]})).collect::<Vec<_>>()));
                 v["ultimoError"] = b.ultimo_error.as_ref().map_or(Value::Null, |e| json!({"mensaje": e, "en": 0}));
                 v["ultimaAccion"] = ultimas.get(&b.heroe_id).cloned().unwrap_or(Value::Null);
                 v
             })
             .collect();
+        drop(memorias);
         let conectados = bots.iter().filter(|b| b["conectado"] == true).count();
         let (hechas, extras) = *i.control.llegadas.lock().unwrap();
         let plan: Vec<Value> = i.config.as_ref().map_or_else(Vec::new, |c| {

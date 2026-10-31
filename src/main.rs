@@ -37,6 +37,7 @@ async fn main() -> Result<(), String> {
         let dir = var("BOTS_PUERTO", "0.0.0.0:4000");
         let dir = if dir.contains(':') { dir } else { format!("0.0.0.0:{dir}") };
         println!("servicio de bots en {dir}/control");
+        s.retomar().await;
         return s.escuchar(&dir).await.map_err(|e| e.to_string());
     }
     let p = Proceso::arrancar(cfg, Bot).await.map_err(|f| format!("arrancar: {f:?}"))?;

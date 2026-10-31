@@ -587,6 +587,25 @@ pub(crate) enum Salida {
     Asaltar { caravana: String },
 }
 
+impl Salida {
+    /// Para el panel (`volcarMemoria`): los `tipo` que conoce llevan sus campos; el resto es una frase, que pinta tal cual.
+    pub(crate) fn volcar(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Cazar { bandidos } => json!({ "tipo": "cazar", "campamentoId": bandidos }),
+            Self::Explorar { plaza } => json!({ "tipo": "explorar", "plazaId": plaza }),
+            Self::Buscar { paso } => json!({ "tipo": format!("Buscar plazas ajenas (tramo {paso})") }),
+            Self::Campana { plaza, lidera, .. } => json!({ "tipo": "campana", "plazaId": plaza, "lidera": lidera }),
+            Self::Fundar { sitio, intentos } => json!({ "tipo": format!("Fundar en ({}, {}), {intentos} sitios descartados", sitio.x / 1000, sitio.y / 1000) }),
+            Self::Entregar { obra } => json!({ "tipo": format!("Llevar materiales a {obra}") }),
+            Self::Avanzada { plaza, .. } => json!({ "tipo": format!("Colocar una avanzada de {plaza}") }),
+            Self::Saquear { pueblo } => json!({ "tipo": format!("Saquear {pueblo}") }),
+            Self::GuarnecerAvanzada { avanzada, .. } => json!({ "tipo": format!("Guarnecer {avanzada}") }),
+            Self::Asaltar { caravana } => json!({ "tipo": format!("Asaltar {caravana}") }),
+        }
+    }
+}
+
 /// Residentes que tiene que tener una plaza para que uno salga a fundar (se quedan al menos dos), y dónde busca sitio alrededor de ella
 /// (`crates/batch/src/sim.rs`, `ANILLO_PLAZA`). ponytail: cifras del batch, a calibrar.
 const RESIDENTES_PARA_EXPANDIR: usize = 3;
@@ -1767,7 +1786,7 @@ mod tests {
 
     #[test]
     fn la_cantidad_sigue_su_ritmo_entre_minimo_y_capacidad() {
-        let ritmo = |v, por_minuto| pb::Existencia { cantidad: Some(pb::Ritmo { valor_en_t0: v, t0_ms: 0, por_minuto, ..Default::default() }), capacidad: 100_000 };
+        let ritmo = |v, por_minuto| pb::Existencia { cantidad: Some(pb::Ritmo { valor_en_t0: v, t0_ms: 0, por_minuto, ..Default::default() }), capacidad: 100_000, ..Default::default() };
         assert_eq!(cantidad(&ritmo(50_000, -1_000), 10 * 60_000), 40_000);
         assert_eq!(cantidad(&ritmo(50_000, -1_000), 90 * 60_000), 0, "no baja de cero");
         assert_eq!(cantidad(&ritmo(90_000, 1_000), 60 * 60_000), 100_000, "ni pasa de la capacidad");

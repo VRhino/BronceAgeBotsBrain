@@ -79,9 +79,9 @@ pub const ENTRE_PETICIONES_ESTANO_MS: i64 = 24 * 3_600_000;
 pub const PESO_DISPUTA_ESTANO: f64 = -30.0;
 /// Cómo se llega a un yacimiento lejano: hasta aquí se funda a su lado; más lejos, se avanza de plaza en plaza con este paso. En milésimas.
 pub const ESTANO_A_MANO: i64 = 70_000;
-pub const ESTANO_PASO: i64 = 50_000;
+pub const ESTANO_PASO: i64 = 70_000;
 /// Hasta qué distancia de casa se va a por el estaño fundando: si el camino no es seguro, espera antes que gastar el cupo de plazas en otra parte. Más lejos no llegaría con ese cupo.
-pub const ESTANO_ALCANCE: i64 = 200_000;
+pub const ESTANO_ALCANCE: i64 = 280_000;
 /// Una búsqueda en espiral, la del buscador de estaño y la del mercenario que no ve a su objetivo: cuántos tramos hace, a qué distancia va el primero y cuánto se aleja en cada uno.
 pub const TRAMOS_DE_BUSQUEDA: u32 = 14;
 pub const BUSQUEDA_RADIO_INICIAL: i64 = 40_000;
@@ -94,6 +94,7 @@ pub const ENTRE_BUSQUEDAS_MS: i64 = 3 * 24 * 3_600_000;
 pub const RADIO_DE_RONDA: i64 = 25_000;
 pub const MARGEN_DE_RONDA: f64 = 1.2;
 pub const ENTRE_RONDAS_MS: i64 = 12 * 3_600_000;
+pub const TRAMOS_DE_RONDA: u32 = 4;
 /// Hasta dónde se considera de una plaza lo que tiene alrededor, en milésimas: la zona máxima de nivel 3.
 pub const ZONA_DE_UNA_PLAZA: i64 = 20_000;
 

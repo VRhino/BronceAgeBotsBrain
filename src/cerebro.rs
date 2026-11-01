@@ -228,7 +228,7 @@ fn campamento(a: &Almacen, id: &str) -> Option<pb::CampamentoMercenarios> {
 }
 
 /// Su columna, si va en una.
-pub(crate) fn columna(a: &Almacen, yo: &str) -> Option<pb::Ejercito> {
+pub fn columna(a: &Almacen, yo: &str) -> Option<pb::Ejercito> {
     entidades(a).find_map(|c| match c {
         Cuerpo::Ejercito(e) if e.participantes.iter().any(|p| p.heroe_id == yo) => Some(e.clone()),
         _ => None,
@@ -236,7 +236,7 @@ pub(crate) fn columna(a: &Almacen, yo: &str) -> Option<pb::Ejercito> {
 }
 
 /// Dónde está una columna en `t`: la interpolación de su plan (contrato, `common.proto`).
-pub(crate) fn posicion(e: &pb::Ejercito, t: i64) -> Punto {
+pub fn posicion(e: &pb::Ejercito, t: i64) -> Punto {
     let v = e.plan.as_ref().map(|p| p.vertices.as_slice()).unwrap_or_default();
     let quieto = || e.posicion.clone().unwrap_or_default();
     let Some(primero) = v.first() else { return quieto() };

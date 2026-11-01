@@ -138,6 +138,16 @@ impl Servicio {
             let _ = s.write_all(r.as_bytes()).await;
             return;
         }
+        // La relación pública: el estado de cada Facción de bots respecto a las demás, sin el número ni los planes. La lee el cliente del jugador, desde otro origen.
+        let mut ojeo = [0u8; 15];
+        if s.peek(&mut ojeo).await.is_ok() && ojeo.starts_with(b"GET /relaciones") {
+            let mut basura = [0u8; 2048];
+            let _ = s.read(&mut basura).await;
+            let cuerpo = self.interno.lock().await.control.relaciones.lock().unwrap().to_string();
+            let r = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\naccess-control-allow-origin: *\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{cuerpo}", cuerpo.len());
+            let _ = s.write_all(r.as_bytes()).await;
+            return;
+        }
         let solo_control = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
             if req.uri().path() == "/control" {
                 Ok(resp)

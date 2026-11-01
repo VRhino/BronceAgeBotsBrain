@@ -2,12 +2,15 @@
 
 pub mod acceso;
 pub mod azar;
+pub mod balance;
 pub mod cerebro;
 pub mod control;
 pub mod datos;
+pub mod libro;
 pub mod llegadas;
 pub mod mapa;
 pub mod plaza;
+pub mod politica;
 pub mod puerto;
 pub mod runner;
 

@@ -39,6 +39,18 @@ pub trait Cerebro: Send + Sync + 'static {
     fn volcar(_memoria: &Self::Memoria) -> serde_json::Value {
         serde_json::json!({})
     }
+    /// Lo que la pizarra de una Facción guarda en el registro, para sobrevivir a los reinicios.
+    fn guardar(_pizarra: &Self::Pizarra) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// La pizarra que vuelve del registro.
+    fn cargar(_guardado: &serde_json::Value) -> Self::Pizarra {
+        Default::default()
+    }
+    /// Lo que la Facción publica para todos: su estado respecto a las demás.
+    fn publico(_pizarra: &Self::Pizarra, _ahora_ms: i64) -> serde_json::Value {
+        serde_json::Value::Null
+    }
 }
 
 /// Lo que recibe un cerebro al pensar.
@@ -142,6 +154,9 @@ pub struct Registro {
     /// El plan de llegadas de esta partida: lo fija el primer arranque y los reinicios lo respetan (un registro de antes no lo trae: se queda con el de su siguiente arranque).
     #[serde(default)]
     pub plan: Option<PlanLlegadas>,
+    /// Lo que cada Facción de bots guarda de su pizarra: su libro de agravios.
+    #[serde(default)]
+    pub libros: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Lo que define las llegadas de una partida: `llegadas_hechas` es un índice de este plan, y `semilla` da además el horario de cada bot.
@@ -222,6 +237,8 @@ pub struct Control {
     pub mundo_ms: std::sync::atomic::AtomicI64,
     /// La memoria de cada bot la última vez que pensó, con sus esperas (`volcarMemoria`).
     pub memorias: Mutex<HashMap<String, serde_json::Value>>,
+    /// El estado de cada Facción de bots respecto a las demás: es lo que se publica en `GET /relaciones`.
+    pub relaciones: Mutex<serde_json::Value>,
 }
 
 type Pizarras<C> = Arc<Mutex<HashMap<String, <C as Cerebro>::Pizarra>>>;
@@ -265,7 +282,7 @@ impl Proceso {
                 return Err(Fallo::Registro(format!("{} es del mundo {} y el servidor tiene {hash_mundo}: si la partida se regeneró, bórralo", cfg.registro.display(), r.mundo_hash)))
             }
             Some(r) => r,
-            None => Registro { mundo_hash: hash_mundo, serie, inicio_ms: reloj.mundo_ms(), llegadas_hechas: 0, reloj: cuenta_reloj, bots: Vec::new(), plan: None },
+            None => Registro { mundo_hash: hash_mundo, serie, inicio_ms: reloj.mundo_ms(), llegadas_hechas: 0, reloj: cuenta_reloj, bots: Vec::new(), plan: None, libros: Default::default() },
         };
         let plan = registro.plan.unwrap_or(PlanLlegadas { total: cfg.total, dias_llegada: cfg.dias_llegada, semilla: cfg.semilla });
         (cfg.total, cfg.dias_llegada, cfg.semilla) = (plan.total, plan.dias_llegada, plan.semilla);
@@ -286,7 +303,8 @@ impl Proceso {
 }
 
 async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: Puerto, cerebro: Arc<C>, control: Arc<Control>, mut parar: watch::Receiver<bool>) -> Result<(), Fallo> {
-    let pizarras: Pizarras<C> = Default::default();
+    let pizarras: Pizarras<C> = Arc::new(Mutex::new(registro.libros.iter().map(|(f, g)| (f.clone(), C::cargar(g))).collect()));
+    let mut guardado_en = Instant::now();
     let compartido: RelojCompartido = Arc::new(Mutex::new(reloj.reloj()));
     let refuerzos: Refuerzos = Default::default();
     let mut bots = JoinSet::new();
@@ -328,6 +346,10 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
             registro.guardar(&cfg.registro)?;
         }
         *control.llegadas.lock().unwrap() = (registro.llegadas_hechas, extras);
+        if guardado_en.elapsed() >= GUARDAR_LIBROS {
+            guardado_en = Instant::now();
+            guardar_libros::<C>(&cfg, &mut registro, &pizarras, &control, ahora)?;
+        }
         // ponytail: una petición de refuerzos que llega justo antes de parar se pierde; guardarla en el registro si importa.
         let pedidos: Vec<String> = std::mem::take(&mut *refuerzos.lock().unwrap());
         for faccion in pedidos {
@@ -346,8 +368,23 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
     };
     let _ = parar.borrow_and_update();
     while bots.join_next().await.is_some() {}
+    let ahora = reloj.mundo_ms();
+    guardar_libros::<C>(&cfg, &mut registro, &pizarras, &control, ahora)?;
     reloj.cerrar().await;
     resultado
+}
+
+/// Cada cuánto se guardan los libros y se refresca lo publicado, en tiempo real.
+const GUARDAR_LIBROS: Duration = Duration::from_secs(30);
+
+/// Guarda en el registro lo que las Facciones recuerdan y refresca lo que publican. Solo las pizarras de Facción: las de un héroe suelto no tienen relaciones.
+fn guardar_libros<C: Cerebro>(cfg: &Config, registro: &mut Registro, pizarras: &Pizarras<C>, control: &Control, ahora: i64) -> Result<(), Fallo> {
+    let p = pizarras.lock().unwrap();
+    let de_faccion = || p.iter().filter(|(f, _)| f.starts_with("f-"));
+    registro.libros = de_faccion().map(|(f, x)| (f.clone(), C::guardar(x))).collect();
+    *control.relaciones.lock().unwrap() = serde_json::Value::Object(de_faccion().map(|(f, x)| (f.clone(), C::publico(x, ahora))).collect());
+    drop(p);
+    registro.guardar(&cfg.registro)
 }
 
 /// Da de alta una llegada: una cuenta de bot y su héroe por cada uno, todos en el campamento que elige el primero (el de menos residentes). Cada uno queda en el registro en cuanto
@@ -372,7 +409,7 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
                 c.first().map(|c| c.campamento_id.clone())
             });
             let elegido = elegido.ok_or_else(|| Fallo::Registro("no hay campamentos donde nacer".into()))?;
-            let r = p.actuar(O::CrearHeroe(OrdenCrearHeroe { display_name: format!("Bot {n}"), campamento_id: elegido.clone(), ..Default::default() })).await?;
+            let r = p.actuar(O::CrearHeroe(OrdenCrearHeroe { display_name: crate::libro::nombre(l.grupo, n), campamento_id: elegido.clone(), ..Default::default() })).await?;
             let heroe = r.creadas.iter().find(|c| c.entidad == TipoEntidad::Heroe as i32).map(|c| c.id.clone());
             let heroe = heroe.ok_or_else(|| Fallo::Registro(format!("crear_heroe: {r:?}")))?;
             Ok::<_, Fallo>((p, heroe, elegido))

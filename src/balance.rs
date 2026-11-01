@@ -1,0 +1,69 @@
+//! Las variables de balance del libro de agravios: viven aquí, en el servicio de bots, y no en el motor (decisión del autor, 2026-10-31). Son valores iniciales, a calibrar midiendo partidas.
+
+/// Cómo pesa cada apunte en la relación, en puntos de −100 a 100.
+pub const PESO_PLAZA_CONQUISTADA: f64 = -60.0;
+pub const PESO_ALIANZA_ROTA: f64 = -50.0;
+pub const PESO_GUERRA_DECLARADA: f64 = -20.0;
+pub const PESO_PUEBLO_SAQUEADO: f64 = -25.0;
+pub const PESO_CARAVANA_ASALTADA: f64 = -15.0;
+pub const PESO_PLAZA_SITIADA: f64 = -15.0;
+pub const PESO_TRUEQUE_INCUMPLIDO: f64 = -10.0;
+pub const PESO_TRUEQUE_CUMPLIDO: f64 = 5.0;
+pub const PESO_ENEMIGO_COMUN: f64 = 10.0;
+
+/// El roce de tener plazas vecinas, por hora de mundo: con el olvido de 7 días se estabiliza cerca de −30.
+pub const ROCE_FRONTERA_POR_HORA: f64 = -0.125;
+/// Hasta dónde dos plazas se disputan la comarca, en milésimas.
+pub const DISTANCIA_FRONTERA: i64 = 80_000;
+/// Lo que puede pesar como mucho una clase de apunte.
+pub const TOPE_DE_ASIENTO: f64 = 100.0;
+
+/// Los umbrales de la escalera.
+pub const UMBRAL_ALIANZA: f64 = 50.0;
+pub const UMBRAL_AMISTAD: f64 = 20.0;
+pub const UMBRAL_RECELO: f64 = -20.0;
+pub const UMBRAL_HOSTILIDAD: f64 = -50.0;
+pub const UMBRAL_ODIO: f64 = -75.0;
+
+/// El olvido: un apunte pierde la mitad de su peso cada tanto tiempo de mundo.
+pub const VIDA_MEDIA_MS: i64 = 7 * 86_400_000;
+
+/// Facción nueva: hasta qué nivel y cuánto tiempo desde que un bot la vio por primera vez. Ha de cumplir las dos y no tener nada anotado.
+pub const NUEVA_NIVEL_MAX: u32 = 1;
+pub const NUEVA_TIEMPO_MS: i64 = 7 * 86_400_000;
+
+/// Cuántas Facciones de bots pueden tener por enemigo jurado a una misma.
+pub const FACCIONES_CONTRA_UNA: usize = 3;
+
+/// Cuánto dura lo que marca una cicatriz, en ms de mundo.
+pub const CICATRIZ_CARAVANAS_MS: i64 = 7 * 86_400_000;
+pub const CICATRIZ_SAQUEO_MS: i64 = 7 * 86_400_000;
+pub const CICATRIZ_DERROTA_MS: i64 = 5 * 86_400_000;
+pub const CICATRIZ_ASEDIO_MS: i64 = 7 * 86_400_000;
+/// Cuánto margen se quita quien resistió un asedio contra quien lo sitió.
+pub const FACTOR_CONFIANZA: f64 = 0.8;
+/// Cuánta relación de más pide a las demás una Facción traicionada para aliarse.
+pub const RECARGO_TRAS_TRAICION: f64 = 20.0;
+
+/// El presupuesto de intel de un bot: compras al día por Facción.
+pub const INTEL_POR_DIA: u32 = 2;
+/// A qué distancia de casa mira una Mirada a ciegas, en milésimas: los vecinos están cerca.
+pub const MIRADA_A_CIEGAS: i64 = 60_000;
+
+/// El fundador no sale hasta que su grupo suma tantas veces el poder del bandido más fuerte del anillo: la caravana se defiende con el poder de la columna que la lleva.
+pub const MARGEN_PARA_FUNDAR: f64 = 1.2;
+
+/// Cuánto más allá del anillo de bandidos busca sitio para fundar, en milésimas, cuántos sitios compara y a qué distancia acosa un bandido a quien pasa.
+pub const FUNDAR_MAS_ALLA: i64 = 15_000;
+pub const SITIOS_A_COMPARAR: u32 = 6;
+pub const RADIO_ACOSO: i64 = 7_000;
+
+/// Cuánto vive un objetivo de varios días antes de replantearse.
+pub const OBJETIVO_MS: i64 = 14 * 86_400_000;
+
+/// El mando de antagonismo: domina quien tiene tantas veces las plazas de la media (y al menos tantas), y el roce que eso causa por hora.
+pub const DOMINIO_VECES: f64 = 2.0;
+pub const DOMINIO_PLAZAS_MIN: usize = 4;
+pub const ROCE_DOMINIO_POR_HORA: f64 = -0.25;
+/// Lo que une a quienes temen al mismo, por hora.
+pub const UNION_CONTRA_DOMINIO_POR_HORA: f64 = 0.125;

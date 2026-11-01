@@ -15,9 +15,11 @@ use contrato::v1::{
 };
 
 use crate::{
+    balance,
     datos::{self, Datos},
     llegadas::Perfil,
-    mapa, plaza,
+    libro::{vida_media, Libro},
+    mapa, plaza, politica,
     runner::{Cerebro, Contexto, ESPERA_TRAS_RECHAZO_MS},
     Fallo,
 };
@@ -81,6 +83,24 @@ pub struct Pizarra {
     pub(crate) encargos: BTreeMap<String, String>,
     /// La defensa de las plazas ajenas inspeccionadas: el poder de su guarnición, los héroes que había dentro y cuándo se vio.
     pub(crate) defensas: BTreeMap<String, (u32, usize, i64)>,
+    /// Lo que la Facción recuerda de las demás: va al registro.
+    pub(crate) libro: Libro,
+    /// El Rey de la Facción, cuyo carácter pesa en el libro.
+    pub(crate) rey: Option<String>,
+    /// El nivel de cada Facción que se ve.
+    pub(crate) niveles: BTreeMap<String, u32>,
+    /// Los hechos ya apuntados, porque los oyen varios bots.
+    pub(crate) vistos: std::collections::VecDeque<u64>,
+    /// Con quién tiene cada trueque en marcha, por su número.
+    pub(crate) acuerdos: BTreeMap<String, String>,
+    /// Las plazas recuperadas que el Rey tiene que renombrar.
+    pub(crate) por_renombrar: Vec<String>,
+    /// Cuándo se repasó el libro por última vez.
+    pub(crate) repasado_en: i64,
+    /// El día y las compras de intel de ese día.
+    pub(crate) intel: (i64, u32),
+    /// En la pizarra común: quién tiene a quién por enemigo jurado.
+    pub(crate) jurados: BTreeMap<String, String>,
     /// Las plazas ajenas que vio algún bot de la Facción, con su dueña y dónde están: la vista solo trae lo que cae en su rectángulo, y el motor no manda la `MemoriaFaccion`.
     pub(crate) ajenas: BTreeMap<String, (String, Punto)>,
     /// Los pueblos que vio algún bot de la Facción, por lo mismo: su madre (si se vio el pueblo) o su Facción (si se recuerda), dónde están y si tenían guarnición o batalla.
@@ -104,6 +124,8 @@ pub struct Pizarra {
     salidas: BTreeMap<String, (String, String, i64)>,
     /// La Facción de cada Rey que la apuntó: los amigos buscan la de su líder; los tardíos, una cualquiera. ponytail: hace de la lista pública de Facciones, que el contrato no manda.
     facciones: BTreeMap<String, String>,
+    /// Cuántos tardíos ha recibido cada Facción.
+    ingresos: BTreeMap<String, u32>,
 }
 
 /// El cerebro de los bots.
@@ -116,6 +138,19 @@ impl Cerebro for Bot {
 
     async fn pensar(&self, ctx: &mut Contexto<'_, Self>) -> Result<(), Fallo> {
         pensar(ctx).await
+    }
+
+    fn guardar(p: &Pizarra) -> serde_json::Value {
+        serde_json::to_value(&p.libro).unwrap_or_default()
+    }
+
+    fn cargar(g: &serde_json::Value) -> Pizarra {
+        Pizarra { libro: serde_json::from_value(g.clone()).unwrap_or_default(), ..Default::default() }
+    }
+
+    fn publico(p: &Pizarra, t: i64) -> serde_json::Value {
+        let v = vida_media(p.rey.as_deref());
+        serde_json::Value::Object(p.libro.paginas.keys().map(|f| (f.clone(), json!(p.libro.estado(f, t, v)))).collect())
     }
 
     fn volcar(m: &Memoria) -> serde_json::Value {
@@ -154,6 +189,9 @@ impl<C: Cerebro<Memoria = Memoria, Pizarra = Pizarra>> Tipos for C {}
 pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> {
     let Some(h) = heroe(ctx.puerto.observar(), ctx.yo) else { return Ok(()) };
     let d = datos::de(ctx.puerto).await?;
+    politica::apuntar(ctx);
+    politica::repasar(ctx);
+    misiones(ctx, &h).await?;
     rey(ctx).await?;
     mirar(ctx, &d, &h).await?;
     if let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("as-")) {
@@ -268,6 +306,59 @@ async fn rey<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> 
     plaza::diplomacia(ctx, &f.id).await
 }
 
+/// Las misiones: reclama lo cumplido que le toca (lo suyo; lo de la Facción, si es Rey; lo de su plaza, si la gobierna) y acepta las del tablón que pueda. La experiencia de Facción
+/// sube su nivel, y de ese nivel depende el cupo de plazas que deja ascender.
+async fn misiones<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) -> Result<(), Fallo> {
+    let cumplida = pb::EstadoMision::MisionCumplida as i32;
+    let recurrente = pb::EstadoMisionRecurrente::RecurrenteCumplida as i32;
+    let individual = pb::TipoMision::MisionIndividual as i32;
+    let yo = ctx.yo.to_string();
+    let mut reclamar: Vec<(String, String)> = h.misiones.iter().filter(|m| m.estado == cumplida).map(|m| (h.id.clone(), m.id.clone())).collect();
+    let mut aceptar: Vec<(String, String)> = Vec::new();
+    let t = ctx.ahora_ms;
+    let mut tablones: Vec<(String, pb::Tablon, bool)> = Vec::new();
+    for c in entidades(ctx.puerto.observar()) {
+        match c {
+            Cuerpo::Faccion(f) if Some(&f.id) == h.faccion_id.as_ref() => {
+                let es_rey = f.rey_id.as_deref() == Some(yo.as_str());
+                if es_rey {
+                    f.misiones.iter().filter(|m| m.estado == cumplida).for_each(|m| reclamar.push((f.id.clone(), m.id.clone())));
+                }
+                tablones.extend(f.tablon.clone().map(|x| (f.id.clone(), x, es_rey)));
+            }
+            Cuerpo::Asentamiento(a) if h.residencia_id.as_deref() == Some(a.id.as_str()) => {
+                let gobierna = a.cargos.as_ref().is_some_and(|x| x.gobernador_id.as_deref() == Some(yo.as_str()));
+                if gobierna {
+                    a.misiones.iter().filter(|m| m.estado == cumplida).for_each(|m| reclamar.push((a.id.clone(), m.id.clone())));
+                }
+                tablones.extend(a.tablon.clone().map(|x| (a.id.clone(), x, gobierna)));
+            }
+            _ => {}
+        }
+    }
+    for (dueno, x, manda) in &tablones {
+        for m in &x.misiones {
+            let Some(def) = &m.definicion else { continue };
+            if def.tipo == individual {
+                match m.aceptaciones.iter().find(|a| a.heroe_id == yo) {
+                    Some(a) if a.estado == recurrente => reclamar.push((dueno.clone(), def.id.clone())),
+                    None if m.hasta_ms > t && def.cargo.is_none() && m.aceptadas_semana < def.limite_semanal => aceptar.push((dueno.clone(), def.id.clone())),
+                    _ => {}
+                }
+            } else if *manda && m.estado == recurrente {
+                reclamar.push((dueno.clone(), def.id.clone()));
+            }
+        }
+    }
+    for (dueno_id, mision_id) in reclamar {
+        ctx.intentar(&format!("reclamar:{dueno_id}:{mision_id}"), O::ReclamarRecompensa(pb::OrdenReclamarRecompensa { dueno_id, mision_id }), 12 * ESPERA_TRAS_RECHAZO_MS).await?;
+    }
+    for (dueno_id, mision_id) in aceptar {
+        ctx.intentar(&format!("aceptar:{dueno_id}:{mision_id}"), O::AceptarMision(pb::OrdenAceptarMision { dueno_id, mision_id }), 6 * ESPERA_TRAS_RECHAZO_MS).await?;
+    }
+    Ok(())
+}
+
 /// Mira el anillo alrededor de donde está y apunta en la pizarra los bandidos que ve.
 async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
@@ -292,6 +383,13 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
             _ => None,
         })
         .collect();
+    // Lo que dicen los Informes comprados vale como una inspección.
+    let informes: Vec<_> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Informe(x) => Some((x.asentamiento_id.clone(), (x.guarnicion.iter().map(|g| g.cantidad * d.poder.get(&g.tropa_id).copied().unwrap_or(0)).sum::<u32>(), x.heroes_ids.len(), x.conocido_en_ms))),
+            _ => None,
+        })
+        .collect();
     let pueblos: Vec<_> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
             Cuerpo::Pueblo(p) => Some((p.id.clone(), (p.asentamiento_madre_id.clone(), String::new(), p.posicion.clone()?, p.guarnicion_escuadron_id.is_some() || p.batalla_id.is_some()))),
@@ -302,6 +400,11 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
     ctx.con_pizarra(|pz| {
         pz.bandidos.retain(|_, (_, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS);
         pz.bandidos.extend(vistos);
+        for (id, informe) in informes {
+            if pz.defensas.get(&id).is_none_or(|(_, _, en)| *en < informe.2) {
+                pz.defensas.insert(id, informe);
+            }
+        }
         for (id, (madre, faccion, p, defendido)) in pueblos {
             let e = pz.pueblos.entry(id).or_insert_with(|| (String::new(), String::new(), p.clone(), false));
             if !madre.is_empty() {
@@ -368,7 +471,14 @@ async fn buscar_faccion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::He
         Perfil::Refuerzo { faccion } => Some(faccion.clone()),
         _ => ctx.con_pizarra_en("facciones", |p| match &lider {
             Some(l) => p.facciones.get(l).cloned(),
-            None => p.facciones.values().next().cloned(),
+            // Un tardío va a la Facción con menos gente: repartidos, todas pueden juntar un grupo que funde.
+            None => {
+                let f = p.facciones.values().min_by_key(|f| (p.ingresos.get(*f).copied().unwrap_or(0), (*f).clone())).cloned();
+                if let Some(f) = &f {
+                    *p.ingresos.entry(f.clone()).or_default() += 1;
+                }
+                f
+            }
         }),
     };
     let Some(destino) = destino else { return Ok(()) }; // el líder aún no la ha creado
@@ -441,18 +551,25 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     let Some(k) = campamento(a, casa) else { return Ok(()) };
     let puerta = k.posicion.clone().unwrap_or_default();
     // Su Facción aún no tiene plaza (si la tuviera, ya se habría mudado): el fondo, la caravana y fundar.
-    if let Some(caravana) = caravana_propia(a, ctx.yo) {
-        return salir_a_fundar(ctx, casa, &caravana).await;
-    }
-    if let Some(f) = heroe(a, ctx.yo).and_then(|h| h.faccion_id) {
+    let poder: u32 = tropa_en_campamento(a, ctx.yo).iter().map(|e| d.poder_de(e)).sum();
+    let t = ctx.ahora_ms;
+    let yo = ctx.yo.to_string();
+    let caravana = caravana_propia(a, ctx.yo);
+    if let Some(caravana) = &caravana {
+        // Solo sale si el grupo puede con lo que hay en el anillo; si no, sigue cazando para que haya menos bandidos y más gente lista.
+        let fuerza = ctx.con_pizarra(|p| {
+            let juntos = poder + p.listos.iter().filter(|(h, (k, _, hasta))| k == casa && *hasta > t && **h != yo).map(|(_, (_, x, _))| *x).sum::<u32>();
+            let peor = p.bandidos.values().filter(|(pos, _, _)| distancia(pos, &puerta) <= d.anillo.1).map(|(_, x, _)| *x).max().unwrap_or(0);
+            juntos as f64 >= peor as f64 * balance::MARGEN_PARA_FUNDAR
+        });
+        if fuerza && poder > 0 {
+            return salir_a_fundar(ctx, casa, caravana).await;
+        }
+    } else if let Some(f) = heroe(a, ctx.yo).and_then(|h| h.faccion_id) {
         if aportar_y_comprar(ctx, d, &k, &f).await? {
             return Ok(());
         }
     }
-    let a = ctx.puerto.observar();
-    let poder: u32 = tropa_en_campamento(a, ctx.yo).iter().map(|e| d.poder_de(e)).sum();
-    let t = ctx.ahora_ms;
-    let yo = ctx.yo.to_string();
     // Un compañero acaba de salir y le espera en la puerta: se le une.
     let salida = ctx.con_pizarra(|p| p.salidas.get(casa).filter(|(_, lider, hasta)| *lider != yo && *hasta > t).map(|(e, _, _)| e.clone()));
     if let Some(ejercito_id) = salida {
@@ -656,6 +773,10 @@ fn caravana_propia(a: &Almacen, yo: &str) -> Option<String> {
 /// El fondo de su Facción en este campamento (D39): si ya alcanza, compra la caravana; si no, pone lo que falta de lo que tiene, comprando en el mercado con el oro de su almacén
 /// personal lo que no tenga, y el oro al final. Devuelve si compró la caravana.
 async fn aportar_y_comprar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, k: &pb::CampamentoMercenarios, faccion: &str) -> Result<bool, Fallo> {
+    // Una caravana de su Facción a la vez: si ya la tiene otro, no paga otra.
+    if entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.faccion_id.as_deref() == Some(faccion))) {
+        return Ok(false);
+    }
     let fondo = k.fondos.get(faccion).map(|c| c.por_id.clone()).unwrap_or_default();
     let falta = |r: &str, n: i64| (n - fondo.get(r).copied().unwrap_or(0)).max(0);
     let mut coste = d.costo_refundacion.clone();
@@ -705,6 +826,28 @@ pub(crate) async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, 
     Ok(candidatos.iter().find(|p| mapa.viable(p, d.radio_inicial, d.techo_nivel_1)).or(candidatos.first()).cloned())
 }
 
+/// Entre los sitios para fundar que encuentra, el del camino con menos bandidos conocidos a su paso.
+async fn sitio_seguro<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto) -> Result<Option<Punto>, Fallo> {
+    let anillo = (d.anillo.0.max(d.exclusion_campamento), d.anillo.1 + balance::FUNDAR_MAS_ALLA);
+    let mut mejor: Option<(usize, Punto)> = None;
+    for _ in 0..balance::SITIOS_A_COMPARAR {
+        let Some(s) = sitio_para_fundar(ctx, d, puerta, anillo).await? else { continue };
+        let peligro = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, _)| cerca_del_camino(q, puerta, &s, balance::RADIO_ACOSO)).count());
+        if mejor.as_ref().is_none_or(|(n, _)| peligro < *n) {
+            mejor = Some((peligro, s));
+        }
+    }
+    Ok(mejor.map(|(_, s)| s))
+}
+
+/// ¿Está `q` a menos de `radio` del tramo de `a` a `b`?
+fn cerca_del_camino(q: &Punto, a: &Punto, b: &Punto, radio: i64) -> bool {
+    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+    let largo = dx * dx + dy * dy;
+    let u = if largo == 0.0 { 0.0 } else { (((q.x - a.x) as f64 * dx + (q.y - a.y) as f64 * dy) / largo).clamp(0.0, 1.0) };
+    ((q.x as f64 - a.x as f64 - u * dx).hypot(q.y as f64 - a.y as f64 - u * dy)) <= radio as f64
+}
+
 /// Un punto al azar a entre `min` y `max` de `centro`.
 fn punto_en_anillo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto, (min, max): (i64, i64)) -> Punto {
     let angulo = ctx.azar.real() * std::f64::consts::TAU;
@@ -732,9 +875,14 @@ async fn salir_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str
 /// Con el grupo en la columna (o sin más que esperar): a un sitio fundable del anillo al que se pueda llegar.
 async fn marchar_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
-    // Un sitio fundable del anillo al que se pueda llegar (sin camino, `ruta.imposible`).
+    if std::env::var("BOTS_DEPURA").is_ok() {
+        let col = columna(ctx.puerto.observar(), &yo);
+        let bandidos = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, _)| distancia(q, puerta) <= d.anillo.1 + 20_000).map(|(_, x, _)| *x).collect::<Vec<_>>());
+        eprintln!("DEPURA fundar {} {:?} heroes {} escuadras {} bandidos {bandidos:?}", yo, ctx.faccion(), col.as_ref().map_or(0, |c| c.participantes.len()), col.as_ref().map_or(0, |c| c.escuadron_ids.len()));
+    }
+    // Un sitio fundable, más allá del anillo de bandidos, al que se pueda llegar (sin camino, `ruta.imposible`).
     for _ in 0..8 {
-        let Some(sitio) = sitio_para_fundar(ctx, d, puerta, d.anillo).await? else { break };
+        let Some(sitio) = sitio_seguro(ctx, d, puerta).await? else { break };
         if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: a_punto(sitio.clone()) })).await?.resultado == Resultado::OrdenAceptada as i32 {
             ctx.memoria.plan = Some(Plan::Fundar { sitio, intentos: 0 });
             break;

@@ -60,6 +60,8 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
     let mut tecnologias: BTreeMap<String, usize> = BTreeMap::new();
     let mut residentes: BTreeMap<String, usize> = BTreeMap::new();
     let mut personalidades: BTreeMap<String, String> = BTreeMap::new();
+    let mut plazas = Vec::new();
+    let mut relaciones = Vec::new();
     for c in todo() {
         match c {
             Cuerpo::Escuadron(e) if e.prestada_por_campamento_id.is_none() => {
@@ -74,15 +76,21 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
             Cuerpo::Asentamiento(p) => {
                 recintos.insert(p.id.clone(), p.recintos.iter().map(|r| r.nivel).collect());
                 residentes.insert(p.id.clone(), p.casas_compradas.len());
+                let clase = |r: &Option<contrato::v1::Ritmo>| r.as_ref().map_or(0, |x| x.valor_en_t0 / 1000);
+                let (pe, ar) = p.poblacion.as_ref().map_or((0, 0), |x| (clase(&x.pesants), clase(&x.artesanos)));
+                let mut edificios: BTreeMap<String, u32> = BTreeMap::new();
+                p.edificios.iter().for_each(|e| *edificios.entry(e.tipo.clone()).or_default() += 1);
+                plazas.push(json!({"id": p.id, "faccion": p.faccion_id, "nivel": p.nivel_actual, "pesants": pe, "artesanos": ar, "residentes": p.casas_compradas.len(), "edificios": edificios}));
             }
             Cuerpo::Tecnologias(t) => {
                 tecnologias.insert(t.faccion_id.clone(), t.adoptadas.len());
             }
+            Cuerpo::Relacion(r) if r.estado == contrato::v1::EstadoRelacion::RelacionActiva as i32 => relaciones.push(json!({"tipo": r.tipo, "a": r.faccion_a_id, "b": r.faccion_b_id})),
             _ => {}
         }
     }
     let tropas: BTreeMap<_, _> = tropas.into_iter().map(|(t, (n, s))| (t, json!({"escuadras": n, "soldados": s}))).collect();
-    json!({ "tropas": tropas, "personalidades": personalidades, "reputacion": reputacion, "recintos": recintos, "tecnologias_adoptadas": tecnologias, "residentes": residentes })
+    json!({ "tropas": tropas, "personalidades": personalidades, "reputacion": reputacion, "recintos": recintos, "tecnologias_adoptadas": tecnologias, "residentes": residentes, "plazas": plazas, "relaciones": relaciones })
 }
 
 #[tokio::main]

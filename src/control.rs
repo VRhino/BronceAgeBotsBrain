@@ -352,6 +352,7 @@ impl Servicio {
                     Some("amigos") => TipoPerfil::Amigos,
                     Some("solitario") => TipoPerfil::Solitario,
                     Some("tardio") => TipoPerfil::Tardio,
+                    Some("mercenario") => TipoPerfil::Mercenario,
                     _ => return Err("perfil: amigos, solitario o tardio".into()),
                 };
                 i.control.forzadas.lock().unwrap().push(perfil);
@@ -417,6 +418,7 @@ impl Servicio {
                         TipoPerfil::Solitario => "solitario",
                         TipoPerfil::Tardio => "tardio",
                         TipoPerfil::Refuerzo(_) => "refuerzo",
+                        TipoPerfil::Mercenario => "mercenario",
                     };
                     // Aquí no hay ticks: `tick` es el instante de mundo (ms) desde el arranque.
                     json!({"grupo": l.grupo, "perfil": perfil, "cuantos": l.cuantos, "tick": l.en_ms, "hecha": n < hechas})

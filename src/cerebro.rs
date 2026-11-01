@@ -53,6 +53,10 @@ pub struct Memoria {
     leva_max: u32,
     /// Lo que hace fuera quien salió de su plaza.
     pub(crate) salida: Option<plaza::Salida>,
+    /// El mercenario que busca a su objetivo: el tramo de la espiral por el que va.
+    pub(crate) busqueda: u32,
+    /// Dónde está su campamento base: fuera de su vista no le llega.
+    pub(crate) base: Option<Punto>,
 }
 
 enum Plan {
@@ -189,6 +193,10 @@ impl<C: Cerebro<Memoria = Memoria, Pizarra = Pizarra>> Tipos for C {}
 pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> {
     let Some(h) = heroe(ctx.puerto.observar(), ctx.yo) else { return Ok(()) };
     let d = datos::de(ctx.puerto).await?;
+    if matches!(ctx.perfil, Perfil::Mercenario) {
+        mirar(ctx, &d, &h).await?;
+        return crate::mercenario::pensar(ctx, &d, h).await;
+    }
     politica::apuntar(ctx);
     politica::repasar(ctx);
     misiones(ctx, &h).await?;
@@ -220,7 +228,7 @@ fn faccion(a: &Almacen, id: &str) -> Option<pb::Faccion> {
     })
 }
 
-fn campamento(a: &Almacen, id: &str) -> Option<pb::CampamentoMercenarios> {
+pub(crate) fn campamento(a: &Almacen, id: &str) -> Option<pb::CampamentoMercenarios> {
     entidades(a).find_map(|c| match c {
         Cuerpo::CampamentoMercenarios(k) if k.id == id => Some(k.clone()),
         _ => None,
@@ -454,7 +462,7 @@ async fn buscar_faccion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::He
         (Some((_, desde)), _) => ctx.ahora_ms - desde >= ESPERA_SOLICITUD_MS,
         (None, Perfil::Solitario) => true,
         (None, Perfil::Amigos { lider }) => lider == ctx.yo,
-        (None, Perfil::Tardio | Perfil::Refuerzo { .. }) => false,
+        (None, Perfil::Tardio | Perfil::Refuerzo { .. } | Perfil::Mercenario) => false,
     };
     if funda {
         ctx.memoria.solicitud = None;
@@ -530,7 +538,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, c
 }
 
 /// Como [`salir`], con la política de unión de su columna (`aceptar`: los compañeros se le unen en la puerta) y la Caravana de Fundación que espera dentro y se lleva.
-async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool, politica: Option<&str>, caravana: Option<&str>) -> Result<bool, Fallo> {
+pub(crate) async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool, politica: Option<&str>, caravana: Option<&str>) -> Result<bool, Fallo> {
     let escuadron_ids = if con_tropa { tropa_en_campamento(ctx.puerto.observar(), ctx.yo).into_iter().map(|e| e.id).collect() } else { vec![] };
     let politica_de_union = politica.map(String::from);
     let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: campamento.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union, objetivo: None, caravana_fundacion_id: caravana.map(String::from) });
@@ -741,7 +749,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
 }
 
 /// A casa: en la puerta, entra y vacía el carro en su almacén personal; si no, marcha a ella.
-async fn volver<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str, col: &pb::Ejercito, puerta: &Punto, aqui: &Punto, parada: bool) -> Result<(), Fallo> {
+pub(crate) async fn volver<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str, col: &pb::Ejercito, puerta: &Punto, aqui: &Punto, parada: bool) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
     ctx.con_pizarra(|p| {
         if p.explorador.get(casa) == Some(&yo) {

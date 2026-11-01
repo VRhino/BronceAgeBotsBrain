@@ -422,6 +422,7 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
                     TipoPerfil::Solitario => Perfil::Solitario,
                     TipoPerfil::Tardio => Perfil::Tardio,
                     TipoPerfil::Refuerzo(f) => Perfil::Refuerzo { faccion: f.clone() },
+                    TipoPerfil::Mercenario => Perfil::Mercenario,
                 };
                 let b = BotRegistrado { cuenta: cuenta.clone(), heroe_id, perfil, retirado: false };
                 registro.bots.push(b.clone());
@@ -490,7 +491,8 @@ async fn jugar<C: Cerebro>(
         let en_horas = match modo {
             Modo::Conectado => true,
             Modo::Desconectado => false,
-            _ => llegadas::en_sesion(&sesiones, t),
+            // Quien tiene contrato responde a cualquier hora: su cliente paga por eso.
+            _ => matches!(b.perfil, Perfil::Mercenario) || llegadas::en_sesion(&sesiones, t),
         };
         apuntar(&mut |i| {
             i.modo = modo;

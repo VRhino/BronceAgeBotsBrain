@@ -20,7 +20,7 @@ use crate::{
     cerebro::{columna, distancia, entidades, posicion, Tipos},
     balance as b,
     datos::Datos,
-    libro::{rasgos, Estado, Rasgo},
+    libro::{rasgos, Estado, Rasgo, Via},
     politica,
     runner::{Contexto, ESPERA_TRAS_RECHAZO_MS},
     Fallo,
@@ -296,16 +296,6 @@ pub(crate) async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: 
             respuestas.push((format!("guerra:{otra}"), O::DeclararGuerra(pb::OrdenDeclararGuerra { faccion_a_id: f.into(), faccion_b_id: otra.clone() })));
         }
     }
-    // Las plazas recobradas llevan su historia en el nombre.
-    for id in ctx.con_pizarra(|p| std::mem::take(&mut p.por_renombrar)) {
-        let nombre = entidades(a).find_map(|c| match c {
-            Cuerpo::Asentamiento(x) if x.id == id && x.faccion_id == f => x.nombre.clone(),
-            _ => None,
-        });
-        if let Some(n) = nombre.filter(|n| !n.ends_with("Recobrada")) {
-            respuestas.push((format!("renombrar:{id}"), O::RenombrarAsentamiento(pb::OrdenRenombrarAsentamiento { asentamiento_id: id, nombre: format!("{n} Recobrada") })));
-        }
-    }
     for (clave, o) in respuestas {
         ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?;
     }
@@ -375,6 +365,13 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
     if plaza.ascenso.is_none() {
         ctx.intentar(&format!("ascenso:{id}"), O::SolicitarAscenso(pb::OrdenSolicitarAscenso { asentamiento_id: id }), ESPERA_TRAS_RECHAZO_MS).await?;
     }
+    // Una plaza recobrada lleva su historia en el nombre.
+    if ctx.con_pizarra(|p| p.por_renombrar.contains(&plaza.id)) {
+        ctx.con_pizarra(|p| p.por_renombrar.retain(|x| *x != plaza.id));
+        if let Some(n) = plaza.nombre.as_ref().filter(|n| !n.ends_with("Recobrada")) {
+            ctx.puerto.actuar(O::RenombrarAsentamiento(pb::OrdenRenombrarAsentamiento { asentamiento_id: plaza.id.clone(), nombre: format!("{n} Recobrada") })).await?;
+        }
+    }
     marcar_aldea(ctx, plaza).await?;
     marcar_pueblo(ctx, d, plaza).await?;
     comprar_intel(ctx, plaza).await?;
@@ -426,15 +423,19 @@ fn obras_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str) -> (usize, us
     (pueblos, avanzadas)
 }
 
+fn tiene_aldea<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str) -> bool {
+    entidades(ctx.puerto.observar()).any(|c| match c {
+        Cuerpo::Pueblo(p) => p.asentamiento_madre_id == plaza && p.tipo_extractor == "aldeaAgricola",
+        Cuerpo::Obra(o) => o.asentamiento_madre_id == plaza && o.tipo == pb::TipoObra::ObraAldea as i32,
+        _ => false,
+    })
+}
+
 /// Sin aldea agrícola (el nivel 2 la pide, `ascenso.falta_aldea`), el Gobernador la marca. El bot no sabe la fertilidad del suelo: prueba puntos en anillos desde 3,5 u
 /// del centro (la separación mínima es 3 u) y el servidor rechaza los poco fértiles, fuera de la zona o sin ruta; cada punto rechazado se veta un día.
 /// ponytail: unos cuantos puntos por turno y a ciegas; el más fértil (como el panel del motor) si el contrato llega a dar la fertilidad.
 async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
-    let tiene = entidades(ctx.puerto.observar()).any(|c| match c {
-        Cuerpo::Pueblo(p) => p.asentamiento_madre_id == plaza.id && p.tipo_extractor == "aldeaAgricola",
-        Cuerpo::Obra(o) => o.asentamiento_madre_id == plaza.id && o.tipo == pb::TipoObra::ObraAldea as i32,
-        _ => false,
-    });
+    let tiene = tiene_aldea(ctx, &plaza.id);
     if tiene {
         return Ok(());
     }
@@ -470,26 +471,34 @@ async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::
 /// de materiales y la madre no paga nada todavía. El servidor dice si hay ruta, cupo y tecnología.
 async fn marcar_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let cupo = d.pueblos_por_nivel.get(&plaza.nivel_actual).copied().unwrap_or(0);
-    if plaza.nivel_actual < d.pueblos_nivel_madre || obras_de(ctx, &plaza.id).0 >= cupo {
+    // Un sitio del cupo es de la aldea, aunque aún no la haya encontrado.
+    if plaza.nivel_actual < d.pueblos_nivel_madre || obras_de(ctx, &plaza.id).0 + usize::from(!tiene_aldea(ctx, &plaza.id)) >= cupo {
         return Ok(());
     }
     let centro = plaza.posicion.clone().unwrap_or_default();
-    let tomados: Vec<String> = entidades(ctx.puerto.observar())
+    let tomados: Vec<(String, String)> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
-            Cuerpo::Pueblo(p) => Some(p.nodo_id.clone()),
-            Cuerpo::Obra(o) => o.nodo_id.clone(),
+            Cuerpo::Pueblo(p) => Some((p.nodo_id.clone(), p.asentamiento_madre_id.clone())),
+            Cuerpo::Obra(o) => Some((o.nodo_id.clone()?, o.asentamiento_madre_id.clone())),
             _ => None,
         })
         .collect();
-    // Los yacimientos salen del mapa público (la vista no los trae todos): el más cercano libre dentro de la zona; el servidor dice si hay ruta y tecnología.
+    // Los yacimientos salen del mapa público (la vista no los trae todos): el más cercano libre dentro de la zona; el servidor dice si hay ruta y tecnología. Primero la cantera,
+    // que no se construye en la plaza y su piedra mantiene el nivel 2; luego el estaño.
     let mapa = crate::mapa::de(ctx.puerto).await?;
+    let con_cantera = mapa.nodos.iter().any(|(id, tipo, _)| tipo == "piedra" && tomados.iter().any(|(n, madre)| n == id && *madre == plaza.id));
+    let turno = |tipo: &str| match tipo {
+        "piedra" if !con_cantera => 0,
+        "estano" => 1,
+        _ => 2,
+    };
     let nodo = mapa
         .nodos
         .iter()
-        .filter(|(id, tipo, p)| !tomados.contains(id) && tipo != "ganado" && distancia(p, &centro) <= plaza.radio_potencial && !vetado(ctx, &format!("pueblo:{id}")))
-        .map(|(id, _, p)| (distancia(p, &centro), id.clone()))
+        .filter(|(id, tipo, p)| !tomados.iter().any(|(n, _)| n == id) && tipo != "ganado" && distancia(p, &centro) <= plaza.radio_potencial && !vetado(ctx, &format!("pueblo:{id}")))
+        .map(|(id, tipo, p)| (turno(tipo), distancia(p, &centro), id.clone()))
         .min();
-    let Some((_, nodo)) = nodo else { return Ok(()) };
+    let Some((_, _, nodo)) = nodo else { return Ok(()) };
     if vetado(ctx, &format!("pueblo:{nodo}")) {
         return Ok(());
     }
@@ -711,6 +720,10 @@ impl Salida {
 /// (`crates/batch/src/sim.rs`, `ANILLO_PLAZA`). ponytail: cifras del batch, a calibrar.
 const RESIDENTES_PARA_EXPANDIR: usize = 3;
 const ANILLO_PLAZA: (i64, i64) = (30_000, 70_000);
+/// A qué distancia de un yacimiento de estaño funda para tenerlo en su zona inicial.
+const ANILLO_ESTANO: (i64, i64) = (2_000, 5_000);
+/// Cuánto puede apartarse del camino una etapa hacia el estaño.
+const ANILLO_ETAPA: (i64, i64) = (0, 15_000);
 const INTENTOS_DE_FUNDAR: u32 = 3;
 /// La batida del explorador que no conoce plazas ajenas: hasta dónde se aleja de cada punto, cuántos tramos da y cada cuánto vuelve a salir. ponytail: a calibrar.
 const BATIDA: (i64, i64) = (200_000, 600_000);
@@ -873,12 +886,37 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         return Ok(false);
     }
     let centro = plaza.posicion.clone().unwrap_or_default();
-    let Some(sitio) = crate::cerebro::sitio_para_fundar(ctx, d, &centro, ANILLO_PLAZA).await? else { return Ok(false) };
+    // Si busca estaño libre, funda a su lado o, si queda lejos, una etapa más cerca: una caravana suelta no cruza medio mapa.
+    let hacia_el_estano = ctx.con_pizarra(|p| {
+        p.libro.estano.as_ref().filter(|e| e.via == Via::Fundar).and_then(|e| p.libro.estano_visto.get(&e.nodo)).map(|(x, y)| Punto { x: *x, y: *y })
+    });
+    let sitio = match &hacia_el_estano {
+        Some(n) if distancia(&centro, n) <= b::ESTANO_A_MANO => crate::cerebro::sitio_para_fundar(ctx, d, n, ANILLO_ESTANO).await?,
+        Some(n) => {
+            let f = b::ESTANO_PASO as f64 / distancia(&centro, n) as f64;
+            let etapa = Punto { x: centro.x + ((n.x - centro.x) as f64 * f) as i64, y: centro.y + ((n.y - centro.y) as f64 * f) as i64 };
+            crate::cerebro::sitio_para_fundar(ctx, d, &etapa, ANILLO_ETAPA).await?
+        }
+        None => None,
+    };
+    // Como desde el campamento: sin fuerza para lo que hay en el camino no sale, y el estaño espera si el paso no es seguro.
+    let poder = escuadras.iter().map(|e| d.poder_de(e)).sum::<u32>();
+    let sitio = match sitio.filter(|s| crate::cerebro::camino_seguro(ctx, poder, &centro, s)) {
+        Some(s) => s,
+        None => {
+            let Some(s) = crate::cerebro::sitio_para_fundar(ctx, d, &centro, ANILLO_PLAZA).await? else { return Ok(false) };
+            if !crate::cerebro::camino_seguro(ctx, poder, &centro, &s) {
+                return Ok(false);
+            }
+            s
+        }
+    };
     let lanzada = ctx.intentar(&format!("fundar:{}", plaza.id), O::LanzarCaravanaFundacion(pb::OrdenLanzarCaravanaFundacion { origen_asentamiento_id: plaza.id.clone() }), 24 * 3_600_000).await?;
     if lanzada.as_ref().and_then(|r| r.rechazo.as_ref()).is_some_and(|x| x.codigo == "fundacion.cap_alcanzado") {
         vetar(ctx, "fundar", 24 * 3_600_000);
     }
     let Some(caravana) = lanzada.filter(|r| r.resultado == pb::Resultado::OrdenAceptada as i32).and_then(|r| r.creadas.first().map(|c| c.id.clone())) else { return Ok(false) };
+    vetar(ctx, "fundar", b::ENTRE_CARAVANAS_DE_FUNDACION_MS);
     let yo = ctx.yo.to_string();
     // Sin objetivo (`objetivo.no_soportado`): el rumbo, después, con `marchar_a`.
     let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
@@ -1025,7 +1063,8 @@ async fn cazar_a_la_vista<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     }
     let presa = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
-            Cuerpo::Ejercito(e) if e.faccion_id != mia && !e.en_batalla && e.dentro_de.is_none() && distancia(&posicion(e, t), &centro) <= plaza.radio_potencial.max(1) => Some(e),
+            // Un ejército solo persigue a otro ejército.
+            Cuerpo::Ejercito(e) if e.faccion_id != mia && e.tipo == pb::TipoColumna::ColumnaEjercito as i32 && !e.en_batalla && e.dentro_de.is_none() && distancia(&posicion(e, t), &centro) <= plaza.radio_potencial.max(1) => Some(e),
             _ => None,
         })
         .find(|e| politica::a_la_vista(ctx, &e.faccion_id) && poder > poder_estimado(e, d) && !vetado(ctx, &format!("perseguir:{}", e.id)))
@@ -1220,7 +1259,9 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     let objetivo = siguiente_a_explorar(ctx, &f, &casa);
     // Sin plaza ajena conocida, una batida al día para encontrarlas (la memoria de la Facción guarda lo que ve).
     let t = ctx.ahora_ms;
-    let entre = Personalidad::de(&f).entre_batidas();
+    // Sin estaño a la vista cuando ya lo necesita, sale el doble.
+    let busca_estano = plaza.nivel_actual >= b::ESTANO_NIVEL_PLAZA && ctx.con_pizarra(|p| p.libro.estano_visto.is_empty());
+    let entre = Personalidad::de(&f).entre_batidas() / if busca_estano { 2 } else { 1 };
     let toca_batida = ctx.con_pizarra(|p| p.batida_en.is_none_or(|en| t - en > entre));
     if objetivo.is_none() && !toca_batida {
         return Ok(false);
@@ -1449,7 +1490,9 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                 ctx.memoria.salida = Some(Salida::GuarnecerPueblo { pueblo, escuadra });
                 return Ok(true);
             }
+            ctx.puerto.actuar(O::EntrarEnPueblo(pb::OrdenEntrarEnPueblo { pueblo_id: pueblo.clone(), heroe_id: yo.clone() })).await?;
             ctx.puerto.actuar(O::GuarnecerPueblo(pb::OrdenGuarnecerPueblo { pueblo_id: pueblo.clone(), escuadron_ids: vec![escuadra] })).await?;
+            ctx.puerto.actuar(O::SalirDePueblo(pb::OrdenSalirDePueblo { pueblo_id: pueblo.clone(), heroe_id: yo.clone() })).await?;
             soltar(ctx, format!("guarnecer:{pueblo}"));
             Ok(false)
         }
@@ -1633,6 +1676,8 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                     Ok(true)
                 }
                 Some(s) if distancia(&s, &aqui) <= d.radio_encuentro => {
+                    // Un mismo pueblo no se saquea sin pausa: se vuelve cuando tenga algo que llevarse.
+                    vetar(ctx, &format!("saquear:{pueblo}"), b::ENTRE_SAQUEOS_MS);
                     let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::PuebloId(pueblo.clone())) });
                     let r = ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: yo, objetivo, declara_guerra: Some(true) })).await?;
                     if r.resultado != pb::Resultado::OrdenAceptada as i32 {
@@ -1826,6 +1871,7 @@ async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
         return Ok(());
     }
     caravanas_comerciales(ctx, plaza).await?;
+    pedir_estano(ctx, plaza).await?;
     proponer_trueque(ctx, plaza).await?;
     mercado_y_supervivencia(ctx, plaza).await
 }
@@ -1912,6 +1958,41 @@ async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &
     });
     let entre = if Personalidad::de(&mia) == Personalidad::Mercantil { ENTRE_TRUEQUES_MS / 3 } else { ENTRE_TRUEQUES_MS };
     vetar(ctx, &clave, entre);
+    ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?;
+    Ok(())
+}
+
+/// El estaño por trueque: el Tesorero lo pide a la plaza más cercana de quien lo tiene y da a cambio lo que más le sobra. A un jugador le llega como a cualquier otra plaza, sin
+/// mostrador. Cada petición sin fruto acerca la guerra si esa Facción no es amiga.
+async fn pedir_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let Some(f) = ctx.con_pizarra(|p| match p.libro.estano.as_ref().map(|e| &e.via) {
+        Some(Via::Trueque { faccion }) => Some(faccion.clone()),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let clave = format!("estano:{}", plaza.id);
+    if vetado(ctx, &clave) {
+        return Ok(());
+    }
+    let centro = plaza.posicion.clone().unwrap_or_default();
+    let Some((otra, _, _)) = plazas_ajenas(ctx, &plaza.faccion_id).into_iter().filter(|(_, x, _)| *x == f).min_by_key(|(_, _, p)| distancia(p, &centro)) else { return Ok(()) };
+    let da = plaza.almacen.iter().filter(|(r, e)| r.as_str() != "estano" && fraccion(e, t) >= EXCEDENTE).max_by_key(|(_, e)| cantidad(e, t)).map(|(r, _)| r.clone());
+    let Some(da) = da else { return Ok(()) };
+    vetar(ctx, &clave, b::ENTRE_PETICIONES_ESTANO_MS);
+    ctx.con_pizarra(|p| {
+        if let Some(e) = &mut p.libro.estano {
+            e.peticiones += 1;
+        }
+    });
+    let n = b::ESTANO_POR_TRUEQUE;
+    let o = O::ProponerTrueque(pb::OrdenProponerTrueque {
+        asentamiento_a_id: plaza.id.clone(),
+        lineas_a: vec![pb::orden_proponer_trueque::LineasA { recurso: da, cantidad: n }],
+        asentamiento_b_id: otra,
+        lineas_b: vec![pb::orden_proponer_trueque::LineasB { recurso: "estano".into(), cantidad: n }],
+    });
     ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?;
     Ok(())
 }

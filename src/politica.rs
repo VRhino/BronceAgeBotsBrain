@@ -9,7 +9,7 @@ use crate::{
     azar::hash,
     balance as b,
     cerebro::{distancia, entidades, Tipos},
-    libro::{vida_media, Asiento, Estado, Libro, Objetivo},
+    libro::{rasgos, via_del_estano, vida_media, Asiento, Estado, Libro, Objetivo, PlanEstano, Rasgo, Via},
     plaza::{plazas_ajenas, Personalidad},
     runner::Contexto,
 };
@@ -45,7 +45,7 @@ pub(crate) fn a_la_vista<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, otra: &str) -
 /// La plaza que su objetivo quiere recuperar, o la de su enemigo jurado más cercana.
 pub(crate) fn es_objetivo<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str, faccion: &str) -> bool {
     ctx.con_pizarra(|p| match p.libro.objetivo.as_ref().map(|(o, _)| o) {
-        Some(Objetivo::Recuperar { plaza: x, .. }) => x == plaza,
+        Some(Objetivo::Recuperar { plaza: x, .. } | Objetivo::Estano { plaza: x, .. }) => x == plaza,
         Some(Objetivo::Enemigo { faccion: f }) => f == faccion,
         None => false,
     })
@@ -212,6 +212,8 @@ pub(crate) fn repasar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) {
         p.repasado_en = t;
         h.min(24.0)
     });
+    // Un hecho propio no le abre página: nadie se guarda rencor a sí mismo.
+    ctx.con_pizarra(|p| p.libro.paginas.remove(&mia));
     let ajenas = plazas_ajenas(ctx, &mia);
     let propias: Vec<pb::Punto> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
@@ -246,7 +248,61 @@ pub(crate) fn repasar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) {
             }
         }
     });
+    planear_estano(ctx, &mia, &ajenas, &propias, v);
     elegir_objetivo(ctx, &mia, v);
+}
+
+/// El estaño: en cuanto una plaza llega al nivel que lo pide y la Facción no lo extrae, decide cómo conseguirlo del yacimiento conocido más cercano. Solo cuenta lo que han visto
+/// sus bots. Sin ninguno a la vista, los exploradores salen más a menudo.
+fn planear_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, mia: &str, ajenas: &[(String, String, pb::Punto)], propias: &[pb::Punto], v: i64) {
+    let t = ctx.ahora_ms;
+    let mias: Vec<(String, u32, pb::Punto, i64)> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(a) if a.faccion_id == mia => Some((a.id.clone(), a.nivel_actual, a.posicion.clone()?, a.radio_potencial)),
+            _ => None,
+        })
+        .collect();
+    let extrae = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Pueblo(x) if x.tipo_extractor == "minaEstano" && mias.iter().any(|m| m.0 == x.asentamiento_madre_id)));
+    if extrae || mias.iter().all(|m| m.1 < b::ESTANO_NIVEL_PLAZA) {
+        ctx.con_pizarra(|p| p.libro.estano = None);
+        return;
+    }
+    let punto = |x: &(i64, i64)| pb::Punto { x: x.0, y: x.1 };
+    let de_casa = |sitio: &pb::Punto| mias.iter().map(|m| distancia(&m.2, sitio)).min().unwrap_or(i64::MAX);
+    // El yacimiento: mejor uno sin dueña que uno que haya que disputar, y mejor cerca que lejos.
+    let de_quien = |sitio: &pb::Punto| ajenas.iter().filter(|(_, _, p)| distancia(p, sitio) <= b::ZONA_DE_UNA_PLAZA).min_by_key(|(_, _, p)| distancia(p, sitio));
+    let en_mi_zona = |sitio: &pb::Punto| mias.iter().any(|m| distancia(&m.2, sitio) <= m.3);
+    let vistos = ctx.con_pizarra(|p| p.libro.estano_visto.clone());
+    let Some((nodo, sitio)) = vistos.iter().min_by_key(|(id, x)| (!en_mi_zona(&punto(x)) && de_quien(&punto(x)).is_some(), de_casa(&punto(x)), (*id).clone())).map(|(id, x)| (id.clone(), punto(x))) else { return };
+    let plaza_cerca = de_quien(&sitio);
+    let peticiones = ctx.con_pizarra(|p| p.libro.estano.as_ref().filter(|x| x.nodo == nodo).map_or(0, |x| x.peticiones));
+    let via = if en_mi_zona(&sitio) {
+        Via::Propio
+    } else {
+        let belicoso = match Personalidad::de(mia) {
+            Personalidad::Militarista => 2,
+            Personalidad::Expansionista => 0,
+            Personalidad::Mercantil => -2,
+        };
+        let rey = ctx.con_pizarra(|p| p.rey.as_deref().map(rasgos)).unwrap_or([Rasgo::Cauto, Rasgo::Cauto]);
+        let dueno = plaza_cerca.map(|(_, f, _)| f.as_str());
+        let suyas = dueno.map_or(0, |f| ajenas.iter().filter(|(_, x, _)| x == f).count());
+        let estado = dueno.map(|f| (f, ctx.con_pizarra(|p| p.libro.estado(f, t, v))));
+        via_del_estano(estado, belicoso, rey, propias.len(), suyas, peticiones)
+    };
+    ctx.con_pizarra(|p| {
+        if let (Via::Guerra { faccion }, Some((plaza, _, _))) = (&via, plaza_cerca) {
+            // La disputa enfría la relación hasta la guerra; a una Facción nueva se la respeta, tenga lo que tenga.
+            if !p.libro.nueva(faccion, p.niveles.get(faccion).copied().unwrap_or(1), t) {
+                let h = Asiento::DisputaEstano;
+                p.libro.pagina(faccion).anotar(h, h.peso() / 24.0, t, v);
+                if p.libro.objetivo.as_ref().is_none_or(|(o, _)| matches!(o, Objetivo::Enemigo { .. })) {
+                    p.libro.objetivo = Some((Objetivo::Estano { plaza: plaza.clone(), faccion: faccion.clone() }, t));
+                }
+            }
+        }
+        p.libro.estano = Some(PlanEstano { nodo, via, peticiones });
+    });
 }
 
 /// El objetivo de varios días: recuperar lo perdido y, si no, ir a por su enemigo jurado, que nace de un odio con agravios graves. Una Facción solo admite tantos enemigos jurados.
@@ -267,7 +323,8 @@ fn elegir_objetivo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, mia: &str, v: i
                 .min_by(|a, b| a.1.relacion(t, v).total_cmp(&b.1.relacion(t, v)))
                 .map(|(f, _)| f.clone());
         }
-        if l.objetivo.as_ref().is_some_and(|(o, desde)| t - desde > b::OBJETIVO_MS || matches!(o, Objetivo::Recuperar { plaza, .. } if !l.plazas_perdidas.contains_key(plaza))) {
+        let con_estano = matches!(l.estano.as_ref().map(|e| &e.via), Some(Via::Guerra { .. }));
+        if l.objetivo.as_ref().is_some_and(|(o, desde)| t - desde > b::OBJETIVO_MS || matches!(o, Objetivo::Recuperar { plaza, .. } if !l.plazas_perdidas.contains_key(plaza)) || (matches!(o, Objetivo::Estano { .. }) && !con_estano)) {
             l.objetivo = None;
         }
         l.plazas_perdidas.retain(|_, (_, en)| t - *en <= 2 * b::OBJETIVO_MS);

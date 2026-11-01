@@ -139,7 +139,7 @@ impl Datos {
             techo_nivel_1: territorio["techos"][0].as_i64().ok_or_else(|| falta("techos"))?,
             nivel_para_construir,
             requisitos,
-            pueblos_nivel_madre: pueblos["nivelMadreMinimo"].as_u64().unwrap_or(2) as u32,
+            pueblos_nivel_madre: pueblos["nivelMadreMinimo"]["extractor"].as_u64().unwrap_or(1) as u32,
             pueblos_por_nivel,
             avanzada_nivel_madre: avanzadas["nivelMadre"]["atalaya"].as_u64().unwrap_or(2) as u32,
             avanzadas_por_nivel: avanzadas["cupoPorNivelDeLaMadre"].as_u64().unwrap_or(1) as usize,

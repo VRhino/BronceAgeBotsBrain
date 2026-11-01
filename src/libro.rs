@@ -21,6 +21,8 @@ pub enum Asiento {
     EnemigoComun,
     Frontera,
     Dominio,
+    /// Tiene el estaño que necesita y ha decidido quitárselo.
+    DisputaEstano,
 }
 
 impl Asiento {
@@ -35,6 +37,7 @@ impl Asiento {
             Self::TruequeIncumplido => b::PESO_TRUEQUE_INCUMPLIDO,
             Self::TruequeCumplido => b::PESO_TRUEQUE_CUMPLIDO,
             Self::EnemigoComun => b::PESO_ENEMIGO_COMUN,
+            Self::DisputaEstano => b::PESO_DISPUTA_ESTANO,
             // Estos dos se anotan por hora, con su propio peso.
             Self::Frontera => b::ROCE_FRONTERA_POR_HORA,
             Self::Dominio => b::ROCE_DOMINIO_POR_HORA,
@@ -113,12 +116,14 @@ pub enum Objetivo {
     Recuperar { plaza: String, faccion: String },
     /// Ir a por su enemigo jurado.
     Enemigo { faccion: String },
+    /// Quitarle el estaño a quien lo tiene: la plaza es la suya más cercana al yacimiento.
+    Estano { plaza: String, faccion: String },
 }
 
 impl Objetivo {
     pub fn faccion(&self) -> &str {
         match self {
-            Self::Recuperar { faccion, .. } | Self::Enemigo { faccion } => faccion,
+            Self::Recuperar { faccion, .. } | Self::Enemigo { faccion } | Self::Estano { faccion, .. } => faccion,
         }
     }
 }
@@ -142,6 +147,60 @@ pub struct Libro {
     /// Su enemigo jurado.
     pub enemigo: Option<String>,
     pub objetivo: Option<(Objetivo, i64)>,
+    /// Los yacimientos de estaño que han visto sus bots, con su posición.
+    #[serde(default)]
+    pub estano_visto: BTreeMap<String, (i64, i64)>,
+    /// Cómo piensa conseguir el estaño, y qué yacimiento.
+    #[serde(default)]
+    pub estano: Option<PlanEstano>,
+}
+
+/// Cómo piensa conseguir el estaño una Facción.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanEstano {
+    pub nodo: String,
+    pub via: Via,
+    /// Cuántas veces lo pidió por trueque sin conseguirlo: la paciencia se acaba.
+    pub peticiones: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Via {
+    /// Lo tiene en su zona: marca el pueblo.
+    Propio,
+    /// Está libre: funda al lado.
+    Fundar,
+    Trueque { faccion: String },
+    Guerra { faccion: String },
+}
+
+/// Qué hacer con un yacimiento de estaño. Libre, fundar; de un aliado o amigo, trueque; de un enemigo, guerra. De una Facción neutral lo decide el carácter de su Rey:
+/// `peticiones` son los trueques que no dieron fruto, y cada uno acerca la guerra. A un amigo nunca se le declara.
+pub fn via_del_estano(dueno: Option<(&str, Estado)>, belicoso: i32, rey: [Rasgo; 2], mias: usize, suyas: usize, peticiones: u32) -> Via {
+    let Some((f, estado)) = dueno else { return Via::Fundar };
+    let (trueque, guerra) = (Via::Trueque { faccion: f.to_string() }, Via::Guerra { faccion: f.to_string() });
+    match estado {
+        Estado::Alianza | Estado::Amistad => trueque,
+        Estado::Odio | Estado::Hostilidad => guerra,
+        Estado::Recelo | Estado::Neutral => {
+            let caracter: i32 = rey
+                .iter()
+                .map(|r| match r {
+                    Rasgo::Orgulloso => 1,
+                    Rasgo::Oportunista if mias > suyas => 1,
+                    Rasgo::Codicioso | Rasgo::Cauto => -1,
+                    _ => 0,
+                })
+                .sum();
+            let fuerza = (mias as i32 - suyas as i32).signum();
+            let recelo = (estado == Estado::Recelo) as i32;
+            if belicoso + caracter + fuerza + recelo + peticiones as i32 > 0 {
+                guerra
+            } else {
+                trueque
+            }
+        }
+    }
 }
 
 impl Libro {
@@ -267,6 +326,21 @@ mod pruebas {
         assert!(l.nueva("f-2", 1, DIA), "ser vecina no es haber hecho nada");
         l.pagina("f-2").anotar(Asiento::CaravanaAsaltada, -15.0, 0, 7 * DIA);
         assert!(!l.nueva("f-2", 1, DIA), "si agrede pierde el respeto");
+    }
+
+    #[test]
+    fn el_estano_se_consigue_segun_quien_lo_tiene_y_el_caracter_del_rey() {
+        let tranquilo = [Rasgo::Leal, Rasgo::Rencoroso];
+        let g = Via::Guerra { faccion: "f".into() };
+        let c = Via::Trueque { faccion: "f".into() };
+        assert_eq!(via_del_estano(None, 2, tranquilo, 1, 1, 0), Via::Fundar);
+        assert_eq!(via_del_estano(Some(("f", Estado::Alianza)), 2, tranquilo, 5, 1, 9), c, "a un aliado se le pide");
+        assert_eq!(via_del_estano(Some(("f", Estado::Hostilidad)), -2, tranquilo, 1, 5, 0), g, "a un enemigo se le quita");
+        assert_eq!(via_del_estano(Some(("f", Estado::Neutral)), 2, tranquilo, 1, 1, 0), g, "un militarista prefiere la guerra");
+        assert_eq!(via_del_estano(Some(("f", Estado::Neutral)), -2, tranquilo, 1, 1, 0), c, "un mercantil, el comercio");
+        assert_eq!(via_del_estano(Some(("f", Estado::Neutral)), 0, tranquilo, 1, 1, 0), c, "sin motivo, comercia");
+        assert_eq!(via_del_estano(Some(("f", Estado::Neutral)), 0, [Rasgo::Orgulloso, Rasgo::Leal], 1, 1, 0), g);
+        assert_eq!(via_del_estano(Some(("f", Estado::Neutral)), 0, [Rasgo::Cauto, Rasgo::Leal], 1, 1, 2), g, "la paciencia se acaba");
     }
 
     #[test]

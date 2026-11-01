@@ -62,6 +62,7 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
     let mut personalidades: BTreeMap<String, String> = BTreeMap::new();
     let mut plazas = Vec::new();
     let mut relaciones = Vec::new();
+    let mut minas_estano = Vec::new();
     for c in todo() {
         match c {
             Cuerpo::Escuadron(e) if e.prestada_por_campamento_id.is_none() => {
@@ -80,17 +81,18 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
                 let (pe, ar) = p.poblacion.as_ref().map_or((0, 0), |x| (clase(&x.pesants), clase(&x.artesanos)));
                 let mut edificios: BTreeMap<String, u32> = BTreeMap::new();
                 p.edificios.iter().for_each(|e| *edificios.entry(e.tipo.clone()).or_default() += 1);
-                plazas.push(json!({"id": p.id, "faccion": p.faccion_id, "nivel": p.nivel_actual, "pesants": pe, "artesanos": ar, "residentes": p.casas_compradas.len(), "edificios": edificios}));
+                plazas.push(json!({"id": p.id, "faccion": p.faccion_id, "pos": p.posicion.as_ref().map(|x| (x.x, x.y)), "nivel": p.nivel_actual, "pesants": pe, "artesanos": ar, "residentes": p.casas_compradas.len(), "edificios": edificios, "estano": p.almacen.get("estano").map_or(0, |e| clase(&e.cantidad)), "bronce": p.almacen.get("lingoteBronce").map_or(0, |e| clase(&e.cantidad))}));
             }
             Cuerpo::Tecnologias(t) => {
                 tecnologias.insert(t.faccion_id.clone(), t.adoptadas.len());
             }
+            Cuerpo::Pueblo(x) if x.tipo_extractor == "minaEstano" => minas_estano.push(x.asentamiento_madre_id.clone()),
             Cuerpo::Relacion(r) if r.estado == contrato::v1::EstadoRelacion::RelacionActiva as i32 => relaciones.push(json!({"tipo": r.tipo, "a": r.faccion_a_id, "b": r.faccion_b_id})),
             _ => {}
         }
     }
     let tropas: BTreeMap<_, _> = tropas.into_iter().map(|(t, (n, s))| (t, json!({"escuadras": n, "soldados": s}))).collect();
-    json!({ "tropas": tropas, "personalidades": personalidades, "reputacion": reputacion, "recintos": recintos, "tecnologias_adoptadas": tecnologias, "residentes": residentes, "plazas": plazas, "relaciones": relaciones })
+    json!({ "tropas": tropas, "personalidades": personalidades, "reputacion": reputacion, "recintos": recintos, "tecnologias_adoptadas": tecnologias, "residentes": residentes, "plazas": plazas, "relaciones": relaciones, "minas_estano": minas_estano })
 }
 
 #[tokio::main]

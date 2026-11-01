@@ -11,8 +11,8 @@ pub const PESO_TRUEQUE_INCUMPLIDO: f64 = -10.0;
 pub const PESO_TRUEQUE_CUMPLIDO: f64 = 5.0;
 pub const PESO_ENEMIGO_COMUN: f64 = 10.0;
 
-/// El roce de tener plazas vecinas, por hora de mundo: con el olvido de 7 días se estabiliza cerca de −30.
-pub const ROCE_FRONTERA_POR_HORA: f64 = -0.125;
+/// El roce de tener plazas vecinas, por hora de mundo: con el olvido de 7 días se estabiliza cerca de −48.
+pub const ROCE_FRONTERA_POR_HORA: f64 = -0.2;
 /// Hasta dónde dos plazas se disputan la comarca, en milésimas.
 pub const DISTANCIA_FRONTERA: i64 = 80_000;
 /// Lo que puede pesar como mucho una clase de apunte.
@@ -57,6 +57,23 @@ pub const MARGEN_PARA_FUNDAR: f64 = 1.2;
 pub const FUNDAR_MAS_ALLA: i64 = 15_000;
 pub const SITIOS_A_COMPARAR: u32 = 6;
 pub const RADIO_ACOSO: i64 = 7_000;
+
+/// Cuánto espera un bot para volver a saquear un mismo pueblo.
+pub const ENTRE_SAQUEOS_MS: i64 = 24 * 3_600_000;
+
+/// Cuánto espera una Facción para lanzar otra Caravana de Fundación desde una plaza: una perdida no se repone al momento.
+pub const ENTRE_CARAVANAS_DE_FUNDACION_MS: i64 = 12 * 3_600_000;
+
+/// El estaño: desde qué nivel de plaza lo busca la Facción, cuánto pide por trueque (en milésimas), cada cuánto lo pide y cuánto enfría cada día una disputa por él.
+pub const ESTANO_NIVEL_PLAZA: u32 = 2;
+pub const ESTANO_POR_TRUEQUE: i64 = 200_000;
+pub const ENTRE_PETICIONES_ESTANO_MS: i64 = 24 * 3_600_000;
+pub const PESO_DISPUTA_ESTANO: f64 = -30.0;
+/// Cómo se llega a un yacimiento lejano: hasta aquí se funda a su lado; más lejos, se avanza de plaza en plaza con este paso. En milésimas.
+pub const ESTANO_A_MANO: i64 = 70_000;
+pub const ESTANO_PASO: i64 = 50_000;
+/// Hasta dónde se considera de una plaza lo que tiene alrededor, en milésimas: la zona máxima de nivel 3.
+pub const ZONA_DE_UNA_PLAZA: i64 = 20_000;
 
 /// Cuánto vive un objetivo de varios días antes de replantearse.
 pub const OBJETIVO_MS: i64 = 14 * 86_400_000;

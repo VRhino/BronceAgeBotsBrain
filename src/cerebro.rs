@@ -372,6 +372,12 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
     };
     let Some(p) = aqui else { return Ok(()) };
     let mira = d.anillo.1 + MARGEN_VISTA;
+    // El mapa trae todos los yacimientos, pero la Facción solo cuenta los que han pasado a la vista de sus bots.
+    let mapa = mapa::de(ctx.puerto).await?;
+    let vistos: Vec<(String, (i64, i64))> = mapa.nodos.iter().filter(|(_, tipo, q)| tipo == "estano" && distancia(q, &p) <= mira).map(|(id, _, q)| (id.clone(), (q.x, q.y))).collect();
+    if !vistos.is_empty() {
+        ctx.con_pizarra(|pz| pz.libro.estano_visto.extend(vistos));
+    }
     let r = pb::Rectangulo { min: Some(Punto { x: p.x - mira, y: p.y - mira }), max: Some(Punto { x: p.x + mira, y: p.y + mira }) };
     match ctx.puerto.mirar(r).await {
         Err(Fallo::Vista(_)) => return Ok(()), // sin derecho a ver: piensa con lo que tiene
@@ -838,6 +844,12 @@ async fn sitio_seguro<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, p
         }
     }
     Ok(mejor.map(|(_, s)| s))
+}
+
+/// ¿Puede `poder` con el peor campamento que conoce a lo largo del camino de `a` a `b`?
+pub(crate) fn camino_seguro<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, poder: u32, a: &Punto, b: &Punto) -> bool {
+    let peor = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, _)| cerca_del_camino(q, a, b, balance::RADIO_ACOSO)).map(|(_, x, _)| *x).max().unwrap_or(0));
+    poder as f64 >= peor as f64 * balance::MARGEN_PARA_FUNDAR
 }
 
 /// ¿Está `q` a menos de `radio` del tramo de `a` a `b`?

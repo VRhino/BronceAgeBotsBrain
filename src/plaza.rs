@@ -483,13 +483,13 @@ async fn marcar_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
             _ => None,
         })
         .collect();
-    // Los yacimientos salen del mapa público (la vista no los trae todos): el más cercano libre dentro de la zona; el servidor dice si hay ruta y tecnología. Primero la cantera,
-    // que no se construye en la plaza y su piedra mantiene el nivel 2; luego el estaño.
+    // Los yacimientos salen del mapa público (la vista no los trae todos): el más cercano libre dentro de la zona; el servidor dice si hay ruta y tecnología. Primero el estaño,
+    // al que se funda a propósito con un solo sitio libre a nivel 1; luego la cantera, que no se construye en la plaza y su piedra mantiene el nivel 2.
     let mapa = crate::mapa::de(ctx.puerto).await?;
     let con_cantera = mapa.nodos.iter().any(|(id, tipo, _)| tipo == "piedra" && tomados.iter().any(|(n, madre)| n == id && *madre == plaza.id));
     let turno = |tipo: &str| match tipo {
-        "piedra" if !con_cantera => 0,
-        "estano" => 1,
+        "estano" => 0,
+        "piedra" if !con_cantera => 1,
         _ => 2,
     };
     let nodo = mapa
@@ -669,8 +669,12 @@ const ESPERA_CAMPANA_MS: i64 = 10 * 60_000;
 
 /// Lo que hace fuera quien salió de su plaza; si se pierde (reinicio), vuelve a casa.
 pub(crate) enum Salida {
-    /// Va a por el campamento de bandidos de su plaza.
+    /// Va a por un campamento de bandidos cerca de su plaza.
     Cazar { bandidos: String },
+    /// Espera en la puerta a los compañeros para ir a por un campamento que no puede solo.
+    CazarEnGrupo { bandidos: String },
+    /// El buscador de su Facción recorre en espiral los alrededores hasta ver estaño a su alcance; va por el tramo `paso` y salió con rumbo `rumbo`, en grados.
+    BuscarEstano { paso: u32, rumbo: u32 },
     /// El explorador de su Facción va a inspeccionar una plaza ajena.
     Explorar { plaza: String },
     /// El explorador, sin plaza ajena conocida, recorre el mapa a buscarlas; va por el paso `paso`.
@@ -700,9 +704,10 @@ impl Salida {
     pub(crate) fn volcar(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
-            Self::Cazar { bandidos } => json!({ "tipo": "cazar", "campamentoId": bandidos }),
+            Self::Cazar { bandidos } | Self::CazarEnGrupo { bandidos } => json!({ "tipo": "cazar", "campamentoId": bandidos }),
             Self::Explorar { plaza } => json!({ "tipo": "explorar", "plazaId": plaza }),
             Self::Buscar { paso } => json!({ "tipo": format!("Buscar plazas ajenas (tramo {paso})") }),
+            Self::BuscarEstano { paso, .. } => json!({ "tipo": format!("Buscar estaño (tramo {paso})") }),
             Self::Campana { plaza, lidera, .. } => json!({ "tipo": "campana", "plazaId": plaza, "lidera": lidera }),
             Self::Fundar { sitio, intentos } => json!({ "tipo": format!("Fundar en ({}, {}), {intentos} sitios descartados", sitio.x / 1000, sitio.y / 1000) }),
             Self::Entregar { obra } => json!({ "tipo": format!("Llevar materiales a {obra}") }),
@@ -836,6 +841,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         || guarnecer_pueblo(ctx, plaza).await?
         || escoltar(ctx, plaza).await?
         || cazar_a_la_vista(ctx, d, plaza).await?
+        || buscar_estano(ctx, plaza).await?
     {
         return Ok(());
     }
@@ -899,11 +905,13 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         }
         None => None,
     };
-    // Como desde el campamento: sin fuerza para lo que hay en el camino no sale, y el estaño espera si el paso no es seguro.
-    let poder = escuadras.iter().map(|e| d.poder_de(e)).sum::<u32>();
-    let sitio = match sitio.filter(|s| crate::cerebro::camino_seguro(ctx, poder, &centro, s)) {
-        Some(s) => s,
-        None => {
+    // Como desde el campamento: sin fuerza para lo que hay en el camino no sale, y el estaño a su alcance espera si el paso no es seguro.
+    let poder = escuadras.iter().map(|e| d.poder_de(e)).sum::<u32>() + d.poder_por_heroe;
+    let al_alcance = hacia_el_estano.as_ref().is_some_and(|n| distancia(&centro, n) <= b::ESTANO_ALCANCE);
+    let sitio = match sitio {
+        Some(s) if crate::cerebro::camino_seguro(ctx, poder, &centro, &s) => s,
+        Some(_) if al_alcance => return Ok(false),
+        _ => {
             let Some(s) = crate::cerebro::sitio_para_fundar(ctx, d, &centro, ANILLO_PLAZA).await? else { return Ok(false) };
             if !crate::cerebro::camino_seguro(ctx, poder, &centro, &s) {
                 return Ok(false);
@@ -1200,19 +1208,31 @@ async fn saquear<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     Ok(true)
 }
 
-/// Caza el campamento de bandidos de su plaza, si lo ve, nadie va ya y su tropa libre puede con él.
+/// Caza el campamento de bandidos de su plaza o el más débil de su alrededor, si lo ve, nadie va ya y puede con él: solo o, si no, con los compañeros que están en casa, que se le
+/// unen en la puerta como en una campaña.
 async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
-    let yo = ctx.yo.to_string();
-    let bandidos = entidades(ctx.puerto.observar()).find_map(|c| match c {
-        Cuerpo::CampamentoBandidos(b) if b.asentamiento_id.as_deref() == Some(plaza.id.as_str()) => Some(b.clone()),
-        _ => None,
-    });
+    let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
+    if vetado(ctx, &format!("caza:{}", plaza.id)) {
+        return Ok(false);
+    }
+    let casa = plaza.posicion.clone().unwrap_or_default();
+    let cerca: Vec<_> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::CampamentoBandidos(b) if b.asentamiento_id.as_deref() == Some(plaza.id.as_str()) || b.posicion.as_ref().is_some_and(|p| distancia(p, &casa) <= b::RADIO_DE_CAZA) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    let bandidos = cerca.into_iter().filter(|b| !vetado(ctx, &format!("bandido:{}", b.id)) && ctx.con_pizarra(|p| p.encargos.get(&format!("bandido:{}", b.id)).is_none_or(|h| *h == yo))).min_by_key(|b| (b.poder, b.id.clone()));
     let Some(b) = bandidos else { return Ok(false) };
     let clave = format!("bandido:{}", b.id);
-    let libre = ctx.con_pizarra(|p| p.encargos.get(&clave).is_none_or(|h| *h == yo));
     let escuadras = libres(ctx);
     let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum();
-    if !libre || poder <= b.poder || vetado(ctx, &clave) {
+    let solo = poder > b.poder;
+    // Como en una campaña: supone que los compañeros traen lo mismo que él.
+    let grupo = plaza.presentes_ids.len().clamp(1, 4) as u32;
+    let en_grupo = ((poder + d.poder_por_heroe) * grupo) as f64 > b.poder as f64 * b::MARGEN_PARA_FUNDAR;
+    let ocupada = ctx.con_pizarra(|p| p.campanas.get(&plaza.id).is_some_and(|(_, _, _, hasta)| *hasta > t));
+    if escuadras.is_empty() || !(solo || en_grupo && !ocupada) {
         return Ok(false);
     }
     let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
@@ -1220,7 +1240,7 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         heroe_id: yo.clone(),
         escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(),
         objetivo: None,
-        politica_de_union: None,
+        politica_de_union: (!solo).then(|| "aceptar".into()),
         carga: None,
         caravana_fundacion_id: None,
     });
@@ -1228,11 +1248,21 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     if !aceptada(&ctx.intentar(&format!("cazar:{}", b.id), o, ESPERA_TRAS_RECHAZO_MS).await?) {
         return Ok(false);
     }
+    vetar(ctx, &format!("caza:{}", plaza.id), b::ENTRE_CAZAS_MS);
     repostar(ctx, Some(plaza.id.clone())).await?;
     // Sin víveres para ir y volver, no sale: vuelve a entrar y el bandido queda vetado un día para la Facción.
     if !b.posicion.as_ref().is_none_or(|p| le_llega(ctx, d, p)) {
         vetar(ctx, &clave, 24 * 3_600_000);
         ctx.puerto.actuar(O::Guarnecer(pb::OrdenGuarnecer { asentamiento_id: plaza.id.clone(), heroe_id: yo })).await?;
+        return Ok(true);
+    }
+    if !solo {
+        if let Some(col) = columna(ctx.puerto.observar(), &yo) {
+            let (origen, id, lider) = (plaza.id.clone(), b.id.clone(), yo.clone());
+            ctx.con_pizarra(|p| p.campanas.insert(origen, (col.id, id, lider, t + ESPERA_CAMPANA_MS)));
+        }
+        ctx.con_pizarra(|p| p.encargos.insert(clave, yo));
+        ctx.memoria.salida = Some(Salida::CazarEnGrupo { bandidos: b.id });
         return Ok(true);
     }
     let destino = b.posicion.clone().map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
@@ -1259,9 +1289,7 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     let objetivo = siguiente_a_explorar(ctx, &f, &casa);
     // Sin plaza ajena conocida, una batida al día para encontrarlas (la memoria de la Facción guarda lo que ve).
     let t = ctx.ahora_ms;
-    // Sin estaño a la vista cuando ya lo necesita, sale el doble.
-    let busca_estano = plaza.nivel_actual >= b::ESTANO_NIVEL_PLAZA && ctx.con_pizarra(|p| p.libro.estano_visto.is_empty());
-    let entre = Personalidad::de(&f).entre_batidas() / if busca_estano { 2 } else { 1 };
+    let entre = Personalidad::de(&f).entre_batidas();
     let toca_batida = ctx.con_pizarra(|p| p.batida_en.is_none_or(|en| t - en > entre));
     if objetivo.is_none() && !toca_batida {
         return Ok(false);
@@ -1284,6 +1312,48 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
         }
     }
     Ok(true)
+}
+
+fn estano_a_su_alcance<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, casa: &Punto) -> bool {
+    ctx.con_pizarra(|p| p.libro.estano_visto.values().any(|&(x, y)| distancia(&Punto { x, y }, casa) <= b::ESTANO_ALCANCE))
+}
+
+/// Un buscador de estaño por Facción, desde su primera plaza: sale sin tropa mientras no sepa de estaño a su alcance. Lo que ve queda en el libro de su Facción.
+async fn buscar_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+    let f = plaza.faccion_id.clone();
+    let ciudadanos = entidades(ctx.puerto.observar()).find_map(|c| match c {
+        Cuerpo::Faccion(x) if x.id == f => Some(x.ciudadanos_ids.len()),
+        _ => None,
+    });
+    let casa = plaza.posicion.clone().unwrap_or_default();
+    if ciudadanos.unwrap_or(0) < 2 || vetado(ctx, "buscador") || estano_a_su_alcance(ctx, &casa) {
+        return Ok(false);
+    }
+    let yo = ctx.yo.to_string();
+    let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo, escuadron_ids: vec![], carga: None });
+    if !aceptada(&ctx.intentar("salir:buscador", salida, ESPERA_TRAS_RECHAZO_MS).await?) {
+        return Ok(false);
+    }
+    vetar(ctx, "buscador", b::ENTRE_BUSQUEDAS_MS);
+    let rumbo = (ctx.azar.real() * 360.0) as u32;
+    tramo_de_busqueda(ctx, &casa, 0, rumbo).await?;
+    Ok(true)
+}
+
+/// El siguiente tramo de la espiral alrededor de `casa`; si no hay camino (agua), prueba más adelante en la espiral.
+async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &Punto, desde: u32, rumbo: u32) -> Result<(), Fallo> {
+    let yo = ctx.yo.to_string();
+    for paso in desde..b::TRAMOS_BUSCANDO_ESTANO {
+        let radio = (b::BUSQUEDA_RADIO_INICIAL + paso as i64 * b::BUSQUEDA_RADIO_POR_TRAMO) as f64;
+        let angulo = ((rumbo + paso * b::BUSQUEDA_GIRO) as f64).to_radians();
+        let p = Punto { x: casa.x + (radio * angulo.cos()) as i64, y: casa.y + (radio * angulo.sin()) as i64 };
+        let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
+        if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
+            ctx.memoria.salida = Some(Salida::BuscarEstano { paso: paso + 1, rumbo });
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// El siguiente tramo de la batida: un punto lejano al que se pueda llegar (uno en el agua o sin camino se rechaza y prueba otro).
@@ -1532,6 +1602,29 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
             }
             soltar(ctx, format!("bandido:{bandidos}"));
             Ok(false)
+        }
+        Salida::BuscarEstano { paso, rumbo } => {
+            if !parada {
+                ctx.memoria.salida = Some(Salida::BuscarEstano { paso, rumbo });
+                return Ok(true);
+            }
+            let Some(hogar) = plaza_de(ctx, casa).filter(|p| !estano_a_su_alcance(ctx, p)) else { return Ok(false) };
+            vetar(ctx, "buscador", b::ENTRE_BUSQUEDAS_MS);
+            tramo_de_busqueda(ctx, &hogar, paso, rumbo).await?;
+            Ok(ctx.memoria.salida.is_some())
+        }
+        Salida::CazarEnGrupo { bandidos } => {
+            let (t, casa_id) = (ctx.ahora_ms, casa.to_string());
+            if ctx.con_pizarra(|p| p.campanas.get(&casa_id).is_some_and(|(_, _, _, hasta)| *hasta > t)) {
+                ctx.memoria.salida = Some(Salida::CazarEnGrupo { bandidos });
+                return Ok(true);
+            }
+            ctx.con_pizarra(|p| p.campanas.remove(&casa_id));
+            repostar(ctx, Some(casa_id)).await?;
+            let destino = ctx.con_pizarra(|p| p.bandidos.get(&bandidos).map(|b| b.0.clone())).map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
+            ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino })).await?;
+            ctx.memoria.salida = Some(Salida::Cazar { bandidos });
+            Ok(true)
         }
         Salida::Buscar { paso } => {
             if !parada {

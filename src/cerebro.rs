@@ -77,7 +77,7 @@ enum Plan {
 /// Lo que se cuentan los bots de una Facción: los bandidos que vieron (los campamentos de bandidos no tienen memoria en la vista) y quién explora qué anillo.
 #[derive(Default)]
 pub struct Pizarra {
-    bandidos: BTreeMap<String, (Punto, u32, i64)>,
+    pub(crate) bandidos: BTreeMap<String, (Punto, u32, i64)>,
     explorador: BTreeMap<String, String>,
     /// Quién lleva qué, para no ir dos al mismo sitio (`bandido:<id>`, `explorador`).
     pub(crate) encargos: BTreeMap<String, String>,
@@ -404,7 +404,7 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
         })
         .collect();
     ctx.con_pizarra(|pz| {
-        pz.bandidos.retain(|_, (_, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS);
+        pz.bandidos.retain(|_, (_, _, visto)| t - *visto <= balance::RECUERDO_BANDIDO_MS);
         pz.bandidos.extend(vistos);
         for (id, informe) in informes {
             if pz.defensas.get(&id).is_none_or(|(_, _, en)| *en < informe.2) {
@@ -565,7 +565,8 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         // Solo sale si el grupo puede con lo que hay en el anillo; si no, sigue cazando para que haya menos bandidos y más gente lista.
         let fuerza = ctx.con_pizarra(|p| {
             let juntos = poder + p.listos.iter().filter(|(h, (k, _, hasta))| k == casa && *hasta > t && **h != yo).map(|(_, (_, x, _))| *x).sum::<u32>();
-            let peor = p.bandidos.values().filter(|(pos, _, _)| distancia(pos, &puerta) <= d.anillo.1).map(|(_, x, _)| *x).max().unwrap_or(0);
+            // Quien sale del campamento juzga por lo que ve ahora; la memoria larga es para los caminos.
+            let peor = p.bandidos.values().filter(|(pos, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS && distancia(pos, &puerta) <= d.anillo.1).map(|(_, x, _)| *x).max().unwrap_or(0);
             juntos as f64 >= peor as f64 * balance::MARGEN_PARA_FUNDAR
         });
         if fuerza && poder > 0 {
@@ -598,7 +599,7 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     let presa = ctx.con_pizarra(|p| {
         p.bandidos
             .iter()
-            .filter(|(_, (pos, poder_b, _))| *poder_b < juntos && distancia(pos, &puerta) <= d.anillo.1)
+            .filter(|(_, (pos, poder_b, visto))| t - *visto <= VIGENCIA_BANDIDO_MS && *poder_b < juntos && distancia(pos, &puerta) <= d.anillo.1)
             .min_by_key(|(id, (pos, _, _))| (distancia(pos, &puerta), (*id).clone()))
             .map(|(id, (pos, poder_b, _))| (id.clone(), pos.clone(), *poder_b))
     });
@@ -848,7 +849,7 @@ async fn sitio_seguro<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, p
 
 /// ¿Puede `poder` con el peor campamento que conoce a lo largo del camino de `a` a `b`?
 pub(crate) fn camino_seguro<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, poder: u32, a: &Punto, b: &Punto) -> bool {
-    let peor = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, _)| cerca_del_camino(q, a, b, balance::RADIO_ACOSO)).map(|(_, x, _)| *x).max().unwrap_or(0));
+    let peor = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, _)| cerca_del_camino(q, a, b, balance::ANCHO_DEL_CAMINO)).map(|(_, x, _)| *x).max().unwrap_or(0));
     poder as f64 >= peor as f64 * balance::MARGEN_PARA_FUNDAR
 }
 

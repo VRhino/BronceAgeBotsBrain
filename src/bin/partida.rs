@@ -148,10 +148,14 @@ async fn main() -> Result<(), String> {
     let inicio = admin.mundo_ms();
     let mut filas = vec![foto(&admin, 0)];
     let mut hechos: BTreeMap<String, u64> = BTreeMap::new();
+    let mut acosos = Vec::new();
     for dia in 1..=dias {
         while admin.mundo_ms() < inicio + dia as i64 * 86_400_000 {
             admin.atender(Duration::from_secs(1)).await.map_err(|f| format!("{f:?}"))?;
             for (_, h) in admin.hechos() {
+                if matches!(h.codigo.as_str(), "bandidos.caravana_interceptada" | "bandidos.caravana_escapa" | "fundacion.caravana_perdida") {
+                    acosos.push(json!({"codigo": h.codigo, "en": h.en_ms, "plaza": h.asentamiento_id, "datos": format!("{:?}", h.payload)}));
+                }
                 *hechos.entry(h.codigo).or_default() += 1;
             }
         }
@@ -166,7 +170,7 @@ async fn main() -> Result<(), String> {
 
     // El informe.
     let ordenes: Vec<_> = puerto::ordenes_dadas().into_iter().filter(|((_, como), _)| !como.is_empty()).map(|((que, como), n)| json!({"orden": que, "resultado": como, "veces": n})).collect();
-    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido });
+    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido, "acosos": acosos });
     let base = salida.join(format!("partida-{semilla}"));
     std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&informe).unwrap()).map_err(|e| e.to_string())?;
     let mut md = format!("# Partida con bots (semilla {semilla}, {dias} días a ×{factor})\n\n| Día | Facciones | Plazas | Niveles | Héroes (con plaza) | Escuadras (soldados) | Batallas en curso | Caravanas |\n|---|---|---|---|---|---|---|---|\n");

@@ -57,6 +57,14 @@ pub const MARGEN_PARA_FUNDAR: f64 = 1.2;
 pub const FUNDAR_MAS_ALLA: i64 = 15_000;
 pub const SITIOS_A_COMPARAR: u32 = 6;
 pub const RADIO_ACOSO: i64 = 7_000;
+/// Cuánto recuerda una Facción dónde hay un campamento de bandidos: no se mueven, y el camino de una caravana se juzga con lo que recuerda.
+pub const RECUERDO_BANDIDO_MS: i64 = 7 * 24 * 3_600_000;
+/// A cuánto de la línea recta se mira si hay bandidos antes de lanzar una caravana: el camino real no va recto.
+pub const ANCHO_DEL_CAMINO: i64 = 20_000;
+/// Hasta dónde caza una plaza los campamentos de su alrededor, en milésimas: los que le cortan las caravanas.
+pub const RADIO_DE_CAZA: i64 = 30_000;
+/// Una plaza sale de caza como mucho cada tanto: los campamentos reaparecen, y sus héroes tienen más que hacer.
+pub const ENTRE_CAZAS_MS: i64 = 12 * 3_600_000;
 
 /// Cuánto espera un bot para volver a saquear un mismo pueblo.
 pub const ENTRE_SAQUEOS_MS: i64 = 24 * 3_600_000;
@@ -72,6 +80,15 @@ pub const PESO_DISPUTA_ESTANO: f64 = -30.0;
 /// Cómo se llega a un yacimiento lejano: hasta aquí se funda a su lado; más lejos, se avanza de plaza en plaza con este paso. En milésimas.
 pub const ESTANO_A_MANO: i64 = 70_000;
 pub const ESTANO_PASO: i64 = 50_000;
+/// Hasta qué distancia de casa se va a por el estaño fundando: si el camino no es seguro, espera antes que gastar el cupo de plazas en otra parte. Más lejos no llegaría con ese cupo.
+pub const ESTANO_ALCANCE: i64 = 200_000;
+/// El buscador de estaño de cada Facción: sale sin tropa en espiral desde su plaza, cuántos tramos hace, a qué distancia va el primero y cuánto se aleja en cada uno.
+pub const TRAMOS_BUSCANDO_ESTANO: u32 = 14;
+pub const BUSQUEDA_RADIO_INICIAL: i64 = 40_000;
+pub const BUSQUEDA_RADIO_POR_TRAMO: i64 = 20_000;
+/// Cuánto gira en cada tramo, en grados, y cuánto tarda otro en relevarlo si se pierde o vuelve sin nada.
+pub const BUSQUEDA_GIRO: u32 = 60;
+pub const ENTRE_BUSQUEDAS_MS: i64 = 3 * 24 * 3_600_000;
 /// Hasta dónde se considera de una plaza lo que tiene alrededor, en milésimas: la zona máxima de nivel 3.
 pub const ZONA_DE_UNA_PLAZA: i64 = 20_000;
 

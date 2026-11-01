@@ -8,8 +8,9 @@ use std::{
 };
 
 use bronce_age_bots_brain::{
-    acceso, cerebro,
-    llegadas::{plan_de_llegadas, Perfil, TipoPerfil},
+    acceso,
+    llegadas::{Llegada, Perfil},
+    mercenario,
     runner::{Config, Registro},
     Cerebro, Contexto, Credenciales, Fallo, Proceso, Puerto,
 };
@@ -33,11 +34,14 @@ type Vistos = Arc<Mutex<BTreeMap<String, Visto>>>;
 struct Mira(Vistos);
 
 impl Cerebro for Mira {
-    type Memoria = cerebro::Memoria;
-    type Pizarra = cerebro::Pizarra;
+    type Memoria = mercenario::Memoria;
+    type Pizarra = ();
+    fn plan(semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
+        mercenario::plan_de_llegadas(semilla, total, dias)
+    }
     async fn pensar(&self, ctx: &mut Contexto<'_, Self>) -> Result<(), Fallo> {
         let hechos: Vec<String> = ctx.hechos.iter().filter(|h| h.codigo.starts_with("mercenarios.")).map(|h| h.codigo.clone()).collect();
-        let r = cerebro::pensar(ctx).await;
+        let r = mercenario::pensar(ctx).await;
         let clave = format!("HEROE:{}", ctx.yo);
         let h = ctx.puerto.observar().ambitos.get(&clave).and_then(|a| {
             a.entidades.values().find_map(|c| match c {
@@ -77,10 +81,8 @@ async fn se_ofrece_cumple_y_vuelve_a_ofrecerse() {
         eprintln!("sin binario del servidor o sin artefacto de mundo: se omite");
         return;
     };
-    let dias = 6.0 / 86_400.0;
-    let semilla = (0..1000).find(|&s| plan_de_llegadas(s, 6, dias).iter().any(|l| l.perfil == TipoPerfil::Mercenario)).expect("una semilla con un mercenario");
     let ruta = datos.path().join("registro.json");
-    let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 6, dias_llegada: dias, semilla, cada_ms: 1_000, siempre: true };
+    let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 1, dias_llegada: 1.0 / 86_400.0, semilla: 1, cada_ms: 1_000, siempre: true };
     let vistos: Vistos = Default::default();
     let p = Proceso::arrancar(cfg, Mira(vistos.clone())).await.expect("arrancar");
 

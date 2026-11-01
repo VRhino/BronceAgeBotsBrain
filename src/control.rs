@@ -19,15 +19,40 @@ use tokio_tungstenite::tungstenite::{
 
 use crate::{
     cerebro::Bot,
-    llegadas::{self, TipoPerfil},
+    llegadas::{Llegada, TipoPerfil},
+    mercenario::Mercenario,
     puerto,
-    runner::{Config, Control, Modo},
+    runner::{Cerebro, Config, Control, Modo},
     Fallo, Proceso,
 };
+
+/// Qué bots lleva este servicio. Cada población es un proceso aparte, con su puerto, su registro y su plan de llegadas: unos se arrancan y se paran sin tocar a los otros.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Poblacion {
+    Libres,
+    Mercenarios,
+}
+
+impl Poblacion {
+    fn prefijo(self) -> &'static str {
+        match self {
+            Self::Libres => "bots",
+            Self::Mercenarios => "mercs",
+        }
+    }
+
+    fn plan(self, semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
+        match self {
+            Self::Libres => Bot::plan(semilla, total, dias),
+            Self::Mercenarios => Mercenario::plan(semilla, total, dias),
+        }
+    }
+}
 
 /// Lo que el servicio sabe de su entorno.
 pub struct Ajustes {
     pub token: String,
+    pub poblacion: Poblacion,
     /// `CODIGO_REGISTRO_BOTS` del entorno; si está, el panel no lo manda.
     pub codigo_bots: String,
     /// Dónde guarda los registros de cada partida.
@@ -213,7 +238,7 @@ impl Servicio {
 
     /// Lo que dice que el servicio estaba en marcha: apagar el proceso no cuenta como parar (12_NPC §14).
     fn ruta_en_marcha(&self) -> PathBuf {
-        self.ajustes.registros.join("servicio-bots.json")
+        self.ajustes.registros.join(format!("servicio-{}.json", self.ajustes.poblacion.prefijo()))
     }
 
     /// Si se apagó con los bots en marcha, los retoma con su registro.
@@ -225,7 +250,7 @@ impl Servicio {
                 let mut i = self.interno.lock().await;
                 self.clone().lanzar(&mut i, c, true);
             }
-            Err(e) => self.registrar("error", format!("servicio-bots.json: {e}")),
+            Err(e) => self.registrar("error", format!("{}: {e}", self.ruta_en_marcha().display())),
         }
     }
 
@@ -248,9 +273,14 @@ impl Servicio {
                     dias_llegada: c.dias_llegada,
                     semilla: c.semilla,
                     cada_ms: yo.ajustes.cada_ms,
-                    siempre: c.horario == "siempre",
+                    // Quien paga a un mercenario espera respuesta a cualquier hora.
+                    siempre: c.horario == "siempre" || yo.ajustes.poblacion == Poblacion::Mercenarios,
                 };
-                match Proceso::arrancar_con(cfg, Bot, control.clone()).await {
+                let r = match yo.ajustes.poblacion {
+                    Poblacion::Libres => Proceso::arrancar_con(cfg, Bot, control.clone()).await,
+                    Poblacion::Mercenarios => Proceso::arrancar_con(cfg, Mercenario, control.clone()).await,
+                };
+                match r {
                     Err(Fallo::Red(_)) if esperar => {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         // Lo pararon desde el panel mientras esperaba.
@@ -267,7 +297,7 @@ impl Servicio {
                     let conf = i.config.as_mut().unwrap();
                     (conf.total, conf.dias_llegada, conf.semilla) = (p.plan.total, p.plan.dias_llegada, p.plan.semilla);
                     if let Err(e) = serde_json::to_string(conf).map_err(|e| e.to_string()).and_then(|t| std::fs::write(yo.ruta_en_marcha(), t).map_err(|e| e.to_string())) {
-                        eprintln!("bots: servicio-bots.json: {e}");
+                        eprintln!("bots: {}: {e}", yo.ruta_en_marcha().display());
                     }
                     (i.fase, i.iniciado_en, i.proceso) = ("corriendo", Some(ahora()), Some(p));
                     drop(i);
@@ -284,7 +314,7 @@ impl Servicio {
 
     fn ruta_registro(&self, partida: &str) -> PathBuf {
         let limpia: String = partida.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        self.ajustes.registros.join(format!("bots-{limpia}.json"))
+        self.ajustes.registros.join(format!("{}-{limpia}.json", self.ajustes.poblacion.prefijo()))
     }
 
     async fn comando(self: Arc<Self>, v: &Value) -> Result<Value, String> {
@@ -348,11 +378,11 @@ impl Servicio {
             }
             "forzarLlegada" => {
                 en_marcha(&i)?;
-                let perfil = match v["perfil"].as_str() {
-                    Some("amigos") => TipoPerfil::Amigos,
-                    Some("solitario") => TipoPerfil::Solitario,
-                    Some("tardio") => TipoPerfil::Tardio,
-                    Some("mercenario") => TipoPerfil::Mercenario,
+                let perfil = match (self.ajustes.poblacion, v["perfil"].as_str()) {
+                    (Poblacion::Mercenarios, _) => TipoPerfil::Mercenario,
+                    (_, Some("amigos")) => TipoPerfil::Amigos,
+                    (_, Some("solitario")) => TipoPerfil::Solitario,
+                    (_, Some("tardio")) => TipoPerfil::Tardio,
                     _ => return Err("perfil: amigos, solitario o tardio".into()),
                 };
                 i.control.forzadas.lock().unwrap().push(perfil);
@@ -409,7 +439,9 @@ impl Servicio {
         let conectados = bots.iter().filter(|b| b["conectado"] == true).count();
         let (hechas, extras) = *i.control.llegadas.lock().unwrap();
         let plan: Vec<Value> = i.config.as_ref().map_or_else(Vec::new, |c| {
-            llegadas::plan_de_llegadas(c.semilla, c.total, c.dias_llegada)
+            self.ajustes
+                .poblacion
+                .plan(c.semilla, c.total, c.dias_llegada)
                 .iter()
                 .enumerate()
                 .map(|(n, l)| {
@@ -443,6 +475,7 @@ impl Servicio {
             // ponytail: las pizarras son de cada cerebro y no se serializan todavía.
             "pizarras": [],
             "codigoEnEntorno": !self.ajustes.codigo_bots.is_empty(),
+            "poblacion": self.ajustes.poblacion.prefijo(),
             "porDefecto": self.ajustes.por_defecto,
         })
     }

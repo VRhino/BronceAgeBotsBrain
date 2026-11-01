@@ -82,13 +82,18 @@ pub const ESTANO_A_MANO: i64 = 70_000;
 pub const ESTANO_PASO: i64 = 50_000;
 /// Hasta qué distancia de casa se va a por el estaño fundando: si el camino no es seguro, espera antes que gastar el cupo de plazas en otra parte. Más lejos no llegaría con ese cupo.
 pub const ESTANO_ALCANCE: i64 = 200_000;
-/// El buscador de estaño de cada Facción: sale sin tropa en espiral desde su plaza, cuántos tramos hace, a qué distancia va el primero y cuánto se aleja en cada uno.
-pub const TRAMOS_BUSCANDO_ESTANO: u32 = 14;
+/// Una búsqueda en espiral, la del buscador de estaño y la del mercenario que no ve a su objetivo: cuántos tramos hace, a qué distancia va el primero y cuánto se aleja en cada uno.
+pub const TRAMOS_DE_BUSQUEDA: u32 = 14;
 pub const BUSQUEDA_RADIO_INICIAL: i64 = 40_000;
 pub const BUSQUEDA_RADIO_POR_TRAMO: i64 = 20_000;
 /// Cuánto gira en cada tramo, en grados, y cuánto tarda otro en relevarlo si se pierde o vuelve sin nada.
 pub const BUSQUEDA_GIRO: u32 = 60;
 pub const ENTRE_BUSQUEDAS_MS: i64 = 3 * 24 * 3_600_000;
+
+/// La ronda del mercenario sin contrato: hasta dónde caza, en milésimas, cuánto más fuerte ha de ser que el campamento y cada cuánto sale.
+pub const RADIO_DE_RONDA: i64 = 25_000;
+pub const MARGEN_DE_RONDA: f64 = 1.2;
+pub const ENTRE_RONDAS_MS: i64 = 12 * 3_600_000;
 /// Hasta dónde se considera de una plaza lo que tiene alrededor, en milésimas: la zona máxima de nivel 3.
 pub const ZONA_DE_UNA_PLAZA: i64 = 20_000;
 

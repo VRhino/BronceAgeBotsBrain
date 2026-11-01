@@ -17,7 +17,7 @@ pub enum Perfil {
     Tardio,
     /// Llega porque un bot de `faccion` fundó una plaza (§16: cada fundación de un bot trae 5 héroes nuevos) y pide entrar en ella.
     Refuerzo { faccion: String },
-    /// No crea Facción ni funda: vive en el tablón de su campamento (`mercenario.rs`).
+    /// De la población de mercenarios (`mercenario.rs`), que tiene su propio plan de llegadas.
     Mercenario,
 }
 
@@ -43,7 +43,6 @@ pub const AMIGOS_POR_GRUPO: u32 = 5;
 /// Reparto por GRUPO (por bots: 56 % amigos, 6 % solitarios, 39 % tardíos). ponytail: placeholder hasta medir con batch, como en TypeScript.
 const REPARTO_AMIGOS: f64 = 0.2;
 const REPARTO_SOLITARIO: f64 = 0.1;
-const REPARTO_MERCENARIO: f64 = 0.15;
 
 /// `total` bots repartidos en `dias` días de mundo, por orden de llegada. Misma semilla, mismas llegadas.
 pub fn plan_de_llegadas(semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
@@ -54,7 +53,7 @@ pub fn plan_de_llegadas(semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
     let mut grupo = 0;
     while quedan > 0 {
         let r = azar.real();
-        let sorteo = if r < REPARTO_AMIGOS { TipoPerfil::Amigos } else if r < REPARTO_AMIGOS + REPARTO_SOLITARIO { TipoPerfil::Solitario } else if r < REPARTO_AMIGOS + REPARTO_SOLITARIO + REPARTO_MERCENARIO { TipoPerfil::Mercenario } else { TipoPerfil::Tardio };
+        let sorteo = if r < REPARTO_AMIGOS { TipoPerfil::Amigos } else if r < REPARTO_AMIGOS + REPARTO_SOLITARIO { TipoPerfil::Solitario } else { TipoPerfil::Tardio };
         // El primer grupo funda siempre, para que los tardíos tengan a quién pedir entrar; unos amigos que ya no caben, a tardíos.
         let perfil = match (grupo, sorteo.clone()) {
             (0, _) if quedan >= AMIGOS_POR_GRUPO => TipoPerfil::Amigos,

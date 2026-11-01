@@ -1,93 +1,291 @@
-//! El perfil mercenario (`Docs/Mechanics/Mercenarios_Por_Contrato.md` del motor, §14): no funda ni crea Facción. Se ofrece en el tablón de su campamento, reclama sus premios y, con
-//! contrato, cumple la orden vigente con los mismos comandos que un jugador. Sin orden, espera donde está. Las compañías con capitán y reponer la leva quedan para más adelante.
+//! El cerebro mercenario (`Docs/Mechanics/Mercenarios_Por_Contrato.md` del motor, §14), aparte del de los bots libres: comparte con ellos el puerto y los datos, no sus planes. No funda
+//! ni crea Facción. En cada vuelta deduce su etapa de lo que dice el servidor (contrato, orden, dónde está), así que un reinicio no le hace perder el hilo: poner orden en su
+//! campamento, ronda de caza mientras sigue ofrecido, y con contrato prepararse, trabajar, esperar y volver.
 
-use contrato::v1::{self as pb, objetivo_mercenario::Tipo as Objetivo, orden::Cuerpo as O, orden_atacar, ubicacion_heroe::Donde, Punto};
+use std::collections::BTreeMap;
+
+use contrato::{
+    almacen::Almacen,
+    v1::{self as pb, entidad::Cuerpo, objetivo_mercenario::Tipo as Objetivo, orden::Cuerpo as O, orden_atacar, orden_marchar_a, orden_perseguir, ubicacion_heroe::Donde, EstadoColumna, Punto, Resultado},
+};
+use serde_json::json;
 
 use crate::{
-    Fallo,
+    azar::Azar,
     balance as b,
-    cerebro::{campamento, columna, distancia, entidades, posicion, salir_con, volver, Tipos},
-    datos::Datos,
-    plaza::{defender, libres, marchar_a_punto},
-    runner::Contexto,
+    cerebro::{columna, distancia, entidades, posicion},
+    datos::{self, Datos},
+    llegadas::{Llegada, TipoPerfil},
+    runner::{Cerebro, Contexto},
+    Fallo,
 };
 
 /// Lo que espera para repetir una orden que no le aceptaron.
 const REINTENTO_MS: i64 = 3_600_000;
+/// Lo que mira alrededor de donde está, en milésimas.
+const VISTA: i64 = 45_000;
 
-/// Lo que piensa un mercenario. `h` es su héroe público: el contrato y la ficha solo vienen en su propio ámbito.
-pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: pb::Heroe) -> Result<(), Fallo> {
-    let clave = format!("HEROE:{}", ctx.yo);
-    let propio = ctx.puerto.observar().ambitos.get(&clave).and_then(|a| {
-        a.entidades.values().find_map(|c| match c {
-            pb::entidad::Cuerpo::Heroe(x) if x.id == ctx.yo => Some(x.clone()),
+/// Lo que recuerda de una vuelta a otra: solo lo que el servidor no le dice.
+#[derive(Default)]
+pub struct Memoria {
+    /// Dónde está su campamento: fuera de su vista no le llega.
+    base: Option<Punto>,
+    /// El tramo de la espiral por el que va buscando a su objetivo.
+    busqueda: u32,
+    /// El campamento de bandidos que ha salido a cazar sin contrato.
+    presa: Option<String>,
+    /// Los soldados que llegó a tener cada escuadra suya: con menos, la repone.
+    tropa: BTreeMap<String, u32>,
+    /// La etapa en que está, para el panel.
+    etapa: &'static str,
+}
+
+/// Los cerebros que piensan con esta memoria (el propio [`Mercenario`], o uno que lo envuelve para mirarlo).
+pub trait Tipos: Cerebro<Memoria = Memoria, Pizarra = ()> {}
+impl<C: Cerebro<Memoria = Memoria, Pizarra = ()>> Tipos for C {}
+
+pub struct Mercenario;
+
+impl Cerebro for Mercenario {
+    type Memoria = Memoria;
+    type Pizarra = ();
+
+    async fn pensar(&self, ctx: &mut Contexto<'_, Self>) -> Result<(), Fallo> {
+        pensar(ctx).await
+    }
+
+    fn volcar(m: &Memoria) -> serde_json::Value {
+        json!({ "tipo": m.etapa })
+    }
+
+    fn plan(semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
+        plan_de_llegadas(semilla, total, dias)
+    }
+
+    /// Un mercenario retirado no se queda en el tablón.
+    fn despedida() -> Option<O> {
+        Some(O::RetirarOferta(pb::OrdenRetirarOferta {}))
+    }
+}
+
+/// `total` mercenarios, uno a uno, repartidos en `dias` días de mundo. Misma semilla, mismas llegadas.
+pub fn plan_de_llegadas(semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
+    let mut azar = Azar::new(semilla ^ 0x3e7c);
+    let ms = (dias * 86_400_000.0).round().max(1.0);
+    let mut plan: Vec<Llegada> = (0..total).map(|grupo| Llegada { en_ms: (azar.real() * ms) as i64, grupo, perfil: TipoPerfil::Mercenario, cuantos: 1 }).collect();
+    plan.sort_by_key(|l| (l.en_ms, l.grupo));
+    plan
+}
+
+/// Su héroe entero: el contrato y la ficha solo vienen en su propio ámbito.
+fn heroe(a: &Almacen, yo: &str) -> Option<pb::Heroe> {
+    a.ambitos.get(&format!("HEROE:{yo}")).and_then(|x| {
+        x.entidades.values().find_map(|c| match c {
+            Cuerpo::Heroe(h) if h.id == yo => Some(h.clone()),
             _ => None,
         })
-    });
-    let h = propio.unwrap_or(h);
-    if let Some(p) = h.residencia_id.as_deref().and_then(|k| campamento(ctx.puerto.observar(), k)).and_then(|k| k.posicion) {
-        ctx.memoria.base = Some(p);
-    }
-    match h.contrato.as_ref() {
-        None => en_el_tablon(ctx, d, &h).await,
-        Some(c) => match c.orden.clone() {
-            None => Ok(()),
-            Some(o) => cumplir(ctx, d, &h, o).await,
-        },
-    }
+    })
 }
 
 fn donde(h: &pb::Heroe) -> Option<&Donde> {
     h.ubicacion.as_ref().and_then(|u| u.donde.as_ref())
 }
 
-/// Sin contrato: de vuelta en su campamento, reclama lo que le deben y se ofrece.
-async fn en_el_tablon<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe) -> Result<(), Fallo> {
-    let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("camp-")) else { return Ok(()) };
-    match donde(h) {
-        Some(Donde::CampamentoId(k)) if *k == casa => {
-            reclamar_premios(ctx, d, h).await?;
-            let ofrecido = campamento(ctx.puerto.observar(), &casa).is_some_and(|k| k.tablon.iter().any(|o| o.heroe_id == ctx.yo));
-            if !ofrecido {
-                ctx.intentar("ofrecerse", O::OfrecerseComoMercenario(pb::OrdenOfrecerseComoMercenario {}), REINTENTO_MS).await?;
+fn su_campamento(a: &Almacen, id: &str) -> Option<pb::CampamentoMercenarios> {
+    entidades(a).find_map(|c| match c {
+        Cuerpo::CampamentoMercenarios(k) if k.id == id => Some(k.clone()),
+        _ => None,
+    })
+}
+
+/// Su tropa: la suya, la que no está guarneciendo nada.
+fn tropa<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
+    entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0 && !e.en_guarnicion => Some(e.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ids(escuadras: Vec<pb::Escuadron>) -> Vec<String> {
+    escuadras.into_iter().map(|e| e.id).collect()
+}
+
+/// Lo que piensa un mercenario.
+pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> {
+    let Some(h) = heroe(ctx.puerto.observar(), ctx.yo) else { return Ok(()) };
+    let d = datos::de(ctx.puerto).await?;
+    if let Some(p) = h.residencia_id.as_deref().and_then(|k| su_campamento(ctx.puerto.observar(), k)).and_then(|k| k.posicion) {
+        ctx.memoria.base = Some(p);
+    }
+    mirar(ctx, &h).await?;
+    match h.contrato.as_ref() {
+        None => libre(ctx, &d, &h).await,
+        Some(c) => match c.orden.clone() {
+            None => {
+                ctx.memoria.etapa = "Esperar órdenes";
+                Ok(())
             }
-            Ok(())
-        }
-        Some(Donde::CampamentoId(_) | Donde::AsentamientoId(_)) => a_campo(ctx, h).await.map(|_| ()),
-        _ => {
-            let (Some(col), Some(puerta)) = (columna(ctx.puerto.observar(), ctx.yo), ctx.memoria.base.clone()) else { return Ok(()) };
-            let aqui = posicion(&col, ctx.ahora_ms);
-            let parada = col.estado == pb::EstadoColumna::ColumnaEstacionada as i32;
-            volver(ctx, d, &casa, &col, &puerta, &aqui, parada).await
-        }
+            Some(o) => trabajar(ctx, &d, &h, o).await,
+        },
     }
 }
 
-/// Un premio de rango por cada tropa que puede: la más fuerte de su licencia. El contrato no dice qué tropas entran, así que el servidor decide y lo rechazado no se repite en 6 h.
+/// Mira alrededor de donde está: lo enemigo solo le llega por sus ojos.
+async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let a = ctx.puerto.observar();
+    let aqui = match donde(h) {
+        Some(Donde::CampamentoId(k)) => su_campamento(a, k).and_then(|k| k.posicion),
+        Some(Donde::AsentamientoId(p)) => entidades(a).find_map(|c| match c {
+            Cuerpo::Asentamiento(x) if x.id == *p => x.posicion.clone(),
+            _ => None,
+        }),
+        _ => columna(a, ctx.yo).map(|e| posicion(&e, t)),
+    };
+    let Some(p) = aqui else { return Ok(()) };
+    let r = pb::Rectangulo { min: Some(Punto { x: p.x - VISTA, y: p.y - VISTA }), max: Some(Punto { x: p.x + VISTA, y: p.y + VISTA }) };
+    match ctx.puerto.mirar(r).await {
+        Err(Fallo::Vista(_)) => Ok(()),
+        r => r,
+    }
+}
+
+// ───────────────────────────── Sin contrato ─────────────────────────────
+
+async fn libre<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe) -> Result<(), Fallo> {
+    let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("camp-")) else { return Ok(()) };
+    match donde(h) {
+        Some(Donde::CampamentoId(k)) if *k == casa => poner_orden(ctx, d, h, &casa).await,
+        Some(Donde::CampamentoId(_) | Donde::AsentamientoId(_)) => a_campo(ctx, h).await.map(|_| ()),
+        _ => match ctx.memoria.presa.clone() {
+            Some(presa) => cazar(ctx, d, presa).await,
+            None => volver(ctx, d, &casa).await,
+        },
+    }
+}
+
+/// En su campamento: reclama lo que le deben, repone su tropa, se ofrece y, si puede, sale de ronda.
+async fn poner_orden<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe, casa: &str) -> Result<(), Fallo> {
+    ctx.memoria.etapa = "Poner orden en su campamento";
+    reclamar_premios(ctx, d, h).await?;
+    reponer(ctx).await?;
+    let ofrecido = su_campamento(ctx.puerto.observar(), casa).is_some_and(|k| k.tablon.iter().any(|o| o.heroe_id == ctx.yo));
+    if !ofrecido {
+        ctx.intentar("ofrecerse", O::OfrecerseComoMercenario(pb::OrdenOfrecerseComoMercenario {}), REINTENTO_MS).await?;
+        return Ok(());
+    }
+    ctx.memoria.etapa = "En el tablón";
+    let herido = h.herido_hasta_ms.is_some_and(|f| f > ctx.ahora_ms);
+    let Some(puerta) = ctx.memoria.base.clone().filter(|_| !herido) else { return Ok(()) };
+    if ctx.en_espera("ronda") {
+        return Ok(());
+    }
+    // La ronda: oro, experiencia y su medalla de cazador sin dejar el tablón, y cerca, para llegar pronto si le contratan.
+    let fuerza = tropa(ctx).iter().map(|e| d.poder_de(e)).sum::<u32>() + d.poder_por_heroe;
+    let presa = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::CampamentoBandidos(x) if fuerza as f64 > x.poder as f64 * b::MARGEN_DE_RONDA && x.posicion.as_ref().is_some_and(|p| distancia(p, &puerta) <= b::RADIO_DE_RONDA) => Some((x.poder, x.id.clone())),
+            _ => None,
+        })
+        .min();
+    let Some((_, presa)) = presa else { return Ok(()) };
+    ctx.esperar("ronda", b::ENTRE_RONDAS_MS);
+    preparar(ctx, casa).await?;
+    if salir_del_campamento(ctx, casa).await? {
+        ctx.memoria.presa = Some(presa);
+    }
+    Ok(())
+}
+
+/// Un premio de rango: la tropa más fuerte de su licencia. El contrato no dice cuáles entran, así que decide el servidor, y lo rechazado no se repite en 6 h.
 async fn reclamar_premios<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe) -> Result<(), Fallo> {
     if h.ficha_mercenario.as_ref().is_none_or(|f| f.premios == 0) {
         return Ok(());
     }
     let mut tropas: Vec<(u32, String)> = d.poder.iter().map(|(t, p)| (*p, t.clone())).collect();
     tropas.sort();
-    for (_, tropa) in tropas.into_iter().rev() {
-        let o = O::ReclamarPremioDeRango(pb::OrdenReclamarPremioDeRango { tropa_id: tropa.clone() });
-        if ctx.intentar(&format!("premio:{tropa}"), o, 6 * REINTENTO_MS).await?.is_some_and(|r| r.resultado == pb::Resultado::OrdenAceptada as i32) {
+    for (_, t) in tropas.into_iter().rev() {
+        let o = O::ReclamarPremioDeRango(pb::OrdenReclamarPremioDeRango { tropa_id: t.clone() });
+        if ctx.intentar(&format!("premio:{t}"), o, 6 * REINTENTO_MS).await?.is_some_and(|r| r.resultado == Resultado::OrdenAceptada as i32) {
             break;
         }
     }
     Ok(())
 }
 
+/// Repone con su oro las escuadras que han perdido gente.
+async fn reponer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> {
+    for e in tropa(ctx) {
+        let tenia = ctx.memoria.tropa.entry(e.tropa_id.clone()).or_default();
+        *tenia = (*tenia).max(e.cantidad);
+        if e.cantidad < *tenia {
+            let o = O::ReclutarEnCampamento(pb::OrdenReclutarEnCampamento { tropa_id: e.tropa_id.clone(), pagar_con: Some("almacenPersonal".into()) });
+            ctx.intentar(&format!("reponer:{}", e.tropa_id), o, 6 * REINTENTO_MS).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Ha salido de ronda: va a por su presa y, de un golpe, a casa.
+async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, presa: String) -> Result<(), Fallo> {
+    ctx.memoria.etapa = "De ronda";
+    let objetivo = Objetivo::CampamentoId(presa);
+    let Some(sitio) = punto_de(ctx, &objetivo) else {
+        ctx.memoria.presa = None;
+        return Ok(());
+    };
+    if ir(ctx, d, &sitio).await? {
+        ctx.memoria.presa = None;
+        atacar(ctx, objetivo).await?;
+    }
+    Ok(())
+}
+
+/// De vuelta a su campamento: entra y vacía el carro, que su oro se queda en su almacén.
+async fn volver<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<(), Fallo> {
+    ctx.memoria.etapa = "Volver a su campamento";
+    let Some(puerta) = ctx.memoria.base.clone() else { return Ok(()) };
+    let yo = ctx.yo.to_string();
+    let Some(col) = columna(ctx.puerto.observar(), &yo) else { return Ok(()) };
+    if distancia(&posicion(&col, ctx.ahora_ms), &puerta) > d.radio_puerta {
+        if col.estado == EstadoColumna::ColumnaEstacionada as i32 {
+            marchar(ctx, puerta).await?;
+        }
+        return Ok(());
+    }
+    if col.estado == EstadoColumna::ColumnaEstacionada as i32 {
+        ctx.puerto.actuar(O::EntrarEnCampamento(pb::OrdenEntrarEnCampamento { campamento_id: casa.into(), heroe_id: yo.clone() })).await?;
+        ctx.puerto.actuar(O::VaciarCarro(pb::OrdenVaciarCarro { heroe_id: yo })).await?;
+    }
+    Ok(())
+}
+
+// ───────────────────────────── Con contrato ─────────────────────────────
+
+/// Llena los víveres antes de irse. Con ellos llenos el servidor dice que no, y da igual.
+async fn preparar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str) -> Result<(), Fallo> {
+    ctx.intentar("repostar", O::RepostarEnCampamento(pb::OrdenRepostarEnCampamento { campamento_id: Some(casa.into()) }), REINTENTO_MS).await?;
+    Ok(())
+}
+
+async fn salir_del_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str) -> Result<bool, Fallo> {
+    let escuadron_ids = ids(tropa(ctx));
+    let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: casa.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union: None, objetivo: None, caravana_fundacion_id: None });
+    Ok(ctx.intentar("salir", o, 10 * 60_000).await?.is_some_and(|r| r.resultado == Resultado::OrdenAceptada as i32))
+}
+
 /// Sale al mapa con su tropa. ¿Ya estaba fuera?
 async fn a_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) -> Result<bool, Fallo> {
     match donde(h).cloned() {
         Some(Donde::CampamentoId(k)) => {
-            salir_con(ctx, &k, true, None, None).await?;
+            preparar(ctx, &k).await?;
+            salir_del_campamento(ctx, &k).await?;
             Ok(false)
         }
         Some(Donde::AsentamientoId(p)) => {
-            let escuadron_ids = libres(ctx).into_iter().map(|e| e.id).collect();
+            let escuadron_ids = ids(tropa(ctx));
             let o = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: p, heroe_id: ctx.yo.to_string(), escuadron_ids, carga: None });
             ctx.intentar("salir", o, REINTENTO_MS).await?;
             Ok(false)
@@ -96,9 +294,8 @@ async fn a_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) ->
     }
 }
 
-/// Dónde está lo que le han mandado, si lo sabe. Lo suyo le llega por su `HEROE`; lo enemigo, solo si lo ve.
+/// Dónde está lo que le han mandado, si lo sabe. Lo de su Facción le llega por su `HEROE`; lo enemigo, solo si lo ve.
 fn punto_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, objetivo: &Objetivo) -> Option<Punto> {
-    use pb::entidad::Cuerpo;
     let t = ctx.ahora_ms;
     if let Objetivo::Punto(p) = objetivo {
         return Some(p.clone());
@@ -115,35 +312,91 @@ fn punto_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, objetivo: &Objetivo) -> Op
     })
 }
 
+async fn marchar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, destino: Punto) -> Result<(), Fallo> {
+    let clave = format!("ir:{}:{}", destino.x, destino.y);
+    let objetivo = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(destino)) });
+    ctx.intentar(&clave, O::MarcharA(pb::OrdenMarcharA { heroe_id: ctx.yo.to_string(), objetivo }), REINTENTO_MS).await?;
+    Ok(())
+}
+
 /// Va a `destino`. ¿Ha llegado?
 async fn ir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, destino: &Punto) -> Result<bool, Fallo> {
     let Some(col) = columna(ctx.puerto.observar(), ctx.yo) else { return Ok(false) };
     if distancia(&posicion(&col, ctx.ahora_ms), destino) <= d.radio_encuentro {
         return Ok(true);
     }
-    if col.estado == pb::EstadoColumna::ColumnaEstacionada as i32 {
-        marchar_a_punto(ctx, destino.clone()).await?;
+    if col.estado == EstadoColumna::ColumnaEstacionada as i32 {
+        marchar(ctx, destino.clone()).await?;
     }
     Ok(false)
 }
 
-/// No sabe dónde está su objetivo enemigo: lo busca en espiral alrededor de su campamento base hasta que lo vea.
+/// No ve a su objetivo enemigo: lo busca en espiral alrededor de su campamento hasta que lo vea.
 async fn buscar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> {
+    ctx.memoria.etapa = "Buscar a su objetivo";
     let (Some(col), Some(casa)) = (columna(ctx.puerto.observar(), ctx.yo), ctx.memoria.base.clone()) else { return Ok(()) };
-    if col.estado != pb::EstadoColumna::ColumnaEstacionada as i32 {
+    if col.estado != EstadoColumna::ColumnaEstacionada as i32 {
         return Ok(());
     }
-    let paso = ctx.memoria.busqueda % b::TRAMOS_BUSCANDO_ESTANO;
+    let paso = ctx.memoria.busqueda % b::TRAMOS_DE_BUSQUEDA;
     ctx.memoria.busqueda += 1;
     let radio = (b::BUSQUEDA_RADIO_INICIAL + paso as i64 * b::BUSQUEDA_RADIO_POR_TRAMO) as f64;
     let angulo = ((paso * b::BUSQUEDA_GIRO) as f64).to_radians();
-    marchar_a_punto(ctx, Punto { x: casa.x + (radio * angulo.cos()) as i64, y: casa.y + (radio * angulo.sin()) as i64 }).await
+    marchar(ctx, Punto { x: casa.x + (radio * angulo.cos()) as i64, y: casa.y + (radio * angulo.sin()) as i64 }).await
+}
+
+/// Si el servidor le ofrece unirse a una batalla del lado defensor, se une: es lo que guarda.
+async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, Fallo> {
+    let t = ctx.ahora_ms;
+    let batalla = entidades(ctx.puerto.observar()).find_map(|c| match c {
+        Cuerpo::Batalla(b) if b.lado_para_unirse == Some(pb::LadoId::Defensor as i32) && b.convocatoria_hasta_ms.is_none_or(|h| h > t) => Some(b.id.clone()),
+        _ => None,
+    });
+    let Some(batalla) = batalla else { return Ok(false) };
+    let o = O::UnirseABatalla(pb::OrdenUnirseABatalla { heroe_id: ctx.yo.into(), battle_id: batalla.clone(), lado: Some("defensor".into()) });
+    Ok(ctx.intentar(&format!("batalla:{batalla}"), o, REINTENTO_MS).await?.is_some_and(|r| r.resultado == Resultado::OrdenAceptada as i32))
+}
+
+/// Ataca una vez, aunque pueda perder: es lo que le pagan. Nunca declara la guerra: la orden solo vale con la guerra ya declarada.
+async fn atacar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, objetivo: Objetivo) -> Result<(), Fallo> {
+    let tipo = match objetivo {
+        Objetivo::CampamentoId(x) => orden_atacar::objetivo::Tipo::CampamentoId(x),
+        Objetivo::EjercitoId(x) => orden_atacar::objetivo::Tipo::EjercitoId(x),
+        Objetivo::CaravanaId(x) => orden_atacar::objetivo::Tipo::CaravanaId(x),
+        Objetivo::AsentamientoId(x) => orden_atacar::objetivo::Tipo::AsentamientoId(x),
+        Objetivo::PuebloId(x) => orden_atacar::objetivo::Tipo::PuebloId(x),
+        Objetivo::AvanzadaId(x) => orden_atacar::objetivo::Tipo::AvanzadaId(x),
+        _ => return Ok(()),
+    };
+    let o = O::Atacar(pb::OrdenAtacar { heroe_id: ctx.yo.into(), objetivo: Some(orden_atacar::Objetivo { tipo: Some(tipo) }), declara_guerra: None });
+    ctx.intentar("atacar", o, REINTENTO_MS).await?;
+    Ok(())
+}
+
+/// Tras lo que se mueve va persiguiéndolo: marchar a donde lo vio siempre llega tarde.
+async fn perseguir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, objetivo: &Objetivo) -> Result<(), Fallo> {
+    let tipo = match objetivo {
+        Objetivo::EjercitoId(x) => orden_perseguir::objetivo::Tipo::EjercitoId(x.clone()),
+        Objetivo::CaravanaId(x) => orden_perseguir::objetivo::Tipo::CaravanaId(x.clone()),
+        _ => return Ok(()),
+    };
+    let o = O::Perseguir(pb::OrdenPerseguir { heroe_id: ctx.yo.into(), objetivo: Some(orden_perseguir::Objetivo { tipo: Some(tipo) }) });
+    ctx.intentar("perseguir", o, 10 * 60_000).await?;
+    Ok(())
 }
 
 /// Cumple la orden vigente.
-async fn cumplir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe, orden: pb::OrdenMercenario) -> Result<(), Fallo> {
+async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe, orden: pb::OrdenMercenario) -> Result<(), Fallo> {
+    ctx.memoria.presa = None;
     let Some(objetivo) = orden.objetivo.and_then(|o| o.tipo) else { return Ok(()) };
     let yo = ctx.yo.to_string();
+    ctx.memoria.etapa = match orden.tipo.as_str() {
+        "guardar" => "Guardar",
+        "ir_a" => "Ir al sitio",
+        "atacar" => "Atacar",
+        "unirse" => "Unirse",
+        _ => "Trabajar",
+    };
     if orden.tipo == "guardar" {
         if let Objetivo::AsentamientoId(p) = &objetivo {
             if matches!(donde(h), Some(Donde::AsentamientoId(x)) if x == p) {
@@ -154,12 +407,11 @@ async fn cumplir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb
             return Ok(());
         }
     }
-    if orden.tipo == "unirse" {
-        if let Objetivo::ConvocatoriaId(c) = &objetivo {
-            let escuadron_ids = libres(ctx).into_iter().map(|e| e.id).collect();
-            ctx.intentar(&format!("convocatoria:{c}"), O::UnirseAConvocatoria(pb::OrdenUnirseAConvocatoria { heroe_id: yo, convocatoria_id: c.clone(), escuadron_ids, carga: None }), REINTENTO_MS).await?;
-            return Ok(());
-        }
+    if let ("unirse", Objetivo::ConvocatoriaId(c)) = (orden.tipo.as_str(), &objetivo) {
+        let escuadron_ids = ids(tropa(ctx));
+        let o = O::UnirseAConvocatoria(pb::OrdenUnirseAConvocatoria { heroe_id: yo, convocatoria_id: c.clone(), escuadron_ids, carga: None });
+        ctx.intentar(&format!("convocatoria:{c}"), o, REINTENTO_MS).await?;
+        return Ok(());
     }
     if !a_campo(ctx, h).await? {
         return Ok(());
@@ -168,37 +420,54 @@ async fn cumplir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb
         return if orden.tipo == "atacar" { buscar(ctx).await } else { Ok(()) };
     };
     ctx.memoria.busqueda = 0;
-    if !ir(ctx, d, &sitio).await? {
-        return Ok(());
+    let en_movimiento = matches!(objetivo, Objetivo::EjercitoId(_) | Objetivo::CaravanaId(_));
+    let llego = columna(ctx.puerto.observar(), &yo).is_some_and(|c| distancia(&posicion(&c, ctx.ahora_ms), &sitio) <= d.radio_encuentro);
+    if !llego {
+        return if orden.tipo == "atacar" && en_movimiento { perseguir(ctx, &objetivo).await } else { ir(ctx, d, &sitio).await.map(|_| ()) };
     }
     match (orden.tipo.as_str(), objetivo) {
         ("guardar", Objetivo::AsentamientoId(p)) => {
             ctx.intentar(&format!("guardar:{p}"), O::Guarnecer(pb::OrdenGuarnecer { asentamiento_id: p.clone(), heroe_id: yo }), REINTENTO_MS).await?;
         }
+        ("guardar", Objetivo::PuebloId(p)) => {
+            let escuadron_ids = ids(tropa(ctx));
+            if !escuadron_ids.is_empty() {
+                ctx.intentar(&format!("guardar:{p}"), O::GuarnecerPueblo(pb::OrdenGuarnecerPueblo { pueblo_id: p.clone(), escuadron_ids }), REINTENTO_MS).await?;
+            }
+        }
+        ("guardar", Objetivo::AvanzadaId(a)) => {
+            let escuadron_ids = ids(tropa(ctx));
+            if !escuadron_ids.is_empty() {
+                ctx.intentar(&format!("guardar:{a}"), O::GuarnecerAvanzada(pb::OrdenGuarnecerAvanzada { heroe_id: yo, avanzada_id: a.clone(), escuadron_ids }), REINTENTO_MS).await?;
+            }
+        }
         ("guardar", Objetivo::CaravanaId(k)) => {
-            let escuadron_ids = libres(ctx).into_iter().map(|e| e.id).collect();
-            ctx.intentar(&format!("escolta:{k}"), O::AsignarEscolta(pb::OrdenAsignarEscolta { caravana_id: k.clone(), heroe_id: yo, escuadron_ids }), REINTENTO_MS).await?;
+            let escuadron_ids = ids(tropa(ctx));
+            if !escuadron_ids.is_empty() {
+                ctx.intentar(&format!("escolta:{k}"), O::AsignarEscolta(pb::OrdenAsignarEscolta { caravana_id: k.clone(), heroe_id: yo, escuadron_ids }), REINTENTO_MS).await?;
+            }
         }
         ("unirse", Objetivo::EjercitoId(e)) => {
             if columna(ctx.puerto.observar(), &yo).is_none_or(|c| c.id != e) {
                 ctx.intentar(&format!("unirse:{e}"), O::UnirseEnCampo(pb::OrdenUnirseEnCampo { ejercito_id: e.clone(), heroe_id: yo }), REINTENTO_MS).await?;
             }
         }
-        ("atacar", o) => {
-            let tipo = match o {
-                Objetivo::CampamentoId(x) => orden_atacar::objetivo::Tipo::CampamentoId(x),
-                Objetivo::EjercitoId(x) => orden_atacar::objetivo::Tipo::EjercitoId(x),
-                Objetivo::CaravanaId(x) => orden_atacar::objetivo::Tipo::CaravanaId(x),
-                Objetivo::AsentamientoId(x) => orden_atacar::objetivo::Tipo::AsentamientoId(x),
-                Objetivo::PuebloId(x) => orden_atacar::objetivo::Tipo::PuebloId(x),
-                Objetivo::AvanzadaId(x) => orden_atacar::objetivo::Tipo::AvanzadaId(x),
-                _ => return Ok(()),
-            };
-            // Nunca declara la guerra: la orden solo vale con la guerra ya declarada.
-            let o = O::Atacar(pb::OrdenAtacar { heroe_id: yo, objetivo: Some(pb::orden_atacar::Objetivo { tipo: Some(tipo) }), declara_guerra: None });
-            ctx.intentar("atacar", o, REINTENTO_MS).await?;
-        }
+        ("atacar", o) => atacar(ctx, o).await?,
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn llegan_uno_a_uno_y_siempre_igual() {
+        let plan = plan_de_llegadas(7, 12, 3.0);
+        assert_eq!(plan, plan_de_llegadas(7, 12, 3.0));
+        assert_eq!(plan.len(), 12);
+        assert!(plan.iter().all(|l| l.cuantos == 1 && l.perfil == TipoPerfil::Mercenario && l.en_ms < 3 * 86_400_000));
+        assert!(plan.windows(2).all(|w| w[0].en_ms <= w[1].en_ms));
+    }
 }

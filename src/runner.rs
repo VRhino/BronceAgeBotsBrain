@@ -51,6 +51,14 @@ pub trait Cerebro: Send + Sync + 'static {
     fn publico(_pizarra: &Self::Pizarra, _ahora_ms: i64) -> serde_json::Value {
         serde_json::Value::Null
     }
+    /// Cuándo llegan: cada población tiene su plan.
+    fn plan(semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
+        llegadas::plan_de_llegadas(semilla, total, dias)
+    }
+    /// Lo que hace un bot al retirarlo desde el panel.
+    fn despedida() -> Option<O> {
+        None
+    }
 }
 
 /// Lo que recibe un cerebro al pensar.
@@ -93,6 +101,11 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
     /// Una plaza nueva de `faccion`: el runner da de alta [`REFUERZOS`] cuentas que piden entrar en ella (§16).
     pub fn pedir_refuerzos(&self, faccion: &str) {
         self.refuerzos.lock().unwrap().push(faccion.into());
+    }
+
+    /// ¿Sigue `clave` en su espera?
+    pub fn en_espera(&self, clave: &str) -> bool {
+        self.esperas.get(clave).is_some_and(|&hasta| hasta > self.ahora_ms)
     }
 
     /// No intenta `clave` hasta pasados `espera_ms` de mundo, aunque lo último saliera bien (una orden de mercado que ya está puesta).
@@ -311,7 +324,7 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
     for b in registro.bots.iter().filter(|b| !b.retirado) {
         bots.spawn(jugar(cfg.clone(), b.clone(), None, cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
     }
-    let plan = llegadas::plan_de_llegadas(cfg.semilla, cfg.total, cfg.dias_llegada);
+    let plan = C::plan(cfg.semilla, cfg.total, cfg.dias_llegada);
     let mut extras = 0;
     let resultado = loop {
         tokio::select! {
@@ -485,14 +498,16 @@ async fn jugar<C: Cerebro>(
         // Lo que dice el panel: retirado, modo, pausa.
         if control.retirar.lock().unwrap().contains(&b.heroe_id) || control.bots.lock().unwrap().get(&b.heroe_id).is_some_and(|i| i.retirado) {
             apuntar(&mut |i| i.retirado = true);
+            if let Some(o) = C::despedida() {
+                let _ = puerto.actuar(o).await;
+            }
             break;
         }
         let modo = control.modos.lock().unwrap().get(&b.heroe_id).copied().unwrap_or_default();
         let en_horas = match modo {
             Modo::Conectado => true,
             Modo::Desconectado => false,
-            // Quien tiene contrato responde a cualquier hora: su cliente paga por eso.
-            _ => matches!(b.perfil, Perfil::Mercenario) || llegadas::en_sesion(&sesiones, t),
+            _ => llegadas::en_sesion(&sesiones, t),
         };
         apuntar(&mut |i| {
             i.modo = modo;

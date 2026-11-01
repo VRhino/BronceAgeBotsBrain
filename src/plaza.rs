@@ -783,7 +783,7 @@ fn alcanza(v: &pb::Ritmo, t: i64, marcha: f64, velocidad: f64, milesimas: i64) -
 }
 
 /// Sus escuadras propias fuera de la guarnición y con gente.
-pub(crate) fn libres<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
+fn libres<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
     entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
             Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0 && !e.en_guarnicion && e.prestada_por_campamento_id.is_none() => Some(e.clone()),
@@ -950,7 +950,7 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
 
 /// Defensa: si el servidor le ofrece unirse a una batalla del lado defensor (`Batalla.lado_para_unirse`, que ya mira la relación y si llega), se une. Así defienden los suyos
 /// sus pueblos, avanzadas, caravanas y plazas atacadas. ponytail: sin mirar si la defensa puede ganar; se une siempre que se lo ofrecen.
-pub(crate) async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, Fallo> {
+async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
     let batalla = entidades(ctx.puerto.observar()).find_map(|c| match c {
         Cuerpo::Batalla(b) if b.lado_para_unirse == Some(pb::LadoId::Defensor as i32) && b.convocatoria_hasta_ms.is_none_or(|h| h > t) => Some(b.id.clone()),
@@ -1314,14 +1314,6 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     Ok(true)
 }
 
-/// Marcha a un punto; sin camino, no insiste en media hora.
-pub(crate) async fn marchar_a_punto<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, destino: Punto) -> Result<(), Fallo> {
-    let clave = format!("ir:{}:{}", destino.x, destino.y);
-    let objetivo = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(destino)) });
-    ctx.intentar(&clave, O::MarcharA(pb::OrdenMarcharA { heroe_id: ctx.yo.to_string(), objetivo }), ESPERA_TRAS_RECHAZO_MS).await?;
-    Ok(())
-}
-
 fn estano_a_su_alcance<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, casa: &Punto) -> bool {
     ctx.con_pizarra(|p| p.libro.estano_visto.values().any(|&(x, y)| distancia(&Punto { x, y }, casa) <= b::ESTANO_ALCANCE))
 }
@@ -1351,7 +1343,7 @@ async fn buscar_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb:
 /// El siguiente tramo de la espiral alrededor de `casa`; si no hay camino (agua), prueba más adelante en la espiral.
 async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &Punto, desde: u32, rumbo: u32) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
-    for paso in desde..b::TRAMOS_BUSCANDO_ESTANO {
+    for paso in desde..b::TRAMOS_DE_BUSQUEDA {
         let radio = (b::BUSQUEDA_RADIO_INICIAL + paso as i64 * b::BUSQUEDA_RADIO_POR_TRAMO) as f64;
         let angulo = ((rumbo + paso * b::BUSQUEDA_GIRO) as f64).to_radians();
         let p = Punto { x: casa.x + (radio * angulo.cos()) as i64, y: casa.y + (radio * angulo.sin()) as i64 };

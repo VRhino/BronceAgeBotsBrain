@@ -325,6 +325,10 @@ async fn a_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) ->
             ctx.intentar("salir", o, REINTENTO_MS).await?;
             Ok(false)
         }
+        Some(Donde::PuebloId(p)) => {
+            ctx.intentar("salir", O::SalirDePueblo(pb::OrdenSalirDePueblo { pueblo_id: p, heroe_id: ctx.yo.to_string() }), REINTENTO_MS).await?;
+            Ok(false)
+        }
         _ => Ok(true),
     }
 }
@@ -446,6 +450,15 @@ async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         ctx.intentar(&format!("convocatoria:{c}"), o, REINTENTO_MS).await?;
         return Ok(());
     }
+    if let (Objetivo::PuebloId(p), Some(Donde::PuebloId(x))) = (&objetivo, donde(h)) {
+        if x == p {
+            let escuadron_ids = ids(tropa(ctx));
+            if !escuadron_ids.is_empty() {
+                ctx.intentar(&format!("guardar:{p}"), O::GuarnecerPueblo(pb::OrdenGuarnecerPueblo { pueblo_id: p.clone(), escuadron_ids }), REINTENTO_MS).await?;
+            }
+            return Ok(());
+        }
+    }
     if !a_campo(ctx, h).await? {
         return Ok(());
     }
@@ -462,11 +475,9 @@ async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         ("guardar", Objetivo::AsentamientoId(p)) => {
             ctx.intentar(&format!("guardar:{p}"), O::EntrarEnAsentamiento(pb::OrdenEntrarEnAsentamiento { asentamiento_id: p.clone(), heroe_id: yo }), REINTENTO_MS).await?;
         }
+        // Un pueblo se guarnece desde dentro.
         ("guardar", Objetivo::PuebloId(p)) => {
-            let escuadron_ids = ids(tropa(ctx));
-            if !escuadron_ids.is_empty() {
-                ctx.intentar(&format!("guardar:{p}"), O::GuarnecerPueblo(pb::OrdenGuarnecerPueblo { pueblo_id: p.clone(), escuadron_ids }), REINTENTO_MS).await?;
-            }
+            ctx.intentar(&format!("entrar:{p}"), O::EntrarEnPueblo(pb::OrdenEntrarEnPueblo { pueblo_id: p.clone(), heroe_id: yo }), REINTENTO_MS).await?;
         }
         ("guardar", Objetivo::AvanzadaId(a)) => {
             let escuadron_ids = ids(tropa(ctx));
@@ -476,8 +487,18 @@ async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         }
         ("guardar", Objetivo::CaravanaId(k)) => {
             let escuadron_ids = ids(tropa(ctx));
-            if !escuadron_ids.is_empty() {
-                ctx.intentar(&format!("escolta:{k}"), O::AsignarEscolta(pb::OrdenAsignarEscolta { caravana_id: k.clone(), heroe_id: yo, escuadron_ids }), REINTENTO_MS).await?;
+            // Solo quien reside en su plaza de origen cede escolta (`seleccionar_escolta` del motor): el temporal, que vive en su campamento, se la lleva con su ejército si está parada a
+            // la puerta. Una caravana en ruta solo la acompaña: `ir` la sigue.
+            if h.residencia_id.as_ref().is_some_and(|r| r.starts_with("as-")) {
+                if !escuadron_ids.is_empty() {
+                    ctx.intentar(&format!("escolta:{k}"), O::AsignarEscolta(pb::OrdenAsignarEscolta { caravana_id: k.clone(), heroe_id: yo, escuadron_ids }), REINTENTO_MS).await?;
+                }
+            } else if let Some(c) = columna(ctx.puerto.observar(), &yo).filter(|c| c.caravanas_adjuntas_ids.iter().all(|x| *x != k)) {
+                if c.tipo == pb::TipoColumna::ColumnaPersonal as i32 {
+                    ctx.intentar("organizar", O::OrganizarEjercito(pb::OrdenOrganizarEjercito { heroe_id: yo, politica_de_union: "aceptar".into() }), REINTENTO_MS).await?;
+                } else {
+                    ctx.intentar(&format!("adjuntar:{k}"), O::AdjuntarCaravana(pb::OrdenAdjuntarCaravana { ejercito_id: c.id, caravana_id: k.clone(), heroe_id: yo }), REINTENTO_MS).await?;
+                }
             }
         }
         ("unirse", Objetivo::EjercitoId(e)) => {

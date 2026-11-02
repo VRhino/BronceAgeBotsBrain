@@ -170,6 +170,9 @@ pub struct Registro {
     /// Lo que cada Facción de bots guarda de su pizarra: su libro de agravios.
     #[serde(default)]
     pub libros: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Altas que fallaron a medias: su nick ya está cogido y no se repite.
+    #[serde(default)]
+    pub fallidas: usize,
 }
 
 /// Lo que define las llegadas de una partida: `llegadas_hechas` es un índice de este plan, y `semilla` da además el horario de cada bot.
@@ -295,7 +298,7 @@ impl Proceso {
                 return Err(Fallo::Registro(format!("{} es del mundo {} y el servidor tiene {hash_mundo}: si la partida se regeneró, bórralo", cfg.registro.display(), r.mundo_hash)))
             }
             Some(r) => r,
-            None => Registro { mundo_hash: hash_mundo, serie, inicio_ms: reloj.mundo_ms(), llegadas_hechas: 0, reloj: cuenta_reloj, bots: Vec::new(), plan: None, libros: Default::default() },
+            None => Registro { mundo_hash: hash_mundo, serie, inicio_ms: reloj.mundo_ms(), llegadas_hechas: 0, reloj: cuenta_reloj, bots: Vec::new(), plan: None, libros: Default::default(), fallidas: 0 },
         };
         let plan = registro.plan.unwrap_or(PlanLlegadas { total: cfg.total, dias_llegada: cfg.dias_llegada, semilla: cfg.semilla });
         (cfg.total, cfg.dias_llegada, cfg.semilla) = (plan.total, plan.dias_llegada, plan.semilla);
@@ -406,7 +409,7 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
     let mut creados: Vec<(BotRegistrado, Puerto)> = Vec::new();
     let mut campamento: Option<String> = None;
     for _ in 0..l.cuantos {
-        let n = registro.bots.len() + 1;
+        let n = registro.bots.len() + registro.fallidas + 1;
         let cuenta = Credenciales { nick: format!("b{}-{n}", registro.serie), clave: clave_nueva(&registro.serie) };
         let nacer = async {
             acceso::registrar(&cfg.servidor, &cuenta, &cfg.codigo_bots).await?;
@@ -444,7 +447,10 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
                 }
                 creados.push((b, p));
             }
-            Err(f) => eprintln!("bots: no nació {}: {f:?}", cuenta.nick),
+            Err(f) => {
+                registro.fallidas += 1;
+                eprintln!("bots: no nació {}: {f:?}", cuenta.nick);
+            }
         }
     }
     creados

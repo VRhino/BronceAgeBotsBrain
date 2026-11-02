@@ -72,6 +72,12 @@ pub const ENTRE_SAQUEOS_MS: i64 = 24 * 3_600_000;
 /// Cuánto espera una Facción para lanzar otra Caravana de Fundación desde una plaza: una perdida no se repone al momento.
 pub const ENTRE_CARAVANAS_DE_FUNDACION_MS: i64 = 12 * 3_600_000;
 
+/// Una Facción joven se queda en su región: nada de exploradores, búsquedas ni campañas a más de `REGION` de sus plazas (en milésimas). Es estable, y mira más allá, cuando una plaza
+/// llega a `ESTABLE_NIVEL` con `ESTABLE_PUEBLOS` pueblos terminados.
+pub const REGION: i64 = 120_000;
+pub const ESTABLE_NIVEL: u32 = 2;
+pub const ESTABLE_PUEBLOS: usize = 2;
+
 /// El estaño: desde qué nivel de plaza lo busca la Facción, cuánto pide por trueque (en milésimas), cada cuánto lo pide y cuánto enfría cada día una disputa por él.
 pub const ESTANO_NIVEL_PLAZA: u32 = 2;
 pub const ESTANO_POR_TRUEQUE: i64 = 200_000;

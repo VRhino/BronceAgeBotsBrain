@@ -1314,6 +1314,26 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     Ok(true)
 }
 
+fn plazas_propias<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str) -> Vec<pb::Asentamiento> {
+    entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(a) if a.faccion_id == mia => Some(a.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// ¿Ha llegado su Facción a un punto estable? Hasta entonces no sale de su región.
+fn estable<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str) -> bool {
+    let a = ctx.puerto.observar();
+    plazas_propias(ctx, mia).iter().any(|p| p.nivel_actual >= b::ESTABLE_NIVEL && entidades(a).filter(|c| matches!(c, Cuerpo::Pueblo(x) if x.asentamiento_madre_id == p.id)).count() >= b::ESTABLE_PUEBLOS)
+}
+
+/// ¿Puede ir a `sitio`? Estable, a cualquier parte; si no, solo cerca de alguna de sus plazas.
+fn en_su_region<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, sitio: &Punto) -> bool {
+    estable(ctx, mia) || plazas_propias(ctx, mia).iter().any(|p| p.posicion.as_ref().is_some_and(|q| distancia(q, sitio) <= b::REGION))
+}
+
 fn estano_a_su_alcance<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, casa: &Punto) -> bool {
     ctx.con_pizarra(|p| p.libro.estano_visto.values().any(|&(x, y)| distancia(&Punto { x, y }, casa) <= b::ESTANO_ALCANCE))
 }
@@ -1343,10 +1363,15 @@ async fn buscar_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb:
 /// El siguiente tramo de la espiral alrededor de `casa`; si no hay camino (agua), prueba más adelante en la espiral.
 async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &Punto, desde: u32, rumbo: u32) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
+    let mia = ctx.faccion().unwrap_or_default();
     for paso in desde..b::TRAMOS_DE_BUSQUEDA {
         let radio = (b::BUSQUEDA_RADIO_INICIAL + paso as i64 * b::BUSQUEDA_RADIO_POR_TRAMO) as f64;
         let angulo = ((rumbo + paso * b::BUSQUEDA_GIRO) as f64).to_radians();
         let p = Punto { x: casa.x + (radio * angulo.cos()) as i64, y: casa.y + (radio * angulo.sin()) as i64 };
+        // La espiral crece: si este tramo se sale de su región, los siguientes también.
+        if !en_su_region(ctx, &mia, &p) {
+            return Ok(());
+        }
         let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
         if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
             ctx.memoria.salida = Some(Salida::BuscarEstano { paso: paso + 1, rumbo });
@@ -1359,10 +1384,14 @@ async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &
 /// El siguiente tramo de la batida: un punto lejano al que se pueda llegar (uno en el agua o sin camino se rechaza y prueba otro).
 async fn batir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, desde: &Punto, paso: u32) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
+    let mia = ctx.faccion().unwrap_or_default();
+    // Una Facción joven bate su región, desde su plaza más cercana; una estable, lejos.
+    let casa = (!estable(ctx, &mia)).then(|| plazas_propias(ctx, &mia).into_iter().filter_map(|p| p.posicion).min_by_key(|p| distancia(p, desde))).flatten();
+    let (centro, anillo) = casa.map_or((desde.clone(), BATIDA), |c| (c, (b::REGION / 2, b::REGION)));
     for _ in 0..8 {
         let angulo = ctx.azar.real() * std::f64::consts::TAU;
-        let radio = BATIDA.0 as f64 + ctx.azar.real() * (BATIDA.1 - BATIDA.0) as f64;
-        let p = Punto { x: desde.x + (radio * angulo.cos()) as i64, y: desde.y + (radio * angulo.sin()) as i64 };
+        let radio = anillo.0 as f64 + ctx.azar.real() * (anillo.1 - anillo.0) as f64;
+        let p = Punto { x: centro.x + (radio * angulo.cos()) as i64, y: centro.y + (radio * angulo.sin()) as i64 };
         let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
         if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
             ctx.memoria.salida = Some(Salida::Buscar { paso: paso + 1 });
@@ -1375,7 +1404,7 @@ async fn batir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, desde: &Punto, paso
 fn siguiente_a_explorar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, desde: &Punto) -> Option<String> {
     let t = ctx.ahora_ms;
     let mut ajenas = plazas_ajenas(ctx, mia);
-    ajenas.retain(|(id, _, _)| ctx.con_pizarra(|p| p.defensas.get(id).is_none_or(|(_, _, visto)| t - visto > VIGENCIA_INSPECCION_MS)));
+    ajenas.retain(|(id, _, s)| en_su_region(ctx, mia, s) && ctx.con_pizarra(|p| p.defensas.get(id).is_none_or(|(_, _, visto)| t - visto > VIGENCIA_INSPECCION_MS)));
     ajenas.into_iter().min_by_key(|(id, f, p)| (!politica::es_objetivo(ctx, id, f), distancia(p, desde), id.clone())).map(|(id, _, _)| id)
 }
 
@@ -1419,7 +1448,7 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     }
     let objetivo = ajenas
         .iter()
-        .filter(|(id, f, _)| plazas_de(f) > 1 && !aliada(ctx, &mia, f) && !protegida(id) && !vetado(ctx, &format!("atacar:{id}")) && politica::acosable(ctx, f))
+        .filter(|(id, f, s)| plazas_de(f) > 1 && en_su_region(ctx, &mia, s) && !aliada(ctx, &mia, f) && !protegida(id) && !vetado(ctx, &format!("atacar:{id}")) && politica::acosable(ctx, f))
         .filter(|(id, f, _)| {
             ctx.con_pizarra(|p| {
                 // Quien resistió un asedio se atreve con quien lo sitió, y un Rey orgulloso con quien le provoca.

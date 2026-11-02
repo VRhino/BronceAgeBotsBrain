@@ -3,7 +3,7 @@
 //!
 //! - **Volver a casa**: quien reside en la plaza y anda fuera (recién mudado, de vuelta) marcha a ella y entra.
 //! - **Rey**: toda plaza de su Facción tiene Gobernador (el residente de id más bajo) y adopta las tecnologías que le aparecen.
-//! - **Gobernador**: Tesorero, las granjas mínimas, el mercado, los edificios militares, la taberna y el palacio, el primer recinto y la subida de nivel. El servidor dice si se puede
+//! - **Gobernador**: Tesorero, el mercado, los edificios militares, la taberna y el palacio, el primer recinto y la subida de nivel. El servidor dice si se puede
 //!   (coste, gates, sitio): un rechazo espera y se reintenta.
 //! - **Tesorero**: las caravanas comerciales que le caben, los trueques que le proponen (acepta si le sobra lo que entrega), el trueque de supervivencia a tiempo y el mercado
 //!   (vende lo que sobra, compra lo que escasea).
@@ -26,8 +26,6 @@ use crate::{
     Fallo,
 };
 
-/// Las granjas que tiene que haber antes de construir nada más (la comida primero).
-const GRANJAS_MINIMAS: usize = 2;
 /// Lo que espera un edificio, un cargo o una subida tras un rechazo.
 const ESPERA_OBRA_MS: i64 = 10 * 60_000;
 
@@ -324,11 +322,9 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
         }
     }
     let nivel = plaza.nivel_actual;
-    // La comida antes que nada: sin las granjas mínimas no se construye otra cosa este turno. Después, lo que pide la subida siguiente (los que faltan de su lista, o los
-    // distintos que falten hasta su mínimo), el mercado y los edificios militares, la taberna y el palacio; solo lo que el nivel de la plaza ya deja construir.
-    let quiere: Vec<String> = if tiene(plaza, "granja") < GRANJAS_MINIMAS {
-        vec!["granja".into()]
-    } else {
+    // Lo que pide la subida siguiente (los que faltan de su lista, o los distintos que falten hasta su mínimo), el mercado y los edificios militares, la taberna y el palacio; solo
+    // lo que el nivel de la plaza ya deja construir. La Granja no: la ciudad solo tiene la que trae la fundación, y el trigo de más sale de las aldeas.
+    let quiere: Vec<String> = {
         let mut q: Vec<String> = Vec::new();
         if let Some(r) = d.requisitos.get(&(nivel + 1)) {
             let faltan: Vec<&String> = r.edificios.iter().filter(|t| tiene(plaza, t) == 0).collect();

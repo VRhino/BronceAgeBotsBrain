@@ -801,7 +801,7 @@ async fn aportar_y_comprar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
             continue;
         }
         if recurso != "oro" && tiene(ctx, recurso) < pide && tiene(ctx, "oro") > 0 {
-            let compra = pb::OrdenComprarEnCampamento { recurso: recurso.into(), cantidad: pide - tiene(ctx, recurso), campamento_id: Some(k.id.clone()) };
+            let compra = pb::OrdenComprarEnCampamento { pagar_con: None, recurso: recurso.into(), cantidad: pide - tiene(ctx, recurso), campamento_id: Some(k.id.clone()) };
             ctx.intentar(&format!("comprar:{recurso}"), O::ComprarEnCampamento(compra), 60 * 60_000).await?;
         }
         let pon = pide.min(tiene(ctx, recurso));

@@ -22,7 +22,7 @@ use crate::{
     llegadas::{Llegada, TipoPerfil},
     mercenario::Mercenario,
     puerto,
-    runner::{Cerebro, Config, Control, Modo},
+    runner::{Cerebro, Config, Control, Lugares, Modo},
     Fallo, Proceso,
 };
 
@@ -76,6 +76,10 @@ struct ConfigBots {
     semilla: u64,
     cada_ms: i64,
     horario: String,
+    #[serde(default)]
+    campamentos: Vec<String>,
+    #[serde(default)]
+    por_campamento: u32,
 }
 
 #[derive(Default)]
@@ -275,6 +279,7 @@ impl Servicio {
                     cada_ms: yo.ajustes.cada_ms,
                     // Quien paga a un mercenario espera respuesta a cualquier hora.
                     siempre: c.horario == "siempre" || yo.ajustes.poblacion == Poblacion::Mercenarios,
+                    lugares: Lugares { campamentos: c.campamentos.clone(), por_campamento: c.por_campamento },
                 };
                 let r = match yo.ajustes.poblacion {
                     Poblacion::Libres => Proceso::arrancar_con(cfg, Bot, control.clone()).await,
@@ -296,6 +301,7 @@ impl Servicio {
                 Ok(p) => {
                     let conf = i.config.as_mut().unwrap();
                     (conf.total, conf.dias_llegada, conf.semilla) = (p.plan.total, p.plan.dias_llegada, p.plan.semilla);
+                    (conf.campamentos, conf.por_campamento) = (p.plan.lugares.campamentos.clone(), p.plan.lugares.por_campamento);
                     if let Err(e) = serde_json::to_string(conf).map_err(|e| e.to_string()).and_then(|t| std::fs::write(yo.ruta_en_marcha(), t).map_err(|e| e.to_string())) {
                         eprintln!("bots: {}: {e}", yo.ruta_en_marcha().display());
                     }
@@ -459,7 +465,7 @@ impl Servicio {
         });
         let mundo = i.control.mundo_ms.load(std::sync::atomic::Ordering::Relaxed);
         let config = i.config.as_ref().map(|c| {
-            json!({"servidor": c.servidor, "partida": c.partida, "total": c.total, "diasLlegada": c.dias_llegada, "semilla": c.semilla, "cadaMs": c.cada_ms, "horario": c.horario})
+            json!({"servidor": c.servidor, "partida": c.partida, "total": c.total, "diasLlegada": c.dias_llegada, "semilla": c.semilla, "cadaMs": c.cada_ms, "horario": c.horario, "campamentos": c.campamentos, "porCampamento": c.por_campamento})
         });
         json!({
             "fase": i.fase,

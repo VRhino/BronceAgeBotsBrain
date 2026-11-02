@@ -3,11 +3,17 @@
 //! y escribe el informe: una fila por día con lo que ve `ADMIN` y, al final, las órdenes de los bots por resultado.
 //!
 //! Por entorno: `BRONZEAGE_SERVIDOR_BIN` (`target/motor/release/bronzeage-servidor`), `BRONZEAGE_MUNDO` (`../BronzeAgeFase0/generador/salida/mundo`), `PARTIDA_DIAS` (3),
-//! `PARTIDA_FACTOR` (1440: un día de mundo por minuto), `BOTS_TOTAL` (30), `BOTS_DIAS_LLEGADA` (1), `BOTS_SEMILLA` (1), `PARTIDA_SALIDA` (`partidas`).
+//! `PARTIDA_FACTOR` (1440: un día de mundo por minuto), `BOTS_TOTAL` (30), `BOTS_DIAS_LLEGADA` (1), `BOTS_SEMILLA` (1), `BOTS_CAMPAMENTOS` y `BOTS_POR_CAMPAMENTO` (donde nacen), `PARTIDA_SALIDA` (`partidas`).
 
 use std::{collections::BTreeMap, fmt::Write as _, process::Stdio, time::Duration};
 
-use bronce_age_bots_brain::{acceso, cerebro::Bot, puerto, runner::Config, Credenciales, Proceso, Puerto};
+use bronce_age_bots_brain::{
+    acceso,
+    cerebro::Bot,
+    puerto,
+    runner::{Config, Lugares},
+    Credenciales, Proceso, Puerto,
+};
 use contrato::v1::{entidad::Cuerpo, orden::Cuerpo as O, OrdenControlarReloj, TipoCliente};
 use serde_json::json;
 
@@ -141,6 +147,7 @@ async fn main() -> Result<(), String> {
         semilla,
         cada_ms: 300_000,
         siempre: false,
+        lugares: Lugares::del_entorno(),
     };
     let _ = std::fs::remove_file(&cfg.registro);
     let p = Proceso::arrancar(cfg, Bot).await.map_err(|f| format!("{f:?}"))?;

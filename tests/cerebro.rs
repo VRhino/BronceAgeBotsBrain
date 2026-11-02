@@ -48,7 +48,7 @@ async fn sin_plaza_forman_faccion_y_salen() {
         return;
     };
     let ruta = datos.path().join("registro.json");
-    let cfg = Config { servidor: dir, codigo_bots: "bots".into(), registro: ruta.clone(), total: 6, dias_llegada: 6.0 / 86_400.0, semilla: 3, cada_ms: 1_000, siempre: true };
+    let cfg = Config { servidor: dir, codigo_bots: "bots".into(), registro: ruta.clone(), total: 6, dias_llegada: 6.0 / 86_400.0, semilla: 3, cada_ms: 1_000, siempre: true, lugares: Default::default() };
     let visto: Visto = Default::default();
     let p = Proceso::arrancar(cfg, Mira(visto.clone())).await.expect("arrancar");
     let mut listo = false;
@@ -79,7 +79,7 @@ async fn una_hora_a_x60() {
     let datos = tempfile::tempdir().unwrap();
     let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
     comun::acelerar(&dir, std::env::var("BOTS_FACTOR").ok().and_then(|f| f.parse().ok()).unwrap_or(60)).await;
-    let cfg = Config { servidor: dir, codigo_bots: "bots".into(), registro: datos.path().join("registro.json"), total: 12, dias_llegada: 0.01, semilla: 3, cada_ms: 300_000, siempre: true };
+    let cfg = Config { servidor: dir, codigo_bots: "bots".into(), registro: datos.path().join("registro.json"), total: 12, dias_llegada: 0.01, semilla: 3, cada_ms: 300_000, siempre: true, lugares: Default::default() };
     let p = Proceso::arrancar(cfg, Mira(Default::default())).await.expect("arrancar");
     tokio::time::sleep(Duration::from_secs(60)).await;
     p.parar().await.expect("parar");
@@ -95,7 +95,7 @@ async fn con_el_fondo_compra_la_caravana_y_funda() {
     };
     comun::acelerar(&dir, 60).await;
     let ruta = datos.path().join("registro.json");
-    let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 1, dias_llegada: 1.0 / 86_400.0, semilla: 3, cada_ms: 60_000, siempre: true };
+    let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 1, dias_llegada: 1.0 / 86_400.0, semilla: 3, cada_ms: 60_000, siempre: true, lugares: Default::default() };
     let visto: Visto = Default::default();
     let p = Proceso::arrancar(cfg, Mira(visto.clone())).await.expect("arrancar");
     let heroe = loop {

@@ -41,6 +41,7 @@ fn config(dir: &str, registro: std::path::PathBuf) -> Config {
         semilla: 3,
         cada_ms: 500,
         siempre: true,
+        lugares: Default::default(),
     }
 }
 

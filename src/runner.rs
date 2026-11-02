@@ -141,6 +141,38 @@ pub struct Config {
     pub cada_ms: i64,
     /// Sin horario: conectados todo el día (pruebas).
     pub siempre: bool,
+    pub lugares: Lugares,
+}
+
+/// Dónde nacen los bots de una población. Para condensar una prueba en pocos campamentos, aunque el resto del mapa quede vacío.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Lugares {
+    /// Los campamentos permitidos, en orden. Vacío: todos.
+    #[serde(default)]
+    pub campamentos: Vec<String>,
+    /// Cuántos residentes llenan uno antes de pasar al siguiente. Con 0, se reparten entre los de la lista.
+    #[serde(default)]
+    pub por_campamento: u32,
+}
+
+impl Lugares {
+    /// `BOTS_CAMPAMENTOS` (`camp-3,camp-7`) y `BOTS_POR_CAMPAMENTO`.
+    pub fn del_entorno() -> Self {
+        let campamentos = std::env::var("BOTS_CAMPAMENTOS").unwrap_or_default().split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect();
+        Self { campamentos, por_campamento: std::env::var("BOTS_POR_CAMPAMENTO").ok().and_then(|n| n.parse().ok()).unwrap_or(0) }
+    }
+
+    /// El campamento donde nace el siguiente: el primero de la lista que no esté lleno y, llenos todos, el que menos tenga: nadie se queda sin nacer.
+    fn elegir(&self, c: &[contrato::v1::CampamentoParaElegir]) -> Option<String> {
+        let mut posibles: Vec<_> = c.iter().filter(|k| self.campamentos.is_empty() || self.campamentos.contains(&k.campamento_id)).collect();
+        if self.por_campamento > 0 {
+            posibles.sort_by_key(|k| self.campamentos.iter().position(|x| *x == k.campamento_id));
+            if let Some(k) = posibles.iter().find(|k| k.residentes < self.por_campamento) {
+                return Some(k.campamento_id.clone());
+            }
+        }
+        posibles.iter().min_by_key(|k| (k.residentes, k.campamento_id.clone())).map(|k| k.campamento_id.clone())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,8 +208,10 @@ pub struct Registro {
 }
 
 /// Lo que define las llegadas de una partida: `llegadas_hechas` es un índice de este plan, y `semilla` da además el horario de cada bot.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlanLlegadas {
+    #[serde(default)]
+    pub lugares: Lugares,
     pub total: u32,
     pub dias_llegada: f64,
     pub semilla: u64,
@@ -300,10 +334,10 @@ impl Proceso {
             Some(r) => r,
             None => Registro { mundo_hash: hash_mundo, serie, inicio_ms: reloj.mundo_ms(), llegadas_hechas: 0, reloj: cuenta_reloj, bots: Vec::new(), plan: None, libros: Default::default(), fallidas: 0 },
         };
-        let plan = registro.plan.unwrap_or(PlanLlegadas { total: cfg.total, dias_llegada: cfg.dias_llegada, semilla: cfg.semilla });
-        (cfg.total, cfg.dias_llegada, cfg.semilla) = (plan.total, plan.dias_llegada, plan.semilla);
+        let plan = registro.plan.clone().unwrap_or(PlanLlegadas { lugares: cfg.lugares.clone(), total: cfg.total, dias_llegada: cfg.dias_llegada, semilla: cfg.semilla });
+        (cfg.total, cfg.dias_llegada, cfg.semilla, cfg.lugares) = (plan.total, plan.dias_llegada, plan.semilla, plan.lugares.clone());
         if nuevo || registro.plan.is_none() {
-            registro.plan = Some(plan);
+            registro.plan = Some(plan.clone());
             registro.guardar(&cfg.registro)?;
         }
         let (parar, rx) = watch::channel(false);
@@ -414,16 +448,7 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
         let nacer = async {
             acceso::registrar(&cfg.servidor, &cuenta, &cfg.codigo_bots).await?;
             let mut p = Puerto::entrar(&cfg.servidor, cuenta.clone()).await?;
-            let elegido = campamento.clone().or_else(|| {
-                let mut c = p.bienvenida.campamentos_para_elegir.clone();
-                // Para pruebas, `BOTS_CAMPAMENTO_UNICO`: todas las llegadas nacen en el mismo campamento (el primero por id) y se tienen cerca para atacarse.
-                if std::env::var("BOTS_CAMPAMENTO_UNICO").is_ok() {
-                    c.sort_by(|a, b| a.campamento_id.cmp(&b.campamento_id));
-                } else {
-                    c.sort_by(|a, b| a.residentes.cmp(&b.residentes).then_with(|| a.campamento_id.cmp(&b.campamento_id)));
-                }
-                c.first().map(|c| c.campamento_id.clone())
-            });
+            let elegido = campamento.clone().or_else(|| cfg.lugares.elegir(&p.bienvenida.campamentos_para_elegir));
             let elegido = elegido.ok_or_else(|| Fallo::Registro("no hay campamentos donde nacer".into()))?;
             let r = p.actuar(O::CrearHeroe(OrdenCrearHeroe { display_name: crate::libro::nombre(l.grupo, n), campamento_id: elegido.clone(), ..Default::default() })).await?;
             let heroe = r.creadas.iter().find(|c| c.entidad == TipoEntidad::Heroe as i32).map(|c| c.id.clone());
@@ -630,8 +655,20 @@ mod pruebas {
         let viejo = r#"{"mundo_hash":"m","serie":"s","inicio_ms":1,"llegadas_hechas":2,"reloj":{"nick":"r","clave":"c"},"bots":[]}"#;
         let mut r: Registro = serde_json::from_str(viejo).unwrap();
         assert_eq!(r.plan, None);
-        r.plan = Some(PlanLlegadas { total: 12, dias_llegada: 1.5, semilla: 7 });
+        r.plan = Some(PlanLlegadas { lugares: Lugares { campamentos: vec!["camp-3".into()], por_campamento: 4 }, total: 12, dias_llegada: 1.5, semilla: 7 });
         let otra: Registro = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(otra.plan, r.plan);
+    }
+
+    #[test]
+    fn llena_los_campamentos_en_orden_y_deja_vacios_los_demas() {
+        let k = |id: &str, residentes| contrato::v1::CampamentoParaElegir { campamento_id: id.into(), residentes, ..Default::default() };
+        let c = [k("camp-1", 0), k("camp-3", 5), k("camp-7", 2)];
+        assert_eq!(Lugares::default().elegir(&c).as_deref(), Some("camp-1"), "sin lista, el que menos tiene");
+        let l = |por_campamento| Lugares { campamentos: vec!["camp-3".into(), "camp-7".into()], por_campamento };
+        assert_eq!(l(6).elegir(&c).as_deref(), Some("camp-3"), "el primero hasta llenarlo");
+        assert_eq!(l(5).elegir(&c).as_deref(), Some("camp-7"), "lleno, el siguiente");
+        assert_eq!(l(0).elegir(&c).as_deref(), Some("camp-7"), "sin tope, se reparten entre los de la lista");
+        assert_eq!(l(2).elegir(&c).as_deref(), Some("camp-7"), "todos llenos, el que menos tiene");
     }
 }

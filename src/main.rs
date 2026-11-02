@@ -1,5 +1,6 @@
 //! El proceso de bots contra un servidor. Por entorno: `BOTS_SERVIDOR` (127.0.0.1:7878), `CODIGO_REGISTRO_BOTS`, `BOTS_REGISTRO` (bots-registro.json), `BOTS_TOTAL` (30),
-//! `BOTS_DIAS_LLEGADA` (3), `BOTS_SEMILLA` (1), `BOTS_CADA_MS` (300000, de mundo) y `BOTS_HORARIO` (`por-semilla` o `siempre`). Ctrl+C los desconecta y para.
+//! `BOTS_DIAS_LLEGADA` (3), `BOTS_SEMILLA` (1), `BOTS_CADA_MS` (300000, de mundo), `BOTS_HORARIO` (`por-semilla` o `siempre`), `BOTS_CAMPAMENTOS` (`camp-3,camp-7`; sin ella, todos) y
+//! `BOTS_POR_CAMPAMENTO` (0). Ctrl+C los desconecta y para.
 //!
 //! Con `BOTS_TOKEN`, en cambio, es el servicio de bots de la consola de administración: escucha el canal de control en `BOTS_PUERTO` (0.0.0.0:4000) y arranca
 //! y para los bots desde allí (`control`); los registros van a `BOTS_REGISTROS` (.).
@@ -10,7 +11,7 @@ use bronce_age_bots_brain::{
     cerebro::Bot,
     control::{Ajustes, Poblacion, Servicio},
     mercenario::Mercenario,
-    runner::Config,
+    runner::{Config, Lugares},
     Proceso,
 };
 
@@ -30,12 +31,14 @@ async fn main() -> Result<(), String> {
         semilla: num("BOTS_SEMILLA", "1")? as u64,
         cada_ms: num("BOTS_CADA_MS", "300000")? as i64,
         siempre: mercenarios || var("BOTS_HORARIO", "por-semilla") == "siempre",
+        lugares: Lugares::del_entorno(),
     };
     let token = var("BOTS_TOKEN", "");
     if !token.is_empty() {
         let por_defecto = serde_json::json!({
             "servidor": format!("http://{}", cfg.servidor), "total": cfg.total, "diasLlegada": cfg.dias_llegada, "semilla": cfg.semilla,
             "cadaMs": cfg.cada_ms, "horario": if cfg.siempre { "siempre" } else { "por-semilla" },
+            "campamentos": cfg.lugares.campamentos, "porCampamento": cfg.lugares.por_campamento,
         });
         let s = Servicio::new(Ajustes { token, poblacion, codigo_bots: cfg.codigo_bots, registros: var("BOTS_REGISTROS", ".").into(), cada_ms: cfg.cada_ms, por_defecto });
         // El panel pasa solo el número de puerto.

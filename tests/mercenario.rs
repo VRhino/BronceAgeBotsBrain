@@ -11,7 +11,7 @@ use bronce_age_bots_brain::{
     acceso, datos,
     llegadas::{Llegada, Perfil},
     mapa, mercenario,
-    runner::{Config, Registro},
+    runner::{Config, Lugares, Registro},
     Cerebro, Contexto, Credenciales, Fallo, Proceso, Puerto,
 };
 use contrato::v1::{self as pb, entidad::Cuerpo, objetivo_mercenario::Tipo as Objetivo, orden::Cuerpo as O, orden_marchar_a, ubicacion_heroe::Donde, OrdenDeAdministracion, Punto, Resultado, TipoCliente, TipoEntidad};
@@ -92,7 +92,7 @@ impl Prueba {
             return None;
         };
         let ruta = datos.path().join("registro.json");
-        let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 1, dias_llegada: 1.0 / 86_400.0, semilla: 1, cada_ms: 1_000, siempre: true };
+        let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 1, dias_llegada: 1.0 / 86_400.0, semilla: 1, cada_ms: 1_000, siempre: true, lugares: Default::default() };
         let vistos: Vistos = Default::default();
         let proceso = Proceso::arrancar(cfg, Mira(vistos.clone())).await.expect("arrancar");
         let mut merc = None;
@@ -280,4 +280,20 @@ async fn guarda_la_plaza_y_va_donde_le_mandan() {
     aceptada(rey.actuar(O::OrdenarMercenario(o)).await.unwrap());
     p.hasta("llega al sitio", 120, |v| v.columna.as_ref().is_some_and(|c| ((c.1.x - destino.x) as f64).hypot((c.1.y - destino.y) as f64) < d.radio_encuentro as f64 + 1_000.0)).await;
     p.acabar().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn llena_sus_campamentos_en_orden() {
+    let datos = tempfile::tempdir().unwrap();
+    let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
+    let lugares = Lugares { campamentos: vec!["camp-5".into(), "camp-2".into()], por_campamento: 1 };
+    let cfg = Config { servidor: dir, codigo_bots: "bots".into(), registro: datos.path().join("registro.json"), total: 3, dias_llegada: 3.0 / 86_400.0, semilla: 1, cada_ms: 1_000, siempre: true, lugares };
+    let vistos: Vistos = Default::default();
+    let p = Proceso::arrancar(cfg, Mira(vistos.clone())).await.expect("arrancar");
+    let residencias = || vistos.lock().unwrap().values().filter_map(|v| v.residencia.clone()).collect::<Vec<_>>();
+    hasta("nacen los tres", 60, || residencias().len() == 3, &vistos).await;
+    let mut r = residencias();
+    r.sort();
+    p.parar().await.expect("parar");
+    assert_eq!(r, ["camp-2", "camp-2", "camp-5"], "uno llena el primero, y lleno todo, al que menos tiene");
 }

@@ -251,7 +251,8 @@ async fn reponer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fal
         *tenia = (*tenia).max(e.cantidad);
         if e.cantidad < *tenia {
             let o = O::ReclutarEnCampamento(pb::OrdenReclutarEnCampamento { tropa_id: e.tropa_id.clone(), pagar_con: Some("almacenPersonal".into()) });
-            ctx.intentar(&format!("reponer:{}", e.tropa_id), o, 6 * REINTENTO_MS).await?;
+            // Sin oro no lo vuelve a intentar hasta el día siguiente: lo gana con las rondas y los contratos.
+            ctx.intentar(&format!("reponer:{}", e.tropa_id), o, 24 * REINTENTO_MS).await?;
         }
     }
     Ok(())

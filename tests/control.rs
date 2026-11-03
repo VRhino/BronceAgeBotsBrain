@@ -134,3 +134,25 @@ async fn los_mercenarios_se_arrancan_y_se_paran_sin_tocar_a_los_libres() {
     estado(&mut libres, "los libres siguen", |e| e["fase"] == "corriendo").await;
     assert_eq!(mandar(&mut libres, json!({"id": 3, "accion": "parar"})).await["ok"], true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn el_registro_vive_en_la_carpeta_de_su_partida() {
+    let datos = tempfile::tempdir().unwrap();
+    let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
+    let registros = tempfile::tempdir().unwrap();
+    std::fs::create_dir(registros.path().join("tercios")).unwrap();
+    let mut ws = panel(registros.path(), Poblacion::Mercenarios).await;
+    let config = json!({"servidor": format!("http://{dir}"), "partida": "tercios", "total": 1, "diasLlegada": 1.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "siempre"});
+    assert_eq!(mandar(&mut ws, json!({"id": 2, "accion": "iniciar", "config": config})).await["ok"], true);
+    estado(&mut ws, "en marcha", |e| e["fase"] == "corriendo").await;
+    assert!(registros.path().join("tercios").join("mercs.json").exists());
+    assert_eq!(mandar(&mut ws, json!({"id": 3, "accion": "parar"})).await["ok"], true);
+    estado(&mut ws, "parado", |e| e["fase"] == "inactivo").await;
+
+    // Borrada la partida, un servicio nuevo no la retoma.
+    std::fs::write(registros.path().join("servicio-mercs.json"), config.to_string()).unwrap();
+    std::fs::remove_dir_all(registros.path().join("tercios")).unwrap();
+    let s = Servicio::new(Ajustes { token: "secreto".into(), poblacion: Poblacion::Mercenarios, codigo_bots: "bots".into(), registros: registros.path().into(), cada_ms: 500, por_defecto: json!({}) });
+    s.retomar().await;
+    assert!(!registros.path().join("servicio-mercs.json").exists());
+}

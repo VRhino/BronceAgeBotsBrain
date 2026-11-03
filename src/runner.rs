@@ -128,6 +128,7 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
     }
 }
 
+#[derive(Clone)]
 pub struct Config {
     /// `127.0.0.1:7878`.
     pub servidor: String,
@@ -325,7 +326,11 @@ impl Proceso {
                 c
             }
         };
-        let reloj = Puerto::entrar(&cfg.servidor, cuenta_reloj.clone()).await?;
+        // Las cuentas de un registro solo existen en el servidor de su partida: con otra, el servidor no las conoce.
+        let reloj = Puerto::entrar(&cfg.servidor, cuenta_reloj.clone()).await.map_err(|f| match f {
+            Fallo::Acceso { estado: 401, .. } if !nuevo => Fallo::Registro(format!("las cuentas de {} no existen en este servidor: es de otra partida; usa iniciar con la partida que está abierta", cfg.registro.display())),
+            f => f,
+        })?;
         let hash_mundo = reloj.bienvenida.mundo.as_ref().map(|m| m.hash.clone()).unwrap_or_default();
         let mut registro = match guardado {
             Some(r) if r.mundo_hash != hash_mundo => {

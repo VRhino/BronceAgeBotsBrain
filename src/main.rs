@@ -3,7 +3,7 @@
 //! `BOTS_POR_CAMPAMENTO` (0). Ctrl+C los desconecta y para.
 //!
 //! Con `BOTS_TOKEN`, en cambio, es el servicio de bots de la consola de administración: escucha el canal de control en `BOTS_PUERTO` (0.0.0.0:4000) y arranca
-//! y para los bots desde allí (`control`); los registros van a `BOTS_REGISTROS` (.).
+//! y para los bots desde allí (`control`); los registros van a `BOTS_REGISTROS` (.): dentro de la carpeta de cada partida, si existe (`partidas/<nombre>/bots.json` del motor).
 //!
 //! `BOTS_POBLACION=mercenarios` lleva a los mercenarios en vez de a los bots libres: otro proceso, con su puerto (por defecto 4001), su registro y su plan de llegadas, que empieza en 0.
 

@@ -3,13 +3,16 @@
 //! y escribe el informe: una fila por día con lo que ve `ADMIN` y, al final, las órdenes de los bots por resultado.
 //!
 //! Por entorno: `BRONZEAGE_SERVIDOR_BIN` (`target/motor/release/bronzeage-servidor`), `BRONZEAGE_MUNDO` (`../BronzeAgeFase0/generador/salida/mundo`), `PARTIDA_DIAS` (3),
-//! `PARTIDA_FACTOR` (1440: un día de mundo por minuto), `BOTS_TOTAL` (30), `BOTS_DIAS_LLEGADA` (1), `BOTS_SEMILLA` (1), `BOTS_CAMPAMENTOS` y `BOTS_POR_CAMPAMENTO` (donde nacen), `PARTIDA_SALIDA` (`partidas`).
+//! `PARTIDA_FACTOR` (1440: un día de mundo por minuto), `BOTS_TOTAL` (30), `BOTS_DIAS_LLEGADA` (1), `BOTS_SEMILLA` (1), `BOTS_CAMPAMENTOS` y `BOTS_POR_CAMPAMENTO` (donde nacen), `PARTIDA_MERCENARIOS` (0: cuántos mercenarios llegan, en los mismos
+//! campamentos y días), `PARTIDA_SALIDA` (`partidas`). Escribe además `campamentos.json`, con dónde está cada campamento, para elegir una región.
 
 use std::{collections::BTreeMap, fmt::Write as _, process::Stdio, time::Duration};
 
 use bronce_age_bots_brain::{
     acceso,
     cerebro::Bot,
+    mapa,
+    mercenario::Mercenario,
     puerto,
     runner::{Config, Lugares},
     Credenciales, Proceso, Puerto,
@@ -150,7 +153,20 @@ async fn main() -> Result<(), String> {
         lugares: Lugares::del_entorno(),
     };
     let _ = std::fs::remove_file(&cfg.registro);
+    let m = mapa::de(&admin).await.map_err(|f| format!("{f:?}"))?;
+    let campamentos: Vec<_> = m.campamentos.iter().enumerate().map(|(i, p)| json!({"id": format!("camp-{i}"), "x": p.x, "y": p.y})).collect();
+    std::fs::write(salida.join("campamentos.json"), serde_json::to_string_pretty(&campamentos).unwrap()).map_err(|e| e.to_string())?;
+    let mercenarios = num("PARTIDA_MERCENARIOS", "0")? as u32;
+    let mut cfg_mercs = cfg.clone();
     let p = Proceso::arrancar(cfg, Bot).await.map_err(|f| format!("{f:?}"))?;
+    let pm = if mercenarios > 0 {
+        cfg_mercs.registro = salida.join(format!("mercs-{semilla}.json"));
+        (cfg_mercs.total, cfg_mercs.siempre) = (mercenarios, true);
+        let _ = std::fs::remove_file(&cfg_mercs.registro);
+        Some(Proceso::arrancar(cfg_mercs, Mercenario).await.map_err(|f| format!("{f:?}"))?)
+    } else {
+        None
+    };
 
     let inicio = admin.mundo_ms();
     let mut filas = vec![foto(&admin, 0)];
@@ -172,6 +188,9 @@ async fn main() -> Result<(), String> {
     }
     let medido = mediciones(&admin);
     p.parar().await.map_err(|f| format!("{f:?}"))?;
+    if let Some(pm) = pm {
+        pm.parar().await.map_err(|f| format!("{f:?}"))?;
+    }
     admin.cerrar().await;
     let _ = servidor.kill().await;
 

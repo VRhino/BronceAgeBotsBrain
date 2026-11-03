@@ -249,6 +249,11 @@ impl Servicio {
     pub async fn retomar(self: &Arc<Self>) {
         let Ok(t) = std::fs::read_to_string(self.ruta_en_marcha()) else { return };
         match serde_json::from_str::<ConfigBots>(&t) {
+            // Una partida borrada no se retoma: sus cuentas ya no existen.
+            Ok(c) if !self.ruta_registro(&c.partida).exists() => {
+                let _ = std::fs::remove_file(self.ruta_en_marcha());
+                self.registrar("info", format!("la partida {} ya no tiene registro de bots: no se retoma", c.partida));
+            }
             Ok(c) => {
                 self.registrar("info", format!("retomando los bots de la partida {}", c.partida));
                 let mut i = self.interno.lock().await;
@@ -318,9 +323,17 @@ impl Servicio {
         });
     }
 
+    /// El registro de una partida. Si `BOTS_REGISTROS` tiene una carpeta con su nombre (la de la partida del motor, `partidas/<nombre>/`), va dentro: borrar la partida lo borra.
+    /// Si no, en `BOTS_REGISTROS` mismo, con el nombre de la partida.
     fn ruta_registro(&self, partida: &str) -> PathBuf {
         let limpia: String = partida.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        self.ajustes.registros.join(format!("{}-{limpia}.json", self.ajustes.poblacion.prefijo()))
+        let prefijo = self.ajustes.poblacion.prefijo();
+        let carpeta = self.ajustes.registros.join(&limpia);
+        if carpeta.is_dir() {
+            carpeta.join(format!("{prefijo}.json"))
+        } else {
+            self.ajustes.registros.join(format!("{prefijo}-{limpia}.json"))
+        }
     }
 
     async fn comando(self: Arc<Self>, v: &Value) -> Result<Value, String> {

@@ -141,11 +141,20 @@ async fn el_registro_vive_en_la_carpeta_de_su_partida() {
     let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
     let registros = tempfile::tempdir().unwrap();
     std::fs::create_dir(registros.path().join("tercios")).unwrap();
+    // El admin manda el id de la partida; la carpeta lleva su nombre y el id dentro.
+    std::fs::create_dir(registros.path().join("otra")).unwrap();
+    std::fs::write(registros.path().join("otra").join("partida.id"), "p-1234\n").unwrap();
     let mut ws = panel(registros.path(), Poblacion::Mercenarios).await;
     let config = json!({"servidor": format!("http://{dir}"), "partida": "tercios", "total": 1, "diasLlegada": 1.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "siempre"});
     assert_eq!(mandar(&mut ws, json!({"id": 2, "accion": "iniciar", "config": config})).await["ok"], true);
     estado(&mut ws, "en marcha", |e| e["fase"] == "corriendo").await;
     assert!(registros.path().join("tercios").join("mercs.json").exists());
+    let mut libres = panel(registros.path(), Poblacion::Libres).await;
+    let por_id = json!({"servidor": format!("http://{dir}"), "partida": "p-1234", "total": 1, "diasLlegada": 1.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "siempre"});
+    assert_eq!(mandar(&mut libres, json!({"id": 2, "accion": "iniciar", "config": por_id})).await["ok"], true);
+    estado(&mut libres, "en marcha por id", |e| e["fase"] == "corriendo").await;
+    assert!(registros.path().join("otra").join("bots.json").exists());
+    assert_eq!(mandar(&mut libres, json!({"id": 3, "accion": "parar"})).await["ok"], true);
     assert_eq!(mandar(&mut ws, json!({"id": 3, "accion": "parar"})).await["ok"], true);
     estado(&mut ws, "parado", |e| e["fase"] == "inactivo").await;
 

@@ -323,16 +323,17 @@ impl Servicio {
         });
     }
 
-    /// El registro de una partida. Si `BOTS_REGISTROS` tiene una carpeta con su nombre (la de la partida del motor, `partidas/<nombre>/`), va dentro: borrar la partida lo borra.
-    /// Si no, en `BOTS_REGISTROS` mismo, con el nombre de la partida.
+    /// El registro de una partida. Si `BOTS_REGISTROS` es la carpeta de partidas del motor, va dentro de la carpeta de la suya: la que lleva su nombre o la cuyo `partida.id`
+    /// es ese id (el admin manda el id de la partida, no el nombre de su carpeta). Así, borrar la partida lo borra. Si no hay ninguna, en `BOTS_REGISTROS` mismo.
     fn ruta_registro(&self, partida: &str) -> PathBuf {
         let limpia: String = partida.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let prefijo = self.ajustes.poblacion.prefijo();
-        let carpeta = self.ajustes.registros.join(&limpia);
-        if carpeta.is_dir() {
-            carpeta.join(format!("{prefijo}.json"))
-        } else {
-            self.ajustes.registros.join(format!("{prefijo}-{limpia}.json"))
+        let r = &self.ajustes.registros;
+        let suya = |d: &PathBuf| d.file_name().is_some_and(|n| n == limpia.as_str()) || std::fs::read_to_string(d.join("partida.id")).is_ok_and(|id| id.trim() == partida);
+        let carpeta = std::fs::read_dir(r).into_iter().flatten().flatten().map(|e| e.path()).find(|d| d.is_dir() && suya(d));
+        match carpeta {
+            Some(c) => c.join(format!("{prefijo}.json")),
+            None => r.join(format!("{prefijo}-{limpia}.json")),
         }
     }
 

@@ -150,7 +150,7 @@ impl Prueba {
     /// Le contrata para `trabajo` sobre `objetivo`, un día: el de tres no cabe en un carro.
     async fn contratar(&self, rey: &mut Puerto, trabajo: &str, objetivo: Objetivo) {
         let objetivo = Some(pb::ObjetivoMercenario { tipo: Some(objetivo) });
-        aceptada(rey.actuar(O::ContratarMercenario(pb::OrdenContratarMercenario { mercenario_id: self.merc.clone(), trabajo: trabajo.into(), objetivo, plazo_dias: Some(1), residencia_asentamiento_id: None })).await.unwrap());
+        aceptada(rey.actuar(O::ContratarMercenario(pb::OrdenContratarMercenario { mercenario_id: self.merc.clone(), trabajo: trabajo.into(), objetivo, plazo_dias: Some(1), residencia_asentamiento_id: None, pagar_con: None })).await.unwrap());
     }
 }
 
@@ -263,7 +263,7 @@ async fn guarda_la_plaza_y_va_donde_le_mandan() {
     let mut firmado = false;
     for _ in 0..1200 {
         rey.atender(Duration::from_millis(100)).await.unwrap();
-        let o = O::ContratarMercenario(pb::OrdenContratarMercenario { mercenario_id: p.merc.clone(), trabajo: "defender".into(), objetivo: objetivo.clone(), plazo_dias: Some(1), residencia_asentamiento_id: None });
+        let o = O::ContratarMercenario(pb::OrdenContratarMercenario { mercenario_id: p.merc.clone(), trabajo: "defender".into(), objetivo: objetivo.clone(), plazo_dias: Some(1), residencia_asentamiento_id: None, pagar_con: None });
         if rey.actuar(o).await.unwrap().resultado == Resultado::OrdenAceptada as i32 {
             firmado = true;
             break;

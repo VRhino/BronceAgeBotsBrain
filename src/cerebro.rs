@@ -71,7 +71,7 @@ enum Plan {
     /// Lleva la Caravana de Fundación a `sitio` para fundar; `intentos`, los sitios donde `fundar` ya dijo que no.
     Fundar { sitio: Punto, intentos: u32 },
     /// Sale a fundar en grupo: espera en la puerta, desde `desde`, a que se le unan `cuantos` (la caravana se defiende con el poder de la columna que la lleva).
-    EsperarFundar { cuantos: usize, desde: i64 },
+    EsperarFundar { cuantos: usize, desde: i64, inicio: i64 },
 }
 
 /// Lo que se cuentan los bots de una Facción: los bandidos que vieron (los campamentos de bandidos no tienen memoria en la vista) y quién explora qué anillo.
@@ -743,12 +743,26 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         }
         Some(Plan::Mudarse) => ctx.memoria.plan = Some(Plan::Mudarse),
         Some(Plan::Fundar { sitio, intentos }) => fundar(ctx, d, sitio, intentos, aqui, parada).await?,
-        Some(Plan::EsperarFundar { cuantos, desde }) if col.participantes.len() < cuantos && ctx.ahora_ms - desde < ESPERA_GRUPO_MS => {
-            ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde });
+        Some(Plan::EsperarFundar { cuantos, desde, inicio }) if col.participantes.len() < cuantos && ctx.ahora_ms - desde < ESPERA_GRUPO_MS => {
+            ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde, inicio });
         }
-        Some(Plan::EsperarFundar { .. }) => {
-            ctx.con_pizarra(|p| p.salidas.remove(casa));
-            marchar_a_fundar(ctx, d, &puerta).await?;
+        Some(Plan::EsperarFundar { inicio, .. }) => {
+            // Sale con lo que de verdad lleva la columna, no con lo que prometían los listos: si no puede con el camino, sigue esperando a más compañeros, hasta un tope.
+            // ponytail: supone que cada compañero trae lo mismo que él (la tropa de los demás no siempre está a la vista).
+            let t = ctx.ahora_ms;
+            let poder = (poder_en_columna(d, ctx.puerto.observar(), &yo, &col.id) + d.poder_por_heroe) * col.participantes.len().max(1) as u32;
+            if !marchar_a_fundar(ctx, d, &puerta, poder).await? {
+                if t - inicio < balance::ESPERA_PARA_FUNDAR_MS {
+                    let (c, y) = (casa.to_string(), yo.clone());
+                    ctx.con_pizarra(|p| p.salidas.insert(c, (col.id.clone(), y, t + ESPERA_GRUPO_MS)));
+                    let cuantos = col.participantes.len() + 1;
+                    ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde: t, inicio });
+                } else {
+                    ctx.con_pizarra(|p| p.salidas.remove(casa));
+                }
+            } else {
+                ctx.con_pizarra(|p| p.salidas.remove(casa));
+            }
         }
         _ => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
     }
@@ -854,12 +868,15 @@ pub(crate) async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, 
     Ok(candidatos.iter().find(|p| mapa.viable(p, d.radio_inicial, d.techo_nivel_1)).or(candidatos.first()).cloned())
 }
 
-/// Entre los sitios para fundar que encuentra, el del camino con menos bandidos conocidos a su paso.
-async fn sitio_seguro<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto) -> Result<Option<Punto>, Fallo> {
+/// Entre los sitios para fundar que encuentra y a los que `poder` llega sin que lo pare el peor bandido del camino, el del camino con menos bandidos conocidos a su paso.
+async fn sitio_seguro<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto, poder: u32) -> Result<Option<Punto>, Fallo> {
     let anillo = (d.anillo.0.max(d.exclusion_campamento), d.anillo.1 + balance::FUNDAR_MAS_ALLA);
     let mut mejor: Option<(usize, Punto)> = None;
     for _ in 0..balance::SITIOS_A_COMPARAR {
         let Some(s) = sitio_para_fundar(ctx, d, puerta, anillo).await? else { continue };
+        if !camino_seguro(ctx, poder, puerta, &s) {
+            continue;
+        }
         let peligro = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, _)| cerca_del_camino(q, puerta, &s, balance::RADIO_ACOSO)).count());
         if mejor.as_ref().is_none_or(|(n, _)| peligro < *n) {
             mejor = Some((peligro, s));
@@ -901,13 +918,13 @@ async fn salir_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str
     ctx.puerto.actuar(O::RepostarEnCampamento(pb::OrdenRepostarEnCampamento { campamento_id: Some(casa.into()) })).await?;
     if let Some(col) = columna(ctx.puerto.observar(), &yo) {
         ctx.con_pizarra(|p| p.salidas.insert(casa.into(), (col.id, yo, t + ESPERA_GRUPO_MS)));
-        ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde: t });
+        ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde: t, inicio: t });
     }
     Ok(())
 }
 
-/// Con el grupo en la columna (o sin más que esperar): a un sitio fundable del anillo al que se pueda llegar.
-async fn marchar_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto) -> Result<(), Fallo> {
+/// Con el grupo en la columna (o sin más que esperar): a un sitio fundable del anillo al que se pueda llegar y cuyo camino pueda pasar `poder`. ¿Ha salido?
+async fn marchar_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto, poder: u32) -> Result<bool, Fallo> {
     let yo = ctx.yo.to_string();
     if std::env::var("BOTS_DEPURA").is_ok() {
         let col = columna(ctx.puerto.observar(), &yo);
@@ -916,13 +933,13 @@ async fn marchar_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     }
     // Un sitio fundable, más allá del anillo de bandidos, al que se pueda llegar (sin camino, `ruta.imposible`).
     for _ in 0..8 {
-        let Some(sitio) = sitio_seguro(ctx, d, puerta).await? else { break };
+        let Some(sitio) = sitio_seguro(ctx, d, puerta, poder).await? else { break };
         if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: a_punto(sitio.clone()) })).await?.resultado == Resultado::OrdenAceptada as i32 {
             ctx.memoria.plan = Some(Plan::Fundar { sitio, intentos: 0 });
-            break;
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Con la caravana enganchada: de camino, sigue; parado, funda donde está. Si `fundar` dice que no, prueba otro sitio cerca, hasta [`INTENTOS_DE_FUNDAR`]; después vuelve.

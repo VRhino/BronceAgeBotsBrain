@@ -125,6 +125,10 @@ pub struct Pizarra {
     ingresos: BTreeMap<String, u32>,
     /// Las veces que a la Facción, aún sin plaza, le ha salido mal fundar.
     fracasos_fundar: u32,
+    /// Cuántos eventos de cada tipo ha tenido la Facción ([`evento`]): reuniones, grupos que salen o se deshacen, uniones, despertares... Para el panel.
+    pub(crate) cuentas: BTreeMap<String, u64>,
+    /// Los hechos que ya despertaron a alguien: los oyen varios bots de la Facción y basta con una vez.
+    oidos: std::collections::VecDeque<u64>,
 }
 
 /// El cerebro de los bots.
@@ -155,11 +159,31 @@ impl Cerebro for Bot {
     /// Lo que despierta a los compañeros en cuanto se oye: una batalla en una plaza suya llama a quienes viven en ella (a defenderla), y una plaza fundada, a los que aún
     /// esperan en un campamento (a mudarse).
     fn oir(h: &pb::EventoDominio, p: &mut Pizarra) -> Vec<String> {
-        match h.codigo.as_str() {
+        let huella = crate::azar::hash(&format!("{}|{}|{:?}|{:?}", h.codigo, h.en_ms, h.asentamiento_id, h.heroes_ids));
+        if p.oidos.contains(&huella) {
+            return Vec::new();
+        }
+        p.oidos.push_back(huella);
+        if p.oidos.len() > 256 {
+            p.oidos.pop_front();
+        }
+        let despiertan: Vec<String> = match h.codigo.as_str() {
             "batalla.abierta" => h.asentamiento_id.as_ref().map(|x| p.residencias.iter().filter(|(_, r)| *r == x).map(|(h, _)| h.clone()).collect()).unwrap_or_default(),
             "fundacion.asentamiento_fundado" => p.listos.keys().cloned().collect(),
             _ => Vec::new(),
+        };
+        if !despiertan.is_empty() {
+            *p.cuentas.entry("despertar".into()).or_default() += 1;
         }
+        despiertan
+    }
+
+    fn resumen(p: &Pizarra, t: i64) -> serde_json::Value {
+        resumen_de_pizarra(p, t)
+    }
+
+    fn detalle(p: &Pizarra, t: i64) -> serde_json::Value {
+        detalle_de_pizarra(p, t)
     }
 
     fn volcar(m: &Memoria) -> serde_json::Value {
@@ -172,6 +196,77 @@ impl Cerebro for Bot {
         }
         v
     }
+}
+
+/// Lo que el panel ve de una pizarra cada 2 s (`PizarraInfo` del contrato de control): lo que ya pinta (encargos, bandidos, salidas, anillos, listos, residencias) y,
+/// además, el tablero entero, la rejilla, los contadores de cooperación y la relación con las demás Facciones.
+pub(crate) fn resumen_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
+    let tareas: Vec<_> = p.tablero.tareas().iter().filter(|(_, x)| x.hasta > t).collect();
+    let reuniones: Vec<_> = tareas.iter().filter_map(|(k, x)| x.reunion.as_ref().filter(|r| r.hasta > t).map(|r| (k, x, r))).collect();
+    let v = vida_media(p.rey.as_deref());
+    json!({
+        "encargos": tareas.iter().map(|(k, x)| json!({"clave": k, "heroeId": x.lider, "hasta": x.hasta})).collect::<Vec<_>>(),
+        "bandidos": p.bandidos.len(),
+        "salidas": reuniones.len(),
+        "explorados": p.explorado.len(),
+        "detalle": {
+            "bandidosVistos": p.bandidos.iter().map(|(id, (q, poder, visto))| json!({"id": id, "x": q.x, "y": q.y, "poder": poder, "vistoEn": visto})).collect::<Vec<_>>(),
+            "salidasAbiertas": reuniones.iter().map(|(k, x, r)| json!({
+                "campamentoId": r.puerta, "ejercitoId": r.columna, "liderId": x.lider, "hasta": r.hasta, "para": if k.starts_with("fundar:") { "fundar" } else if k.starts_with("campana:") { "campana" } else { "cazar" },
+                "tarea": k, "objetivo": r.objetivo, "unidos": r.unidos, "fuerza": r.fuerza,
+            })).collect::<Vec<_>>(),
+            "exploradosEn": p.explorado.iter().map(|(k, en)| json!({"campamentoId": k, "en": en})).collect::<Vec<_>>(),
+            "residencias": p.residencias.iter().map(|(h, r)| json!({"heroeId": h, "plazaId": r})).collect::<Vec<_>>(),
+            "listos": p.listos.iter().map(|(h, (k, poder, hasta))| json!({"heroeId": h, "campamentoId": k, "conRacion": *poder > 0, "poder": poder, "hasta": hasta})).collect::<Vec<_>>(),
+        },
+        "rejilla": {"vistas": p.rejilla.len(), "apartadas": tareas.iter().filter(|(k, _)| k.starts_with("casilla:")).count()},
+        "cooperacion": p.cuentas,
+        "relaciones": p.libro.paginas.keys().map(|f| (f.clone(), json!({"puntaje": p.libro.relacion(f, t, v), "estado": p.libro.estado(f, t, v)}))).collect::<serde_json::Map<_, _>>(),
+        "rey": p.rey,
+        "estanoVisto": p.libro.estano_visto.len(),
+        "fracasosFundar": p.fracasos_fundar,
+    })
+}
+
+/// La pizarra entera, para el panel a petición: el resumen y todo lo demás que la Facción sabe y decide, con su libro de agravios y lo que pesa cada asiento hoy.
+pub(crate) fn detalle_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
+    let v = vida_media(p.rey.as_deref());
+    let punto = |q: &Punto| json!({"x": q.x, "y": q.y});
+    json!({
+        "resumen": resumen_de_pizarra(p, t),
+        "tablero": p.tablero.tareas().iter().map(|(k, x)| json!({
+            "clave": k, "liderId": x.lider, "hasta": x.hasta,
+            "reunion": x.reunion.as_ref().map(|r| json!({"puerta": r.puerta, "columna": r.columna, "objetivo": r.objetivo, "hasta": r.hasta, "unidos": r.unidos, "fuerza": r.fuerza})),
+        })).collect::<Vec<_>>(),
+        "rejilla": {"lado": balance::CASILLA, "casillas": p.rejilla.iter().map(|((x, y), en)| json!([x, y, en])).collect::<Vec<_>>()},
+        "defensas": p.defensas.iter().map(|(id, (poder, heroes, visto))| (id.clone(), json!({"poder": poder, "heroes": heroes, "vistoEn": visto}))).collect::<serde_json::Map<_, _>>(),
+        "ajenas": p.ajenas.iter().map(|(id, (f, q))| (id.clone(), json!({"faccionId": f, "posicion": punto(q)}))).collect::<serde_json::Map<_, _>>(),
+        "pueblos": p.pueblos.iter().map(|(id, (madre, f, q, defendido))| (id.clone(), json!({"madreId": madre, "faccionId": f, "posicion": punto(q), "defendido": defendido}))).collect::<serde_json::Map<_, _>>(),
+        "niveles": p.niveles,
+        "vetos": p.vetos.iter().filter(|(_, h)| **h > t).map(|(k, h)| (k.clone(), json!(h))).collect::<serde_json::Map<_, _>>(),
+        "acuerdos": p.acuerdos,
+        "jurados": p.jurados,
+        "plazasPropias": p.plazas_propias,
+        "porRenombrar": p.por_renombrar,
+        "intel": {"dia": p.intel.0, "compras": p.intel.1},
+        "repasadoEn": p.repasado_en,
+        "ingresos": p.ingresos,
+        "libro": p.libro,
+        "relaciones": p.libro.paginas.iter().map(|(f, pagina)| (f.clone(), json!({
+            "puntaje": p.libro.relacion(f, t, v),
+            "estado": p.libro.estado(f, t, v),
+            "asientos": pagina.vigentes(t, v).into_iter().map(|(a, peso)| json!({"asiento": a, "peso": peso})).collect::<Vec<_>>(),
+            "traicion": pagina.traicion,
+            "confianzaHasta": pagina.confianza_hasta,
+        }))).collect::<serde_json::Map<_, _>>(),
+        "vidaMediaMs": v,
+    })
+}
+
+/// Un evento de su Facción para el panel: lo cuenta en su pizarra y lo manda en vivo.
+pub(crate) fn evento<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, tipo: &str, texto: String, datos: serde_json::Value) {
+    ctx.con_pizarra(|p| *p.cuentas.entry(tipo.into()).or_default() += 1);
+    ctx.evento(tipo, texto, datos);
 }
 
 impl Plan {
@@ -276,13 +371,14 @@ pub(crate) fn centro_de_casilla((cx, cy): (i64, i64)) -> Punto {
     Punto { x: cx * l + l / 2, y: cy * l + l / 2 }
 }
 
-/// Las casillas cuyo centro cae en el cuadrado que se ve desde `p` (de `mira` a cada lado) quedan vistas en `t`.
+/// Las casillas que caen enteras en el círculo de radio `mira` alrededor de `p` (su centro, a menos de `mira` menos media casilla) quedan vistas en `t`: es lo que se ve
+/// de seguro, también el estaño, que se apunta en ese círculo. Lo que se ve de las esquinas del cuadrado de la vista no cuenta.
 pub(crate) fn marcar_vistas(rejilla: &mut BTreeMap<(i64, i64), i64>, p: &Punto, mira: i64, t: i64) {
     let (a, b) = (casilla(&Punto { x: p.x - mira, y: p.y - mira }), casilla(&Punto { x: p.x + mira, y: p.y + mira }));
     for cx in a.0..=b.0 {
         for cy in a.1..=b.1 {
             let c = centro_de_casilla((cx, cy));
-            if (c.x - p.x).abs() <= mira && (c.y - p.y).abs() <= mira {
+            if distancia(&c, p) <= mira - balance::CASILLA / 2 {
                 rejilla.insert((cx, cy), t);
             }
         }
@@ -331,7 +427,8 @@ pub(crate) fn poder_de_columna(d: &Datos, a: &Almacen, col: &pb::Ejercito) -> u3
 /// viven en esa plaza o esperan listos en ese campamento. Es el evento «salgo; quien venga, que se una». ¿La abre?
 pub(crate) fn reunir<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, clave: &str, puerta: &str, columna: &str, objetivo: &str, espera_ms: i64) -> bool {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
-    let (abierta, vecinos) = ctx.con_pizarra(|p| {
+    let (abierta, nueva, vecinos) = ctx.con_pizarra(|p| {
+        let nueva = p.tablero.tareas().get(clave).is_none_or(|x| x.reunion.is_none() || x.lider != yo || x.hasta <= t);
         let abierta = p.tablero.reunir(clave, &yo, puerta, columna, objetivo, t, t + espera_ms, t + balance::TAREA_VALE_MS);
         let vecinos: Vec<String> = p
             .residencias
@@ -340,9 +437,13 @@ pub(crate) fn reunir<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, clave: &str, puer
             .map(|(h, _)| h.clone())
             .chain(p.listos.iter().filter(|(_, (k, _, hasta))| k == puerta && *hasta > t).map(|(h, _)| h.clone()))
             .collect();
-        (abierta, vecinos)
+        (abierta, nueva, vecinos)
     });
     if abierta {
+        if nueva {
+            let datos = json!({"tarea": clave, "puerta": puerta, "columna": columna, "objetivo": objetivo, "despertados": vecinos});
+            evento(ctx, "reunion", format!("reúne un grupo en {puerta} para {clave} y despierta a {}", vecinos.len()), datos);
+        }
         ctx.avisar(vecinos);
     }
     abierta
@@ -373,13 +474,18 @@ pub(crate) fn decidir_grupo<C: Tipos + ?Sized>(
 ) -> Grupo {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     let Some(col) = columna(ctx.puerto.observar(), &yo) else { return Grupo::Deshacer };
-    let fuerte = basta(poder_de_columna(d, ctx.puerto.observar(), &col));
-    let completo = cuantos > 0 && col.participantes.len() >= cuantos;
+    let poder = poder_de_columna(d, ctx.puerto.observar(), &col);
+    let fuerte = basta(poder);
+    let unidos = col.participantes.len();
+    ctx.con_pizarra(|p| p.tablero.anotar_fuerza(puerta, &yo, unidos, poder));
+    let completo = cuantos > 0 && unidos >= cuantos;
     if ctx.con_pizarra(|p| p.tablero.reuniendo(puerta, &yo, t)) && !(completo && fuerte) {
         return Grupo::Esperar;
     }
+    let datos = json!({"tarea": clave, "puerta": puerta, "objetivo": objetivo, "unidos": unidos, "fuerza": poder, "esperaMs": t - inicio});
     if fuerte {
         ctx.con_pizarra(|p| p.tablero.cerrar_reunion(puerta, &yo));
+        evento(ctx, "grupo_sale", format!("sale de {puerta} para {clave} con {unidos} héroes y fuerza {poder}"), datos);
         return Grupo::Salir;
     }
     if t - inicio < tope && reunir(ctx, clave, puerta, &col.id, objetivo, espera_ms) {
@@ -389,6 +495,7 @@ pub(crate) fn decidir_grupo<C: Tipos + ?Sized>(
         p.tablero.cerrar_reunion(puerta, &yo);
         p.tablero.soltar(clave, &yo);
     });
+    evento(ctx, "grupo_se_deshace", format!("se deshace en {puerta}: {unidos} héroes y fuerza {poder} no bastan para {clave}"), datos);
     Grupo::Deshacer
 }
 
@@ -561,6 +668,7 @@ async fn sin_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: p
         if let Some(destino) = rendirse(ctx, &faccion_id) {
             let r = ctx.intentar("dejar_faccion", O::DejarFaccion(pb::OrdenDejarFaccion {}), ESPERA_TRAS_RECHAZO_MS).await?;
             if aceptada(&r) {
+                evento(ctx, "se_rinde", format!("deja {faccion_id}, que no logra fundar, para pedir entrar en {destino}"), json!({"destino": destino}));
                 ctx.memoria.destino = Some(destino);
                 ctx.memoria.plan = None;
             }
@@ -737,8 +845,11 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     let salida = ctx.con_pizarra(|p| p.tablero.a_unirse(casa, &yo, t).map(|(e, _)| e));
     if let Some(ejercito_id) = salida {
         if poder > 0 && salir(ctx, casa, true).await? {
-            let r = ctx.puerto.actuar(O::UnirseEnCampo(pb::OrdenUnirseEnCampo { ejercito_id, heroe_id: yo.clone() })).await?;
+            let r = ctx.puerto.actuar(O::UnirseEnCampo(pb::OrdenUnirseEnCampo { ejercito_id: ejercito_id.clone(), heroe_id: yo.clone() })).await?;
             ctx.memoria.plan = (r.resultado == Resultado::OrdenAceptada as i32).then_some(Plan::Unirse { salio: false });
+            if ctx.memoria.plan.is_some() {
+                evento(ctx, "se_une", format!("se une a {ejercito_id} en {casa}"), json!({"columna": ejercito_id, "puerta": casa}));
+            }
         }
         return Ok(());
     }
@@ -1123,6 +1234,7 @@ async fn fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, sitio: 
         matches!(c, Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.titular_id.as_deref() == Some(yo) && x.estado == pb::EstadoCaravana::CaravanaAdjunta as i32)
     });
     if lleva && ctx.puerto.actuar(O::Fundar(pb::OrdenFundar {})).await?.resultado == Resultado::OrdenAceptada as i32 {
+        evento(ctx, "funda", format!("funda en ({}, {}) desde el campamento", aqui.x / 1000, aqui.y / 1000), json!({"x": aqui.x, "y": aqui.y}));
         if let Some(f) = ctx.faccion() {
             ctx.pedir_refuerzos(&f);
         }
@@ -1143,14 +1255,39 @@ mod rejilla {
     use super::*;
 
     #[test]
-    fn lo_que_se_ve_queda_visto_en_las_casillas_cuyo_centro_cae_dentro() {
+    fn lo_que_se_ve_queda_visto_en_las_casillas_enteras_del_circulo() {
         let mut r = BTreeMap::new();
         marcar_vistas(&mut r, &Punto { x: 0, y: 0 }, 45_000, 7);
-        // Centros a −30, −10, 10 y 30 mil en cada eje: 4 × 4.
-        assert_eq!(r.len(), 16);
+        // Centros a −30, −10, 10 y 30 mil en cada eje, dentro de 35 mil del centro: 4 × 4 menos las cuatro esquinas.
+        assert_eq!(r.len(), 12);
+        assert!(r.contains_key(&(1, 0)) && !r.contains_key(&(1, 1)), "(30, 10) entra; (30, 30) no");
         assert_eq!(r.get(&(0, 0)), Some(&7));
-        assert!(r.contains_key(&(-2, 1)) && !r.contains_key(&(2, 0)) && !r.contains_key(&(-3, 0)));
+        assert!(r.contains_key(&(-2, 0)) && !r.contains_key(&(-2, 1)) && !r.contains_key(&(2, 0)) && !r.contains_key(&(-3, 0)));
         assert_eq!(casilla(&Punto { x: -1, y: 19_999 }), (-1, 0));
         assert_eq!(centro_de_casilla((-1, 0)), Punto { x: -10_000, y: 10_000 });
+    }
+}
+
+#[cfg(test)]
+mod panel {
+    use super::*;
+
+    #[test]
+    fn la_pizarra_sale_con_lo_que_el_panel_ya_pinta_y_con_el_tablero() {
+        let mut p = Pizarra::default();
+        p.tablero.tomar("cazar:b1", "h1", 0, 100);
+        p.tablero.reunir("campana:as-9", "h2", "as-1", "ej-1", "as-9", 0, 50, 100);
+        p.tablero.anotar_fuerza("as-1", "h2", 3, 420);
+        p.bandidos.insert("b1".into(), (Punto { x: 1, y: 2 }, 50, 0));
+        let r = resumen_de_pizarra(&p, 10);
+        assert_eq!(r["encargos"].as_array().map(Vec::len), Some(2));
+        assert_eq!(r["bandidos"], 1);
+        assert_eq!(r["salidas"], 1);
+        let s = &r["detalle"]["salidasAbiertas"][0];
+        assert_eq!((s["campamentoId"].as_str(), s["ejercitoId"].as_str(), s["unidos"].as_u64(), s["fuerza"].as_u64()), (Some("as-1"), Some("ej-1"), Some(3), Some(420)));
+        assert!(r["detalle"]["listos"].is_array() && r["detalle"]["residencias"].is_array() && r["relaciones"].is_object());
+        let d = detalle_de_pizarra(&p, 10);
+        assert_eq!(d["tablero"].as_array().map(Vec::len), Some(2));
+        assert!(d["libro"].is_object() && d["rejilla"]["casillas"].is_array());
     }
 }

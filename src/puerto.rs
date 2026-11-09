@@ -42,6 +42,21 @@ pub fn acciones() -> &'static tokio::sync::broadcast::Sender<serde_json::Value> 
 /// desde una plaza y `vuelta:` desde un campamento) y cuándo. Para medir cuántas veces dos columnas de una Facción salen por separado a lo mismo.
 static MARCHAS: std::sync::Mutex<Vec<(String, String, String, i64)>> = std::sync::Mutex::new(Vec::new());
 
+/// Las órdenes del último minuto: cuándo, cuánto tardó la respuesta (ms) y si salió mal (rechazo o fallo). Para la salud del servicio en el panel.
+static RESPUESTAS: std::sync::Mutex<std::collections::VecDeque<(Instant, u32, bool)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// La salud del último minuto: órdenes, cuántas salieron mal y el tiempo de respuesta (mediana y percentil 95, ms).
+pub fn salud() -> (usize, usize, u32, u32) {
+    let mut r = RESPUESTAS.lock().unwrap();
+    while r.front().is_some_and(|(en, _, _)| en.elapsed() > Duration::from_secs(60)) {
+        r.pop_front();
+    }
+    let mut ms: Vec<u32> = r.iter().map(|(_, m, _)| *m).collect();
+    ms.sort_unstable();
+    let p = |q: f64| ms.get(((ms.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0);
+    (r.len(), r.iter().filter(|(_, _, mal)| *mal).count(), p(0.5), p(0.95))
+}
+
 /// Las salidas apuntadas hasta ahora ([`MARCHAS`]).
 pub fn marchas() -> Vec<(String, String, String, i64)> {
     MARCHAS.lock().unwrap().clone()
@@ -142,6 +157,7 @@ impl Puerto {
     /// con el mismo `peticion_id`: si ya se había aplicado, el resultado es `ORDEN_DUPLICADA`.
     pub async fn actuar(&mut self, cuerpo: orden::Cuerpo) -> Result<ResultadoOrden, Fallo> {
         self.peticiones += 1;
+        let empieza = Instant::now();
         let o = Orden { peticion_id: format!("{}-{}", self.prefijo, self.peticiones), cuerpo: Some(cuerpo), ..Default::default() };
         let r = match self.intentar(&o).await {
             Err(Fallo::Red(_)) => {
@@ -165,6 +181,8 @@ impl Puerto {
             let heroe = self.bienvenida.heroe_id.clone().unwrap_or_else(|| self.credenciales.nick.clone());
             let _ = acciones().send(serde_json::json!({"heroeId": heroe, "tipo": que, "ok": ok, "motivo": (!ok).then_some(&como), "ms": self.mundo_ms(), "en": en}));
         }
+        let mal = !matches!(&r, Ok(x) if x.rechazo.is_none());
+        RESPUESTAS.lock().unwrap().push_back((Instant::now(), empieza.elapsed().as_millis() as u32, mal));
         *ORDENES.lock().unwrap().get_or_insert_with(BTreeMap::new).entry((que, como)).or_default() += 1;
         if let (Some(orden::Cuerpo::MarcharA(m)), Ok(x)) = (&o.cuerpo, &r) {
             if x.resultado == Resultado::OrdenAceptada as i32 {

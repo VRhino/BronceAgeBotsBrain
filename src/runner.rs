@@ -63,7 +63,24 @@ pub trait Cerebro: Send + Sync + 'static {
     fn oir(_hecho: &EventoDominio, _pizarra: &mut Self::Pizarra) -> Vec<String> {
         Vec::new()
     }
+    /// Lo que el panel ve de una pizarra en cada estado (cada 2 s): ligero (`PizarraInfo` del contrato de control).
+    fn resumen(_pizarra: &Self::Pizarra, _ahora_ms: i64) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// La pizarra entera, para el panel a petición (`volcarPizarra`).
+    fn detalle(_pizarra: &Self::Pizarra, _ahora_ms: i64) -> serde_json::Value {
+        serde_json::Value::Null
+    }
 }
+
+/// Los eventos de las Facciones de bots, en vivo, para el panel: `{faccionId, heroeId, tipo, texto, datos, ms, en}` (`ms`, de mundo; `en`, de pared).
+pub fn eventos() -> &'static tokio::sync::broadcast::Sender<serde_json::Value> {
+    static EVENTOS: std::sync::OnceLock<tokio::sync::broadcast::Sender<serde_json::Value>> = std::sync::OnceLock::new();
+    EVENTOS.get_or_init(|| tokio::sync::broadcast::channel(256).0)
+}
+
+/// Cómo ve el panel las pizarras: sin clave, el resumen de todas; con una, esa entera. Lo pone el proceso que las tiene.
+pub type VerPizarras = Arc<dyn Fn(Option<&str>, i64) -> serde_json::Value + Send + Sync>;
 
 /// Lo que recibe un cerebro al pensar.
 pub struct Contexto<'a, C: Cerebro + ?Sized> {
@@ -106,6 +123,11 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
     /// Una plaza nueva de `faccion`: el runner da de alta [`REFUERZOS`] cuentas que piden entrar en ella (§16).
     pub fn pedir_refuerzos(&self, faccion: &str) {
         self.refuerzos.lock().unwrap().push(faccion.into());
+    }
+
+    /// Manda al panel un evento de su Facción, en vivo ([`eventos`]).
+    pub fn evento(&self, tipo: &str, texto: String, datos: serde_json::Value) {
+        let _ = eventos().send(serde_json::json!({"faccionId": self.faccion(), "heroeId": self.yo, "tipo": tipo, "texto": texto, "datos": datos, "ms": self.ahora_ms, "en": ms_epoca()}));
     }
 
     /// Despierta a unos compañeros: piensan en cuanto pueden, sin esperar su turno (un evento de la Facción: una reunión en la puerta, una plaza atacada).
@@ -277,6 +299,10 @@ pub struct InfoBot {
     pub vista_en: Option<i64>,
     pub errores: u64,
     pub ultimo_error: Option<String>,
+    /// Su plan en curso, en corto («cazar band-3»).
+    pub plan: Option<String>,
+    /// La columna en la que va.
+    pub columna_id: Option<String>,
 }
 
 /// Lo que el canal de control toca mientras el proceso corre, y lo que lee de él.
@@ -291,6 +317,8 @@ pub struct Control {
     pub pensar_ya: Mutex<std::collections::HashSet<String>>,
     /// Los que despierta un evento de su Facción ([`Contexto::avisar`], [`Cerebro::oir`]): piensan antes de su turno, salvo en pausa.
     pub avisos: Mutex<std::collections::HashSet<String>>,
+    /// Las pizarras para el panel, mientras corre un proceso.
+    pub pizarras: Mutex<Option<VerPizarras>>,
     /// Llegadas forzadas desde el panel, fuera del plan.
     pub forzadas: Mutex<Vec<TipoPerfil>>,
     pub bots: Mutex<std::collections::BTreeMap<String, InfoBot>>,
@@ -371,6 +399,25 @@ impl Proceso {
 
 async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: Puerto, cerebro: Arc<C>, control: Arc<Control>, mut parar: watch::Receiver<bool>) -> Result<(), Fallo> {
     let pizarras: Pizarras<C> = Arc::new(Mutex::new(registro.libros.iter().map(|(f, g)| (f.clone(), C::cargar(g))).collect()));
+    let vistas = pizarras.clone();
+    *control.pizarras.lock().unwrap() = Some(Arc::new(move |clave: Option<&str>, t: i64| {
+        let pz = vistas.lock().unwrap();
+        match clave {
+            None => serde_json::Value::Array(
+                pz.iter()
+                    .map(|(k, x)| {
+                        let mut v = C::resumen(x, t);
+                        if v.is_object() {
+                            v["id"] = serde_json::json!(k);
+                        }
+                        v
+                    })
+                    .filter(|v| v.is_object())
+                    .collect(),
+            ),
+            Some(k) => pz.get(k).map_or(serde_json::Value::Null, |x| C::detalle(x, t)),
+        }
+    }));
     let mut guardado_en = Instant::now();
     let compartido: RelojCompartido = Arc::new(Mutex::new(reloj.reloj()));
     let refuerzos: Refuerzos = Default::default();
@@ -435,6 +482,7 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
     };
     let _ = parar.borrow_and_update();
     while bots.join_next().await.is_some() {}
+    *control.pizarras.lock().unwrap() = None;
     let ahora = reloj.mundo_ms();
     guardar_libros::<C>(&cfg, &mut registro, &pizarras, &control, ahora)?;
     reloj.cerrar().await;
@@ -614,12 +662,22 @@ async fn jugar<C: Cerebro>(
             let r = cerebro.pensar(&mut ctx).await;
             let mut volcado = C::volcar(&memoria);
             volcado["esperas"] = serde_json::json!(esperas.iter().filter(|(_, h)| **h > t).collect::<Vec<_>>());
+            // Su plan en corto: el tipo y, si lo lleva, a qué («cazar band-3»).
+            let plan = volcado.get("plan").map(|p| {
+                let tipo = p["tipo"].as_str().unwrap_or_default();
+                match p.as_object().and_then(|o| o.iter().find(|(k, v)| *k != "tipo" && v.is_string())).and_then(|(_, v)| v.as_str()) {
+                    Some(a) => format!("{tipo} {a}"),
+                    None => tipo.to_string(),
+                }
+            });
             control.memorias.lock().unwrap().insert(b.heroe_id.clone(), volcado);
             let fase = info_de(&puerto, &b.heroe_id);
+            let columna = crate::cerebro::columna(puerto.observar(), &b.heroe_id).map(|c| c.id);
             apuntar(&mut |i| {
                 i.pensamientos += 1;
                 i.vista_en = Some(t);
                 (i.fase, i.faccion_id, i.residencia_id) = fase.clone();
+                (i.plan, i.columna_id) = (plan.clone(), columna.clone());
                 if let Err(f) = &r {
                     i.errores += 1;
                     i.ultimo_error = Some(format!("{f:?}"));
@@ -641,12 +699,16 @@ async fn jugar<C: Cerebro>(
         let nuevos: Vec<EventoDominio> = puerto.hechos().into_iter().map(|(_, h)| h).collect();
         // Lo que oye, en cuanto llega, pasa por la pizarra de su Facción: puede despertar a compañeros.
         if let Some(f) = puerto.observar().ambitos.keys().find_map(|k| k.strip_prefix("FACCION:")).filter(|_| !nuevos.is_empty()) {
-            let despiertan: Vec<String> = {
+            let despiertan: Vec<(String, Vec<String>)> = {
                 let mut pz = pizarras.lock().unwrap();
                 let p = pz.entry(f.to_string()).or_default();
-                nuevos.iter().flat_map(|h| C::oir(h, p)).collect()
+                nuevos.iter().map(|h| (h.codigo.clone(), C::oir(h, p))).filter(|(_, d)| !d.is_empty()).collect()
             };
-            control.avisos.lock().unwrap().extend(despiertan);
+            for (codigo, d) in despiertan {
+                let texto = format!("{codigo}: despierta a {}", d.len());
+                let _ = eventos().send(serde_json::json!({"faccionId": f, "heroeId": b.heroe_id, "tipo": "despertar", "texto": texto, "datos": {"hecho": codigo, "despertados": d}, "ms": ahora(), "en": ms_epoca()}));
+                control.avisos.lock().unwrap().extend(d);
+            }
         }
         hechos.extend(nuevos);
     }

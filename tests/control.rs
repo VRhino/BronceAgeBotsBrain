@@ -74,7 +74,8 @@ host: x
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{puerto}/control")).await.unwrap();
     assert_eq!(mandar(&mut ws, json!({"id": 1, "accion": "autenticar", "token": "secreto"})).await["ok"], true);
-    assert_eq!(recibir(&mut ws).await["tipo"], "historial");
+    let h = recibir(&mut ws).await;
+    assert!(h["tipo"] == "historial" && h["eventos"].is_array(), "{h}");
     estado(&mut ws, "inactivo", |e| e["fase"] == "inactivo" && e["codigoEnEntorno"] == true).await;
 
     let config = json!({"servidor": format!("http://{dir}"), "partida": "prueba", "total": 2, "diasLlegada": 2.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "siempre"});
@@ -82,6 +83,13 @@ host: x
     let e = estado(&mut ws, "dos bots pensando", |e| e["fase"] == "corriendo" && e["bots"].as_array().is_some_and(|b| b.len() >= 2 && b.iter().all(|b| b["pensamientos"].as_u64() > Some(0)))).await;
     assert!(registros.path().join("bots-prueba.json").exists());
     assert!(e["llegadas"]["plan"].as_array().is_some_and(|p| !p.is_empty()));
+
+    // Las pizarras salen con sus bots y una se vuelca entera, con su libro; la salud cuenta las órdenes del último minuto.
+    let con_bots = |p: &serde_json::Value| p["bots"].as_array().is_some_and(|b| !b.is_empty());
+    let e = estado(&mut ws, "pizarras con bots", |e| e["pizarras"].as_array().is_some_and(|p| p.iter().any(con_bots)) && e["salud"]["peticionesMin"].as_u64() > Some(0)).await;
+    let id = e["pizarras"].as_array().unwrap().iter().find(|p| con_bots(p)).unwrap()["id"].as_str().unwrap().to_string();
+    let v = mandar(&mut ws, json!({"id": 20, "accion": "volcarPizarra", "faccionId": id})).await;
+    assert!(v["ok"] == true && v["datos"]["libro"].is_object() && v["datos"]["tablero"].is_array(), "{v}");
 
     assert_eq!(mandar(&mut ws, json!({"id": 3, "accion": "pausar"})).await["ok"], true);
     estado(&mut ws, "pausado", |e| e["fase"] == "pausado").await;

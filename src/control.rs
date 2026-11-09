@@ -98,6 +98,7 @@ pub struct Servicio {
     /// Lo último que pasó, para el `historial` al conectar.
     acciones: std::sync::Mutex<VecDeque<Value>>,
     registros: std::sync::Mutex<VecDeque<Value>>,
+    eventos: std::sync::Mutex<VecDeque<Value>>,
     avisos: broadcast::Sender<Value>,
 }
 
@@ -114,7 +115,26 @@ impl Servicio {
             interno: Mutex::new(Interno { fase: "inactivo", ..Default::default() }),
             acciones: Default::default(),
             registros: Default::default(),
+            eventos: Default::default(),
             avisos: broadcast::channel(64).0,
+        });
+        // Y los eventos de las Facciones.
+        let yo = s.clone();
+        let mut rx = crate::runner::eventos().subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(e) => {
+                        let mut h = yo.eventos.lock().unwrap();
+                        h.push_back(e);
+                        if h.len() > HISTORIAL {
+                            h.pop_front();
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
         });
         // Guarda las acciones de los bots para el historial y la última de cada uno.
         let yo = s.clone();
@@ -198,7 +218,13 @@ impl Servicio {
         }
         let mut acciones = puerto::acciones().subscribe();
         let mut avisos = self.avisos.subscribe();
-        let historial = json!({"tipo": "historial", "acciones": Vec::from(self.acciones.lock().unwrap().clone()), "registros": Vec::from(self.registros.lock().unwrap().clone())});
+        let mut eventos = crate::runner::eventos().subscribe();
+        let historial = json!({
+            "tipo": "historial",
+            "acciones": Vec::from(self.acciones.lock().unwrap().clone()),
+            "registros": Vec::from(self.registros.lock().unwrap().clone()),
+            "eventos": Vec::from(self.eventos.lock().unwrap().clone()),
+        });
         for m in [json!({"tipo": "respuesta", "id": id, "ok": true}), historial, json!({"tipo": "estado", "estado": self.estado().await})] {
             if tx.send(enviar(m)).await.is_err() {
                 return;
@@ -229,6 +255,11 @@ impl Servicio {
                 },
                 a = avisos.recv() => match a {
                     Ok(a) => a,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                },
+                e = eventos.recv() => match e {
+                    Ok(e) => json!({"tipo": "evento", "evento": e}),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => return,
                 },
@@ -432,6 +463,16 @@ impl Servicio {
                 let diag = json!({"nombre": b.nombre, "fase": b.fase, "modo": b.modo, "retirado": b.retirado, "faccionId": b.faccion_id, "vistaEn": b.vista_en, "pensamientos": b.pensamientos});
                 Ok(json!({"heroeId": id, "conectado": b.conectado, "sesiones": b.sesiones, "diag": diag, "memoria": memoria}))
             }
+            "volcarPizarra" => {
+                // La de una Facción (`faccionId`) o la de un bot sin Facción (`sin-faccion:<heroe>`): entera, con su libro de agravios y su relación con las demás.
+                let clave = v["faccionId"].as_str().or(v["pizarra"].as_str()).ok_or("falta faccionId")?;
+                let ver = i.control.pizarras.lock().unwrap().clone().ok_or("los bots no están en marcha")?;
+                let t = i.control.mundo_ms.load(std::sync::atomic::Ordering::Relaxed);
+                match ver(Some(clave), t) {
+                    Value::Null => Err(format!("no hay pizarra {clave}")),
+                    p => Ok(p),
+                }
+            }
             otra => Err(format!("acción desconocida: {otra}")),
         }
     }
@@ -478,6 +519,18 @@ impl Servicio {
                 .collect()
         });
         let mundo = i.control.mundo_ms.load(std::sync::atomic::Ordering::Relaxed);
+        // Las pizarras, con los bots de cada una (los de la flota que son de esa Facción; un bot sin Facción lleva la suya).
+        let ver = i.control.pizarras.lock().unwrap().clone();
+        let mut pizarras = ver.map_or(json!([]), |ver| ver(None, mundo));
+        for p in pizarras.as_array_mut().into_iter().flatten() {
+            let id = p["id"].as_str().unwrap_or_default().to_string();
+            p["bots"] = json!(bots
+                .iter()
+                .filter(|b| b["retirado"] != true && b["faccionId"].as_str().map_or(format!("sin-faccion:{}", b["heroeId"].as_str().unwrap_or_default()), String::from) == id)
+                .map(|b| b["heroeId"].clone())
+                .collect::<Vec<_>>());
+        }
+        let (peticiones, errores, p50, p95) = puerto::salud();
         let config = i.config.as_ref().map(|c| {
             json!({"servidor": c.servidor, "partida": c.partida, "total": c.total, "diasLlegada": c.dias_llegada, "semilla": c.semilla, "cadaMs": c.cada_ms, "horario": c.horario, "campamentos": c.campamentos, "porCampamento": c.por_campamento})
         });
@@ -489,11 +542,10 @@ impl Servicio {
             "tick": (mundo > 0).then_some(mundo),
             "error": i.error,
             "llegadas": {"hechas": hechas, "extras": extras, "plan": plan},
-            // ponytail: sin ventana de peticiones ni latencias; solo los sockets de los bots conectados.
-            "salud": {"peticionesMin": 0, "erroresMin": 0, "latenciaP50": 0, "latenciaP95": 0, "socketsAbiertos": conectados, "sesionesRenovadas": 0},
+            // `erroresMin`: órdenes rechazadas por el motor o fallidas en el último minuto. ponytail: sin cuenta de sesiones renovadas.
+            "salud": {"peticionesMin": peticiones, "erroresMin": errores, "latenciaP50": p50, "latenciaP95": p95, "socketsAbiertos": conectados, "sesionesRenovadas": 0},
             "bots": bots,
-            // ponytail: las pizarras son de cada cerebro y no se serializan todavía.
-            "pizarras": [],
+            "pizarras": pizarras,
             "codigoEnEntorno": !self.ajustes.codigo_bots.is_empty(),
             "poblacion": self.ajustes.poblacion.prefijo(),
             "porDefecto": self.ajustes.por_defecto,

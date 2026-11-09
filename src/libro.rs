@@ -99,6 +99,11 @@ impl Pagina {
         self.asientos.values().map(|(p, en)| olvido(*p, t - en, vida_ms)).sum::<f64>().clamp(-100.0, 100.0)
     }
 
+    /// Lo que pesa hoy cada clase de asiento, con el olvido aplicado: para el panel.
+    pub fn vigentes(&self, t: i64, vida_ms: i64) -> Vec<(Asiento, f64)> {
+        self.asientos.iter().map(|(a, (p, en))| (*a, olvido(*p, t - en, vida_ms))).collect()
+    }
+
     /// Solo lo que duele de verdad: lo que sigue pesando de agravios grandes, sin el roce ni los trueques.
     pub fn agravio_grave(&self, t: i64, vida_ms: i64) -> f64 {
         self.asientos.iter().filter(|(a, _)| matches!(a, Asiento::PlazaConquistada | Asiento::AlianzaRota | Asiento::PuebloSaqueado)).map(|(_, (p, en))| olvido(*p, t - en, vida_ms)).sum()

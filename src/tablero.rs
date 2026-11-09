@@ -28,6 +28,9 @@ pub struct Reunion {
     pub objetivo: String,
     /// Hasta cuándo se le puede unir uno.
     pub hasta: i64,
+    /// Lo último que midió el líder: cuántos van en la columna y con qué fuerza.
+    pub unidos: usize,
+    pub fuerza: u32,
 }
 
 #[derive(Debug, Default)]
@@ -68,7 +71,8 @@ impl Tablero {
         if self.reunida_en(puerta, t).is_some_and(|(c, _)| c != clave) || !self.tomar(clave, yo, t, hasta) {
             return false;
         }
-        let r = Reunion { puerta: puerta.into(), columna: columna.into(), objetivo: objetivo.into(), hasta: hasta_reunion };
+        let antes = self.tareas.get(clave).and_then(|x| x.reunion.as_ref()).map_or((0, 0), |r| (r.unidos, r.fuerza));
+        let r = Reunion { puerta: puerta.into(), columna: columna.into(), objetivo: objetivo.into(), hasta: hasta_reunion, unidos: antes.0, fuerza: antes.1 };
         self.tareas.get_mut(clave).unwrap().reunion = Some(r);
         true
     }
@@ -94,6 +98,18 @@ impl Tablero {
             if x.reunion.as_ref().is_some_and(|r| r.puerta == puerta) {
                 x.reunion = None;
             }
+        }
+    }
+
+    /// Todas, para el panel.
+    pub fn tareas(&self) -> &BTreeMap<String, Tarea> {
+        &self.tareas
+    }
+
+    /// Lo que mide el líder de su grupo en `puerta`: cuántos van y con qué fuerza.
+    pub fn anotar_fuerza(&mut self, puerta: &str, yo: &str, unidos: usize, fuerza: u32) {
+        for r in self.tareas.values_mut().filter(|x| x.lider == yo).filter_map(|x| x.reunion.as_mut()).filter(|r| r.puerta == puerta) {
+            (r.unidos, r.fuerza) = (unidos, fuerza);
         }
     }
 

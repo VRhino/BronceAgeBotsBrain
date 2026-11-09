@@ -1437,7 +1437,7 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
         && plaza.presentes_ids.len() >= 2
         && !vetado(ctx, &batida)
         && ctx.con_pizarra(|p| p.tablero.libre(&batida, &yo, t))
-        && casilla_por_ver(ctx, &casa, radio_de_batida(ctx, &f), &casa).is_some();
+        && casilla_por_ver(ctx, &casa, radio_de_batida(ctx, &f), &casa, b::CASILLA_VALE_MS).is_some();
     if objetivo.is_none() && !toca_batida {
         return Ok(false);
     }
@@ -1471,9 +1471,10 @@ fn radio_de_batida<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str) -> i64 {
     }
 }
 
-/// La casilla por ver de la rejilla de su Facción, a no más de `radio` de `centro`: no vista desde hace [`b::CASILLA_VALE_MS`] y lejos ([`b::SEPARACION_EXPLORADORES`])
-/// de las que ya llevan otros exploradores. Así cada uno abre su propio frente en vez de ir al mismo sitio.
-fn casilla_por_ver<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, centro: &Punto, radio: i64, desde: &Punto) -> Option<((i64, i64), Punto)> {
+/// La casilla por ver de la rejilla de su Facción, a no más de `radio` de `centro`: no vista desde hace `vale` ([`b::CASILLA_VALE_MS`] para lo que se mueve, como los
+/// bandidos; `i64::MAX` para lo que no, como el estaño) y lejos ([`b::SEPARACION_EXPLORADORES`]) de las que ya llevan otros exploradores. Así cada uno abre su propio
+/// frente en vez de ir al mismo sitio.
+fn casilla_por_ver<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, centro: &Punto, radio: i64, desde: &Punto, vale: i64) -> Option<((i64, i64), Punto)> {
     use crate::cerebro::{casilla, centro_de_casilla};
     let (yo, t) = (ctx.yo, ctx.ahora_ms);
     let (cx, cy) = casilla(centro);
@@ -1492,7 +1493,7 @@ fn casilla_por_ver<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, centro: &Punto, rad
             .flat_map(|i| (-n..=n).map(move |j| (cx + i, cy + j)))
             .map(|c| (c, centro_de_casilla(c)))
             .filter(|(c, q)| {
-                distancia(q, centro) <= radio && p.rejilla.get(c).is_none_or(|&v| t - v >= b::CASILLA_VALE_MS) && otras.iter().all(|o| distancia(o, q) >= b::SEPARACION_EXPLORADORES)
+                distancia(q, centro) <= radio && p.rejilla.get(c).is_none_or(|&v| t - v >= vale) && otras.iter().all(|o| distancia(o, q) >= b::SEPARACION_EXPLORADORES)
             })
             // Primero lo que nunca se vio, por cercanía: así avanza el borde de lo conocido. Visto todo, lo que lleva más días sin verse; si no, volvería cada día al
             // primer anillo, el primero en caducar.
@@ -1532,7 +1533,7 @@ async fn buscar_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb:
         _ => None,
     });
     let casa = plaza.posicion.clone().unwrap_or_default();
-    if ciudadanos.unwrap_or(0) < 2 || vetado(ctx, "buscador") || estano_a_su_alcance(ctx, &casa) {
+    if ciudadanos.unwrap_or(0) < 2 || vetado(ctx, "buscador") || estano_a_su_alcance(ctx, &casa) || anillo_del_estano(ctx, &casa, &casa).is_none() {
         return Ok(false);
     }
     let yo = ctx.yo.to_string();
@@ -1545,15 +1546,22 @@ async fn buscar_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb:
     Ok(true)
 }
 
-/// El siguiente tramo del buscador de estaño: como la batida, la casilla por ver de la rejilla de su Facción ([`ir_a_casilla`]) alrededor de su plaza, hasta
-/// [`b::TRAMOS_DE_BUSQUEDA`] tramos. El estaño que pasa a su vista queda en el libro de su Facción.
+/// El siguiente tramo del buscador de estaño: la casilla de la rejilla de su Facción que nadie vio nunca ([`ir_a_casilla`]) en el anillo de búsqueda de su plaza
+/// ([`anillo_del_estano`]), hasta [`b::TRAMOS_DE_BUSQUEDA`] tramos. El estaño que pasa a su vista queda en el libro de su Facción.
 async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &Punto, desde: &Punto, paso: u32) -> Result<(), Fallo> {
-    let mia = ctx.faccion().unwrap_or_default();
-    let radio = radio_de_batida(ctx, &mia);
-    if paso < b::TRAMOS_DE_BUSQUEDA && ir_a_casilla(ctx, casa, radio, desde).await? {
+    let Some(radio) = anillo_del_estano(ctx, casa, desde) else { return Ok(()) };
+    if paso < b::TRAMOS_DE_BUSQUEDA && ir_a_casilla(ctx, casa, radio, desde, i64::MAX).await? {
         ctx.memoria.salida = Some(Salida::BuscarEstano { paso: paso + 1 });
     }
     Ok(())
+}
+
+/// Hasta dónde busca estaño: el primer anillo ([`b::ESTANO_ANILLO`], el doble, el triple...) alrededor de `casa` en el que queda una casilla que nadie de su Facción vio
+/// nunca. El estaño no se mueve: lo ya visto no se vuelve a buscar. Una Facción joven, solo en su región. Sin nada por ver, no busca.
+fn anillo_del_estano<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, casa: &Punto, desde: &Punto) -> Option<i64> {
+    let mia = ctx.faccion().unwrap_or_default();
+    let radios: Vec<i64> = if estable(ctx, &mia) { (1..=b::ESTANO_ANILLOS).map(|k| k * b::ESTANO_ANILLO).collect() } else { vec![b::REGION] };
+    radios.into_iter().find(|&r| casilla_por_ver(ctx, casa, r, desde, i64::MAX).is_some())
 }
 
 /// El siguiente tramo de la batida: la casilla por ver ([`ir_a_casilla`]) alrededor de su plaza más cercana.
@@ -1561,7 +1569,7 @@ async fn batir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, desde: &Punto, paso
     let mia = ctx.faccion().unwrap_or_default();
     let centro = plazas_propias(ctx, &mia).into_iter().filter_map(|p| p.posicion).min_by_key(|p| distancia(p, desde)).unwrap_or_else(|| desde.clone());
     let radio = radio_de_batida(ctx, &mia);
-    if ir_a_casilla(ctx, &centro, radio, desde).await? {
+    if ir_a_casilla(ctx, &centro, radio, desde, b::CASILLA_VALE_MS).await? {
         ctx.memoria.salida = Some(Salida::Buscar { paso: paso + 1 });
     }
     Ok(())
@@ -1569,11 +1577,11 @@ async fn batir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, desde: &Punto, paso
 
 /// Marcha a la casilla por ver ([`casilla_por_ver`]) a no más de `radio` de `centro`, y la aparta para que otro explorador de la Facción no vaya a lo mismo (suelta la
 /// que llevaba). A una casilla a la que no se llega (agua, sin camino) la da por vista y prueba otra. ¿Ha salido?
-async fn ir_a_casilla<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto, radio: i64, desde: &Punto) -> Result<bool, Fallo> {
+async fn ir_a_casilla<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto, radio: i64, desde: &Punto, vale: i64) -> Result<bool, Fallo> {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     ctx.con_pizarra(|p| p.tablero.soltar_de("casilla:", &yo));
     for _ in 0..8 {
-        let Some((c, p)) = casilla_por_ver(ctx, centro, radio, desde) else { return Ok(false) };
+        let Some((c, p)) = casilla_por_ver(ctx, centro, radio, desde, vale) else { return Ok(false) };
         let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
         if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
             ctx.con_pizarra(|pz| pz.tablero.tomar(&format!("casilla:{},{}", c.0, c.1), &yo, t, t + b::CASILLA_APARTADA_MS));
@@ -1696,6 +1704,7 @@ async fn unirse_a_la_campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza
     }
     let o = O::UnirseAEjercito(pb::OrdenUnirseAEjercito { ejercito_id: ejercito.clone(), asentamiento_id: plaza.id.clone(), heroe_id: yo, escuadron_ids: escuadras.into_iter().map(|e| e.id).collect() });
     if aceptada(&ctx.intentar(&format!("unirse:{ejercito}"), o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        crate::cerebro::evento(ctx, "se_une", format!("se une a {ejercito} en {} para {objetivo}", plaza.id), serde_json::json!({"columna": ejercito, "puerta": plaza.id, "objetivo": objetivo}));
         ctx.memoria.salida = Some(Salida::Campana { plaza: objetivo, lidera: false, marcha: true, inicio: t });
         return Ok(true);
     }
@@ -2059,6 +2068,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 return Ok(true);
             }
             if ctx.puerto.actuar(O::Fundar(pb::OrdenFundar {})).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
+                crate::cerebro::evento(ctx, "funda", format!("funda en ({}, {}) desde {casa}", aqui.x / 1000, aqui.y / 1000), serde_json::json!({"x": aqui.x, "y": aqui.y, "desde": casa}));
                 if let Some(f) = ctx.faccion() {
                     ctx.pedir_refuerzos(&f);
                 }

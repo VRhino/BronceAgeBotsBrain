@@ -63,6 +63,9 @@ pub const RECUERDO_BANDIDO_MS: i64 = 7 * 24 * 3_600_000;
 pub const CAZA_RESERVADA_MS: i64 = 2 * 3_600_000;
 /// Lo más que espera en la puerta, con la Caravana de Fundación, a que el grupo pueda con lo que hay en el camino: con horario, los compañeros no están todos a la vez.
 pub const ESPERA_PARA_FUNDAR_MS: i64 = 12 * 3_600_000;
+/// Cuántas veces sale mal fundar (la espera se acaba sin fuerza, o ningún sitio admite la plaza) antes de que una Facción sin plaza se rinda: sus héroes la dejan y piden
+/// entrar en una Facción de bots que ya tenga plaza, como haría un jugador.
+pub const FRACASOS_PARA_RENDIRSE: u32 = 3;
 /// A cuánto de la línea recta se mira si hay bandidos antes de lanzar una caravana: el camino real no va recto.
 pub const ANCHO_DEL_CAMINO: i64 = 20_000;
 /// Hasta dónde caza una plaza los campamentos de su alrededor, en milésimas: los que le cortan las caravanas.

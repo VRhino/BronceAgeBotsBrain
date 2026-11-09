@@ -53,6 +53,8 @@ pub struct Memoria {
     leva_max: u32,
     /// Lo que hace fuera quien salió de su plaza.
     pub(crate) salida: Option<plaza::Salida>,
+    /// La Facción con plaza a la que pide entrar tras dejar la suya, que no lograba fundar.
+    destino: Option<String>,
 }
 
 enum Plan {
@@ -128,6 +130,8 @@ pub struct Pizarra {
     facciones: BTreeMap<String, String>,
     /// Cuántos tardíos ha recibido cada Facción.
     ingresos: BTreeMap<String, u32>,
+    /// Las veces que a la Facción, aún sin plaza, le ha salido mal fundar.
+    fracasos_fundar: u32,
 }
 
 /// El cerebro de los bots.
@@ -442,6 +446,17 @@ async fn sin_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: p
     if mudarse(ctx, &faccion_id, &dentro).await? {
         return Ok(());
     }
+    // Sin plaza tras varios intentos fallidos: deja su Facción, desde dentro del campamento, para pedir entrar en una que ya tenga.
+    if dentro.is_some() {
+        if let Some(destino) = rendirse(ctx, &faccion_id) {
+            let r = ctx.intentar("dejar_faccion", O::DejarFaccion(pb::OrdenDejarFaccion {}), ESPERA_TRAS_RECHAZO_MS).await?;
+            if aceptada(&r) {
+                ctx.memoria.destino = Some(destino);
+                ctx.memoria.plan = None;
+            }
+            return Ok(());
+        }
+    }
     let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("camp-")) else { return Ok(()) };
     match dentro {
         Some(_) => en_el_campamento(ctx, d, &casa).await,
@@ -452,7 +467,11 @@ async fn sin_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: p
 /// D57: el líder de los amigos y el solitario crean la suya; los demás piden entrar (los amigos, a la de su líder) y, sin respuesta en 2 h, crean la suya.
 async fn buscar_faccion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) -> Result<(), Fallo> {
     let crear = |nombre: String| O::CrearFaccion(pb::OrdenCrearFaccion { nombre, sigilo: None });
-    let funda = match (&ctx.memoria.solicitud, ctx.perfil) {
+    // Quien dejó su Facción para entrar en otra no funda la suya: si no le contestan a tiempo, prueba con otra.
+    if ctx.memoria.destino.is_some() && ctx.memoria.solicitud.as_ref().is_some_and(|(_, desde)| ctx.ahora_ms - desde >= ESPERA_SOLICITUD_MS) {
+        (ctx.memoria.destino, ctx.memoria.solicitud) = (None, None);
+    }
+    let funda = ctx.memoria.destino.is_none() && match (&ctx.memoria.solicitud, ctx.perfil) {
         (Some((_, desde)), _) => ctx.ahora_ms - desde >= ESPERA_SOLICITUD_MS,
         (None, Perfil::Solitario) => true,
         (None, Perfil::Amigos { lider }) => lider == ctx.yo,
@@ -475,9 +494,10 @@ async fn buscar_faccion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::He
         Perfil::Amigos { lider } => Some(lider.clone()),
         _ => None,
     };
-    let destino = match ctx.perfil {
-        Perfil::Refuerzo { faccion } => Some(faccion.clone()),
-        _ => ctx.con_pizarra_en("facciones", |p| match &lider {
+    let destino = match (ctx.memoria.destino.clone(), ctx.perfil) {
+        (Some(d), _) => Some(d),
+        (None, Perfil::Refuerzo { faccion }) => Some(faccion.clone()),
+        (None, _) => ctx.con_pizarra_en("facciones", |p| match &lider {
             Some(l) => p.facciones.get(l).cloned(),
             // Un tardío va a la Facción con menos gente: repartidos, todas pueden juntar un grupo que funde.
             None => {
@@ -495,6 +515,30 @@ async fn buscar_faccion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::He
         ctx.memoria.solicitud = Some((destino, ctx.ahora_ms));
     }
     Ok(())
+}
+
+/// ¿Se rinde su Facción? Sin ninguna plaza suya a la vista y con bastantes fracasos al fundar, la Facción de bots que ya tenga plaza y más plazas se le conozcan.
+fn rendirse<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str) -> Option<String> {
+    let a = ctx.puerto.observar();
+    if entidades(a).any(|c| matches!(c, Cuerpo::Asentamiento(x) if x.faccion_id == mia)) || ctx.con_pizarra(|p| p.fracasos_fundar) < balance::FRACASOS_PARA_RENDIRSE {
+        return None;
+    }
+    let de_bots: Vec<String> = ctx.con_pizarra_en("facciones", |p| p.facciones.values().cloned().collect());
+    let mut plazas: BTreeMap<String, usize> = BTreeMap::new();
+    for f in ctx.con_pizarra(|p| p.ajenas.values().map(|(f, _)| f.clone()).collect::<Vec<_>>()) {
+        *plazas.entry(f).or_default() += 1;
+    }
+    for c in entidades(a) {
+        if let Cuerpo::Asentamiento(x) = c {
+            plazas.entry(x.faccion_id.clone()).or_insert(1);
+        }
+    }
+    plazas.into_iter().filter(|(f, _)| f != mia && de_bots.contains(f)).max_by_key(|(f, n)| (*n, f.clone())).map(|(f, _)| f)
+}
+
+/// Le ha salido mal fundar: lo apunta su Facción.
+fn fracaso_al_fundar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) {
+    ctx.con_pizarra(|p| p.fracasos_fundar += 1);
 }
 
 /// Si su Facción tiene una plaza que conoce, va a vivir a ella: sale del campamento con lo suyo, cambia de residencia y marcha.
@@ -759,6 +803,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
                     ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde: t, inicio });
                 } else {
                     ctx.con_pizarra(|p| p.salidas.remove(casa));
+                    fracaso_al_fundar(ctx);
                 }
             } else {
                 ctx.con_pizarra(|p| p.salidas.remove(casa));
@@ -959,6 +1004,7 @@ async fn fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, sitio: 
         return Ok(()); // ya reside en la plaza nueva: la siguiente vez piensa con plaza
     }
     if !lleva || intentos + 1 >= INTENTOS_DE_FUNDAR {
+        fracaso_al_fundar(ctx);
         return Ok(()); // sin plan: vuelve a casa
     }
     let Some(otro) = sitio_para_fundar(ctx, d, &aqui, OTRO_SITIO).await? else { return Ok(()) };

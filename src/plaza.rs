@@ -522,6 +522,7 @@ async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, p
             let a = ((g * 15) as f64).to_radians();
             Punto { x: centro.x + (r as f64 * a.cos()) as i64, y: centro.y + (r as f64 * a.sin()) as i64 }
         })
+        .filter(|p| en_zona(plaza, p))
         .map(|p| (mapa.fertilidad(&cultivo, &p), p))
         .filter(|(f, _)| *f >= d.fertilidad_minima)
         .collect();
@@ -610,16 +611,43 @@ async fn colocar_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         Some(p) => ((p.y - centro.y) as f64).atan2((p.x - centro.x) as f64),
         None => ctx.azar.real() * std::f64::consts::TAU,
     };
-    let r = plaza.radio_potencial as f64 * 0.8;
-    let sitio = Punto { x: centro.x + (r * angulo.cos()) as i64, y: centro.y + (r * angulo.sin()) as i64 };
-    let o = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
-    if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+    // Desde dentro de la plaza, como la aldea (motor, 2026-11-04): el primer punto de su zona en esa dirección, de fuera hacia dentro, que sea tierra que se pisa.
+    let mapa = crate::mapa::de(ctx.puerto).await?;
+    let sitio = [0.8, 0.65, 0.5]
+        .into_iter()
+        .flat_map(|f| [0.0, 0.4, -0.4].map(move |giro| (f, giro)))
+        .map(|(f, giro)| {
+            let (r, a) = (plaza.radio_potencial as f64 * f, angulo + giro);
+            Punto { x: centro.x + (r * a.cos()) as i64, y: centro.y + (r * a.sin()) as i64 }
+        })
+        .find(|p| en_zona(plaza, p) && mapa.transitable(p));
+    let Some(sitio) = sitio else {
+        vetar(ctx, &clave, 6 * 3_600_000);
         return Ok(false);
+    };
+    let o = O::ColocarAvanzada(pb::OrdenColocarAvanzada { asentamiento_id: plaza.id.clone(), heroe_id: yo, posicion: Some(sitio) });
+    if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        vetar(ctx, &clave, 6 * 3_600_000);
     }
-    ctx.con_pizarra(|p| p.encargos.insert(clave, yo.clone()));
-    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio.clone())) }) })).await?;
-    ctx.memoria.salida = Some(Salida::Avanzada { plaza: plaza.id.clone(), sitio });
-    Ok(true)
+    Ok(false)
+}
+
+/// ¿Cae `p` en la zona real de la plaza? El polígono que manda el motor, recortado por las fronteras; sin él, el círculo de su radio.
+fn en_zona(plaza: &pb::Asentamiento, p: &Punto) -> bool {
+    let z = &plaza.zona;
+    if z.len() < 3 {
+        return plaza.posicion.as_ref().is_some_and(|c| distancia(c, p) <= plaza.radio_potencial);
+    }
+    let mut dentro = false;
+    let mut j = z.len() - 1;
+    for i in 0..z.len() {
+        let (a, b) = (&z[i], &z[j]);
+        if (a.y > p.y) != (b.y > p.y) && (p.x as f64) < (b.x - a.x) as f64 * (p.y - a.y) as f64 / (b.y - a.y) as f64 + a.x as f64 {
+            dentro = !dentro;
+        }
+        j = i;
+    }
+    dentro
 }
 
 /// Lleva a una obra de mapa de su plaza lo que le falta: sale con el carro cargado del almacén de la plaza (lo que quepa), marcha a ella y lo entrega. Una por Facción a la vez.
@@ -768,8 +796,6 @@ pub(crate) enum Salida {
     Fundar { sitio: Punto, intentos: u32 },
     /// Lleva materiales a una obra de mapa de su plaza.
     Entregar { obra: String },
-    /// Va a `sitio` a colocar una avanzada de `plaza`.
-    Avanzada { plaza: String, sitio: Punto },
     /// Va a saquear un pueblo ajeno.
     Saquear { pueblo: String },
     /// Lleva una escuadra a guarnecer una avanzada de su plaza.
@@ -794,7 +820,6 @@ impl Salida {
             Self::Campana { plaza, lidera, .. } => json!({ "tipo": "campana", "plazaId": plaza, "lidera": lidera }),
             Self::Fundar { sitio, intentos } => json!({ "tipo": format!("Fundar en ({}, {}), {intentos} sitios descartados", sitio.x / 1000, sitio.y / 1000) }),
             Self::Entregar { obra } => json!({ "tipo": format!("Llevar materiales a {obra}") }),
-            Self::Avanzada { plaza, .. } => json!({ "tipo": format!("Colocar una avanzada de {plaza}") }),
             Self::Saquear { pueblo } => json!({ "tipo": format!("Saquear {pueblo}") }),
             Self::GuarnecerAvanzada { avanzada, .. } => json!({ "tipo": format!("Guarnecer {avanzada}") }),
             Self::Asaltar { caravana } => json!({ "tipo": format!("Asaltar {caravana}") }),
@@ -1848,20 +1873,6 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                 _ => Ok(false),
             }
         }
-        Salida::Avanzada { plaza, sitio } => {
-            if !parada {
-                ctx.memoria.salida = Some(Salida::Avanzada { plaza, sitio });
-                return Ok(true);
-            }
-            if distancia(&sitio, &aqui) <= d.radio_puerta {
-                let o = O::ColocarAvanzada(pb::OrdenColocarAvanzada { asentamiento_id: plaza.clone(), heroe_id: yo.clone(), posicion: Some(aqui) });
-                if ctx.puerto.actuar(o).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
-                    vetar(ctx, &format!("avanzada:{plaza}"), 6 * 3_600_000);
-                }
-            }
-            soltar(ctx, format!("avanzada:{plaza}"));
-            Ok(false)
-        }
         Salida::Entregar { obra } => {
             if !parada {
                 ctx.memoria.salida = Some(Salida::Entregar { obra });
@@ -2360,5 +2371,20 @@ mod tests {
         assert_eq!(cantidad(&ritmo(50_000, -1_000), 90 * 60_000), 0, "no baja de cero");
         assert_eq!(cantidad(&ritmo(90_000, 1_000), 60 * 60_000), 100_000, "ni pasa de la capacidad");
         assert_eq!(fraccion(&ritmo(25_000, 0), 0), 0.25);
+    }
+}
+
+#[cfg(test)]
+mod zona {
+    use super::*;
+
+    #[test]
+    fn en_zona_mira_el_poligono_y_si_no_el_circulo() {
+        let p = |x, y| Punto { x, y };
+        let mut a = pb::Asentamiento { posicion: Some(p(0, 0)), radio_potencial: 10_000, ..Default::default() };
+        assert!(en_zona(&a, &p(9_000, 0)) && !en_zona(&a, &p(11_000, 0)), "sin polígono, el círculo");
+        a.zona = vec![p(-10_000, -10_000), p(5_000, -10_000), p(5_000, 10_000), p(-10_000, 10_000)];
+        assert!(en_zona(&a, &p(4_000, 0)), "dentro del polígono");
+        assert!(!en_zona(&a, &p(9_000, 0)), "fuera del polígono, aunque dentro del radio");
     }
 }

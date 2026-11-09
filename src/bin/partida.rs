@@ -135,8 +135,10 @@ async fn main() -> Result<(), String> {
         tokio::spawn(async move {
             let mut tx = Some(codigo_tx);
             while let Ok(Some(l)) = lineas.next_line().await {
-                if let (Some(c), Some(tx)) = (l.split("regístrate con él): ").nth(1), tx.take()) {
-                    let _ = tx.send(c.trim().to_string());
+                if let Some(c) = l.split("regístrate con él): ").nth(1) {
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(c.trim().to_string());
+                    }
                 }
             }
         });

@@ -38,8 +38,8 @@ pub fn acciones() -> &'static tokio::sync::broadcast::Sender<serde_json::Value> 
     ACCIONES.get_or_init(|| tokio::sync::broadcast::channel(256).0)
 }
 
-/// Cada `MarcharA` aceptada fuera de casa: Facción, columna, a qué va (`band:`, `as:`, `pueblo:`, `obra:`, `avanzada:`; un punto, `celda:` de 20 u, o `ver:` si va sin tropa,
-/// como un explorador) y cuándo. Para medir cuántas veces dos columnas de una Facción salen por separado a lo mismo.
+/// Cada `MarcharA` aceptada fuera de casa: Facción, columna, a qué va (`band:`, `as:`, `pueblo:`, `obra:`, `avanzada:`; un punto, `celda:` de 20 u, o, sin tropa, `ver:`
+/// desde una plaza y `vuelta:` desde un campamento) y cuándo. Para medir cuántas veces dos columnas de una Facción salen por separado a lo mismo.
 static MARCHAS: std::sync::Mutex<Vec<(String, String, String, i64)>> = std::sync::Mutex::new(Vec::new());
 
 /// Las salidas apuntadas hasta ahora ([`MARCHAS`]).
@@ -201,7 +201,13 @@ impl Puerto {
                     E::Avanzada(x) if cerca(&x.posicion) => Some(format!("avanzada:{}", x.id)),
                     _ => None,
                 });
-                let tipo = if col.escuadron_ids.is_empty() { "ver" } else { "celda" };
+                // Sin tropa es explorar: `ver` desde una plaza; `vuelta`, la vuelta al anillo de un campamento.
+                let en_campamento = todo().any(|c| matches!(c, E::Heroe(h) if h.id == m.heroe_id && h.residencia_id.as_deref().is_some_and(|r| r.starts_with("camp-"))));
+                let tipo = match (col.escuadron_ids.is_empty(), en_campamento) {
+                    (false, _) => "celda",
+                    (true, false) => "ver",
+                    (true, true) => "vuelta",
+                };
                 match c {
                     Some(c) if c.is_empty() => return,
                     Some(c) => c,

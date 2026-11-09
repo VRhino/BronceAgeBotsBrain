@@ -90,7 +90,7 @@ fn mediciones(admin: &Puerto) -> serde_json::Value {
                 let (pe, ar) = p.poblacion.as_ref().map_or((0, 0), |x| (clase(&x.pesants), clase(&x.artesanos)));
                 let mut edificios: BTreeMap<String, u32> = BTreeMap::new();
                 p.edificios.iter().for_each(|e| *edificios.entry(e.tipo.clone()).or_default() += 1);
-                plazas.push(json!({"id": p.id, "faccion": p.faccion_id, "pos": p.posicion.as_ref().map(|x| (x.x, x.y)), "nivel": p.nivel_actual, "pesants": pe, "artesanos": ar, "residentes": p.casas_compradas.len(), "edificios": edificios, "estano": p.almacen.get("estano").map_or(0, |e| clase(&e.cantidad)), "bronce": p.almacen.get("lingoteBronce").map_or(0, |e| clase(&e.cantidad))}));
+                plazas.push(json!({"id": p.id, "faccion": p.faccion_id, "pos": p.posicion.as_ref().map(|x| (x.x, x.y)), "nivel": p.nivel_actual, "pesants": pe, "artesanos": ar, "residentes": p.casas_compradas.len(), "edificios": edificios, "almacen": p.almacen.iter().map(|(r, e)| (r.clone(), clase(&e.cantidad))).collect::<BTreeMap<_, _>>(), "estano": p.almacen.get("estano").map_or(0, |e| clase(&e.cantidad)), "bronce": p.almacen.get("lingoteBronce").map_or(0, |e| clase(&e.cantidad))}));
             }
             Cuerpo::Tecnologias(t) => {
                 tecnologias.insert(t.faccion_id.clone(), t.adoptadas.len());

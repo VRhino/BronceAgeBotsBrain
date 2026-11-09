@@ -34,6 +34,8 @@ pub struct Mapa {
     piedras: Vec<Punto>,
     /// Los yacimientos (piedra, minerales, ganado): id, tipo y posición. Los pueblos extractores se marcan sobre ellos.
     pub nodos: Vec<(String, String, Punto)>,
+    /// La fertilidad de cada cultivo de aldea (0-255), con su rejilla: trigo, vid, oliva, cebada y sésamo.
+    fertilidad: Vec<(&'static str, Vec<u8>, usize, i64)>,
 }
 
 impl Mapa {
@@ -45,7 +47,10 @@ impl Mapa {
             Ok((b, r)) => (b, r.columnas as usize, r.tamano_celda.max(1) as i64),
             Err(_) => (vec![], 0, 1),
         };
+        let capas = [("trigo", &a.fertilidad), ("vid", &a.fertilidad_vid), ("oliva", &a.fertilidad_oliva), ("cebada", &a.fertilidad_cebada), ("sesamo", &a.fertilidad_sesamo)];
+        let fertilidad = capas.into_iter().filter_map(|(c, r)| capa(r).ok().map(|(d, r)| (c, d, r.columnas as usize, r.tamano_celda.max(1) as i64))).collect();
         Ok(Self {
+            fertilidad,
             bosque,
             bosque_columnas,
             bosque_celda,
@@ -60,6 +65,15 @@ impl Mapa {
             // El contrato nombra cada yacimiento por su orden en el artefacto (`nodo-<i>`, `proyeccion::ids`), no por el id del generador.
             nodos: a.nodos.iter().enumerate().filter_map(|(i, n)| Some((format!("nodo-{i}"), n.tipo.clone(), n.posicion.clone()?))).collect(),
         })
+    }
+
+    /// La fertilidad de `cultivo` en `p`, de 0 a 255 (255 = 1,0, como el motor); 0 fuera del mapa o sin la capa.
+    pub fn fertilidad(&self, cultivo: &str, p: &Punto) -> u8 {
+        let Some((_, d, columnas, celda)) = self.fertilidad.iter().find(|(c, ..)| *c == cultivo) else { return 0 };
+        if p.x < 0 || p.y < 0 || (p.x / celda) as usize >= *columnas {
+            return 0;
+        }
+        d.get((p.y / celda) as usize * columnas + (p.x / celda) as usize).copied().unwrap_or(0)
     }
 
     fn indice(&self, p: &Punto) -> Option<usize> {
@@ -127,9 +141,20 @@ mod tests {
     #[test]
     fn verde_con_bosque_y_piedra_en_la_zona() {
         let p = |x, y| Punto { x, y };
-        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], bosque: vec![], bosque_columnas: 0, bosque_celda: 1, campamentos: vec![], parcelas: vec![p(3_000, 0), p(0, 9_000)], piedras: vec![p(0, 5_000)], nodos: vec![] };
+        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], bosque: vec![], bosque_columnas: 0, bosque_celda: 1, campamentos: vec![], fertilidad: vec![], parcelas: vec![p(3_000, 0), p(0, 9_000)], piedras: vec![p(0, 5_000)], nodos: vec![] };
         assert!(m.viable(&p(0, 0), 6_000, 10_000));
         assert!(!m.viable(&p(0, 0), 4_000, 10_000), "sin piedra en la zona con la que nace");
         assert!(!m.viable(&p(0, 0), 6_000, 8_000), "con un solo bosque al alcance del techo del nivel 1");
+    }
+
+    #[test]
+    fn la_fertilidad_sale_de_la_capa_de_su_cultivo() {
+        let p = |x, y| Punto { x, y };
+        let fertilidad = vec![("trigo", vec![10, 200, 30, 40], 2, 4_000)];
+        let m = Mapa { columnas: 0, filas: 0, celda: 4000, terreno: vec![], transitable: vec![], bosque: vec![], bosque_columnas: 0, bosque_celda: 1, campamentos: vec![], fertilidad, parcelas: vec![], piedras: vec![], nodos: vec![] };
+        assert_eq!(m.fertilidad("trigo", &p(5_000, 0)), 200);
+        assert_eq!(m.fertilidad("trigo", &p(0, 4_500)), 30);
+        assert_eq!(m.fertilidad("vid", &p(5_000, 0)), 0, "sin su capa");
+        assert_eq!(m.fertilidad("trigo", &p(9_000, 0)), 0, "fuera del mapa");
     }
 }

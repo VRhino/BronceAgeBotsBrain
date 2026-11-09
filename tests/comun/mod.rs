@@ -8,6 +8,22 @@ fn existe(var: &str, defecto: &str) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// El código de administrador de un solo uso que imprime cada servidor de prueba al arrancar, por su dirección.
+static CODIGOS_ADMIN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Lee la salida del servidor (sin leerla se llenaría la tubería) y apunta su código de administrador.
+fn leer_salida(dir: String, salida: tokio::process::ChildStdout) {
+    use tokio::io::AsyncBufReadExt;
+    tokio::spawn(async move {
+        let mut lineas = tokio::io::BufReader::new(salida).lines();
+        while let Ok(Some(l)) = lineas.next_line().await {
+            if let Some(c) = l.split("regístrate con él): ").nth(1) {
+                CODIGOS_ADMIN.lock().unwrap().push((dir.clone(), c.trim().to_string()));
+            }
+        }
+    });
+}
+
 /// Arranca el servidor en un puerto libre con una carpeta de datos nueva y espera a que conteste.
 pub async fn servidor(datos: &std::path::Path) -> Option<(tokio::process::Child, String)> {
     let bin = existe("BRONZEAGE_SERVIDOR_BIN", &format!("target/motor/release/bronzeage-servidor{}", std::env::consts::EXE_SUFFIX))?;
@@ -18,11 +34,12 @@ pub async fn servidor(datos: &std::path::Path) -> Option<(tokio::process::Child,
         .env("BRONZEAGE_MUNDO", mundo)
         .env("BRONZEAGE_DATOS", datos)
         .env("CODIGO_REGISTRO_BOTS", "bots")
-        .env("ADMINISTRADORES", "admin")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .expect("arrancar el servidor");
+    let mut hijo = hijo;
+    leer_salida(dir.clone(), hijo.stdout.take().expect("su salida"));
     for _ in 0..600 {
         if tokio::net::TcpStream::connect(&dir).await.is_ok() {
             return Some((hijo, dir));
@@ -39,7 +56,9 @@ pub async fn administrar(dir: &str, orden: contrato::v1::orden::Cuerpo) {
     use bronce_age_bots_brain::{acceso, Credenciales, Puerto};
     use contrato::v1::{Resultado, TipoCliente};
     let c = Credenciales { nick: "admin".into(), clave: "clave de admin".into() };
-    let _ = acceso::registrar(dir, &c, "").await;
+    // La primera vez, con el código de un solo uso; después la cuenta ya existe y esto falla sin más.
+    let codigo = CODIGOS_ADMIN.lock().unwrap().iter().find(|(d, _)| d == dir).map(|(_, c)| c.clone()).unwrap_or_default();
+    let _ = acceso::registrar(dir, &c, &codigo).await;
     let mut p = Puerto::entrar_como(dir, c, TipoCliente::ClienteAdminWeb).await.expect("entrar como administración");
     let r = p.actuar(orden).await.unwrap();
     assert_eq!(r.resultado, Resultado::OrdenAceptada as i32, "{r:?}");

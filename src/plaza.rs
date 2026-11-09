@@ -208,6 +208,14 @@ pub(crate) async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: 
         _ => None,
     });
     let mut respuestas: Vec<(String, O)> = Vec::new();
+    let tope_alianzas = entidades(a).find_map(|c| match c {
+        Cuerpo::Faccion(x) if x.id == f => Some(x.tope_alianzas as usize),
+        _ => None,
+    });
+    let alianzas_activas = entidades(a)
+        .filter(|c| matches!(c, Cuerpo::Relacion(r) if r.estado == pb::EstadoRelacion::RelacionActiva as i32 && r.tipo == pb::TipoRelacion::RelacionAlianza as i32 && (r.faccion_a_id == f || r.faccion_b_id == f)))
+        .count();
+    let cabe_alianza = tope_alianzas.is_none_or(|tope| alianzas_activas < tope);
     // Las que derrotó (sin plazas, `derrotada_por` = la suya): les propone la anexión (§16: una Facción de bots derrotada por otra se le anexiona).
     // ponytail: la que colapsó sin vencedor (sus plazas en ruinas) sigue como está; sus héroes vuelven a los campamentos por las reglas del motor.
     for c in entidades(a) {
@@ -225,7 +233,7 @@ pub(crate) async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: 
                 let otra = &r.faccion_a_id;
                 let alianza = r.tipo == pb::TipoRelacion::RelacionAlianza as i32;
                 let aprecia = politica::estado(ctx, otra) >= Estado::Amistad && !ctx.con_pizarra(|l| l.libro.paginas.get(otra.as_str()).is_some_and(|x| x.traicion));
-                let aceptar = if alianza { aprecia && !(militarista && mias > plazas(otra)) } else { mias > 0 && mias * 3 <= plazas(otra) };
+                let aceptar = if alianza { cabe_alianza && aprecia && !(militarista && mias > plazas(otra)) } else { mias > 0 && mias * 3 <= plazas(otra) };
                 O::ResponderRelacion(pb::OrdenResponderRelacion { propuesta_id: p.id.clone(), aceptar })
             }
             // Sin plazas y derrotada por otra Facción, se deja anexionar por ella (§16); si no, no entrega su Facción.
@@ -286,7 +294,7 @@ pub(crate) async fn diplomacia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, f: 
         } else if relacion < 0.0 && plazas(&otra) > 0 && plazas(&otra) * 3 <= mias && !vetado(ctx, &format!("vasallaje:{otra}")) {
             vetar(ctx, &format!("vasallaje:{otra}"), 24 * 3_600_000);
             respuestas.push((format!("vasallaje:{otra}"), O::ProponerRelacion(pb::OrdenProponerRelacion { tipo: "vasallaje".into(), faccion_a_id: f.into(), faccion_b_id: otra.clone(), tributo_recurso: None, tributo_cantidad: None })));
-        } else if relacion >= umbral && !traicion && !vetado(ctx, &format!("aliar:{otra}")) {
+        } else if relacion >= umbral && !traicion && cabe_alianza && !vetado(ctx, &format!("aliar:{otra}")) {
             vetar(ctx, &format!("aliar:{otra}"), 24 * 3_600_000);
             respuestas.push((format!("aliar:{otra}"), O::ProponerRelacion(pb::OrdenProponerRelacion { tipo: "alianza".into(), faccion_a_id: f.into(), faccion_b_id: otra.clone(), tributo_recurso: None, tributo_cantidad: None })));
         } else if politica::acosable(ctx, &otra) && !vetado(ctx, &format!("guerra:{otra}")) {
@@ -336,6 +344,12 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
         let t = ctx.ahora_ms;
         let oro_de_sobra = plaza.almacen.get("oro").is_some_and(|e| fraccion(e, t) >= COLCHON);
         q.extend(["mercado", "barracon", "galeriaDeTiro", "taberna", "palacio"].into_iter().filter(|t| tiene(plaza, t) == 0 && (oro_de_sobra || !matches!(*t, "taberna" | "palacio"))).map(String::from));
+        // La comida: la población come primero pan (pesants), queso (artesanos), vino, cerveza o aceite (nobleza), y crece más con ellos. Molino y horno siempre; la quesera,
+        // con la leche de la aldea de trigo; la bodega y la prensa, cuando una aldea de la plaza da su insumo.
+        let cultivos = cultivos_de(ctx, &plaza.id);
+        let da = |c: &[&str]| cultivos.iter().any(|x| c.contains(&x.as_str()));
+        let comida = [("molino", true), ("horno", true), ("quesera", da(&["trigo"])), ("bodega", da(&["vid", "cebada"])), ("prensa", da(&["oliva", "sesamo"]))];
+        q.extend(comida.into_iter().filter(|(t, si)| *si && tiene(plaza, t) == 0).map(|(t, _)| t.to_string()));
         q.retain(|t| d.nivel_para_construir.get(t).copied().unwrap_or(1) <= nivel);
         q
     };
@@ -368,7 +382,8 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
             ctx.puerto.actuar(O::RenombrarAsentamiento(pb::OrdenRenombrarAsentamiento { asentamiento_id: plaza.id.clone(), nombre: format!("{n} Recobrada") })).await?;
         }
     }
-    marcar_aldea(ctx, plaza).await?;
+    marcar_aldea(ctx, d, plaza).await?;
+    cocina(ctx, plaza).await?;
     marcar_pueblo(ctx, d, plaza).await?;
     comprar_intel(ctx, plaza).await?;
     reponer_carros(ctx, plaza).await
@@ -427,31 +442,103 @@ fn tiene_aldea<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str) -> bool {
     })
 }
 
-/// Sin aldea agrícola (el nivel 2 la pide, `ascenso.falta_aldea`), el Gobernador la marca. El bot no sabe la fertilidad del suelo: prueba puntos en anillos desde 3,5 u
-/// del centro (la separación mínima es 3 u) y el servidor rechaza los poco fértiles, fuera de la zona o sin ruta; cada punto rechazado se veta un día.
-/// ponytail: unos cuantos puntos por turno y a ciegas; el más fértil (como el panel del motor) si el contrato llega a dar la fertilidad.
-async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
-    let tiene = tiene_aldea(ctx, &plaza.id);
-    if tiene {
+/// El Gobernador pone a trabajar la comida: el buey del molino (12 de oro, el doble de harina) cuando sobra oro, y en la bodega y la prensa la receta del insumo que
+/// dan sus aldeas (el motor empieza con vino y con aceite de aceituna). ponytail: una receta por plaza; dos en la bodega a nivel 5 cuando haga falta.
+async fn cocina<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let id = plaza.id.clone();
+    let oro_de_sobra = plaza.almacen.get("oro").is_some_and(|e| fraccion(e, t) >= COLCHON);
+    let cultivos = cultivos_de(ctx, &id);
+    let insumo = |edificio: &str| {
+        let opciones: &[(&str, &str)] = if edificio == "bodega" { &[("vid", "uva"), ("cebada", "cebada")] } else { &[("oliva", "aceituna"), ("sesamo", "sesamo")] };
+        opciones.iter().find(|(c, _)| cultivos.iter().any(|x| x == c)).map(|(_, i)| i.to_string())
+    };
+    for e in plaza.edificios.iter().filter(|e| e.estado == pb::EstadoEdificio::EdificioActivo as i32) {
+        let o = match e.tipo.as_str() {
+            "molino" if !e.buey && oro_de_sobra => O::AsignarBuey(pb::OrdenAsignarBuey { asentamiento_id: id.clone(), cargo: "gobernador".into(), edificio_id: e.id.clone() }),
+            "bodega" | "prensa" => match insumo(&e.tipo).filter(|i| e.receta.as_deref() != Some(i.as_str())) {
+                Some(insumo) => O::ElegirReceta(pb::OrdenElegirReceta { asentamiento_id: id.clone(), cargo: "gobernador".into(), edificio_id: e.id.clone(), insumo }),
+                None => continue,
+            },
+            _ => continue,
+        };
+        ctx.intentar(&format!("cocina:{}", e.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
+    }
+    Ok(())
+}
+
+/// Los cultivos de las aldeas hechas de una plaza (la obra no dice el suyo).
+fn cultivos_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str) -> Vec<String> {
+    entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Pueblo(p) if p.asentamiento_madre_id == plaza && p.tipo_extractor == "aldeaAgricola" => Some(p.cultivo.clone().unwrap_or_else(|| "trigo".into())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn aldea_en_obra<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &str) -> bool {
+    entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Obra(o) if o.asentamiento_madre_id == plaza && o.tipo == pb::TipoObra::ObraAldea as i32))
+}
+
+/// El nivel más alto que ha alcanzado una plaza de la Facción: el que desbloquea los cultivos.
+fn nivel_de_faccion<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, f: &str) -> u32 {
+    entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(a) if a.faccion_id == f => Some(a.nivel),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// El Gobernador marca sus aldeas agrícolas en la tierra más fértil de su zona, como el panel del motor: primero la de trigo, que el nivel 2 pide
+/// (`ascenso.falta_aldea`) y da ganado y leche; después, con un sitio libre del cupo, una del mejor cultivo que su Facción ya tenga desbloqueado y la plaza no tenga aún.
+/// El servidor rechaza lo que el mapa no sabe (sin ruta, demasiado cerca de algo); cada punto rechazado se veta un día.
+async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    // Una a la vez: la obra no dice su cultivo.
+    if aldea_en_obra(ctx, &plaza.id) {
         return Ok(());
     }
+    let tiene = cultivos_de(ctx, &plaza.id);
+    let cultivo = if tiene.is_empty() {
+        "trigo".to_string()
+    } else {
+        let cupo = d.pueblos_por_nivel.get(&plaza.nivel_actual).copied().unwrap_or(0);
+        let nivel = nivel_de_faccion(ctx, &plaza.faccion_id);
+        let siguiente = d.cultivos.iter().rev().find(|(c, n)| *n <= nivel && c != "trigo" && !tiene.contains(c)).map(|(c, _)| c.clone());
+        match siguiente.filter(|_| obras_de(ctx, &plaza.id).0 < cupo) {
+            Some(c) => c,
+            None => return Ok(()),
+        }
+    };
     let centro = plaza.posicion.clone().unwrap_or_default();
-    let puntos = (0..).map(|k| 3_500 + k * 1_000).take_while(|r| *r <= plaza.radio_potencial).flat_map(|r| (0..12).map(move |g| (r, g)));
+    let mapa = crate::mapa::de(ctx.puerto).await?;
+    let mut puntos: Vec<(u8, Punto)> = (0..)
+        .map(|k| d.separacion_aldea + 500 + k * 500)
+        .take_while(|r| *r <= plaza.radio_potencial)
+        .flat_map(|r| (0..24).map(move |g| (r, g)))
+        .map(|(r, g)| {
+            let a = ((g * 15) as f64).to_radians();
+            Punto { x: centro.x + (r as f64 * a.cos()) as i64, y: centro.y + (r as f64 * a.sin()) as i64 }
+        })
+        .map(|p| (mapa.fertilidad(&cultivo, &p), p))
+        .filter(|(f, _)| *f >= d.fertilidad_minima)
+        .collect();
+    puntos.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
     let mut probados = 0;
-    for (r, g) in puntos {
-        let a = (g as f64 * 30.0).to_radians();
-        let punto = Punto { x: centro.x + (r as f64 * a.cos()) as i64, y: centro.y + (r as f64 * a.sin()) as i64 };
+    for (_, punto) in puntos {
         let clave = format!("aldea:{}:{}:{}", plaza.id, punto.x, punto.y);
         if vetado(ctx, &clave) {
             continue;
         }
-        let o = O::MarcarAldea(pb::OrdenMarcarAldea { asentamiento_id: plaza.id.clone(), heroe_id: ctx.yo.into(), punto: Some(punto) });
+        let o = O::MarcarAldea(pb::OrdenMarcarAldea { cultivo: Some(cultivo.clone()), asentamiento_id: plaza.id.clone(), heroe_id: ctx.yo.into(), punto: Some(punto) });
         let r = ctx.puerto.actuar(o).await?;
         if r.resultado == pb::Resultado::OrdenAceptada as i32 {
             return Ok(());
         }
         // Sin cargo, sin nivel o sin cupo no es cosa del punto: lo intenta el turno que viene.
-        if r.rechazo.as_ref().is_some_and(|x| ["no_autorizado", "pueblo.sin_cupo", "pueblo.nivel_insuficiente"].contains(&x.codigo.as_str())) {
+        if r.rechazo.as_ref().is_some_and(|x| ["no_autorizado", "pueblo.sin_cupo", "pueblo.nivel_insuficiente", "pueblo.cultivo_bloqueado"].contains(&x.codigo.as_str())) {
             return Ok(());
         }
         vetar(ctx, &clave, 24 * 3_600_000);

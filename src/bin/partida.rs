@@ -123,18 +123,32 @@ async fn main() -> Result<(), String> {
         .env("BRONZEAGE_DATOS", &datos)
         .env("BRONZEAGE_SEMILLA", semilla.to_string())
         .env("CODIGO_REGISTRO_BOTS", "bots")
-        .env("ADMINISTRADORES", "admin")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("{bin}: {e}"))?;
+    // El servidor imprime al arrancar el código de administrador de un solo uso; se sigue leyendo su salida para que no se llene la tubería.
+    let (codigo_tx, codigo_rx) = tokio::sync::oneshot::channel::<String>();
+    {
+        use tokio::io::AsyncBufReadExt;
+        let mut lineas = tokio::io::BufReader::new(servidor.stdout.take().ok_or("sin salida del servidor")?).lines();
+        tokio::spawn(async move {
+            let mut tx = Some(codigo_tx);
+            while let Ok(Some(l)) = lineas.next_line().await {
+                if let (Some(c), Some(tx)) = (l.split("regístrate con él): ").nth(1), tx.take()) {
+                    let _ = tx.send(c.trim().to_string());
+                }
+            }
+        });
+    }
     while tokio::net::TcpStream::connect(&dir).await.is_err() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     // La administración: solo acelera el reloj y mira.
     let c = Credenciales { nick: "admin".into(), clave: "clave de admin".into() };
-    acceso::registrar(&dir, &c, "").await.map_err(|f| format!("{f:?}"))?;
+    let codigo = tokio::time::timeout(Duration::from_secs(30), codigo_rx).await.map_err(|_| "el servidor no dio el código de administrador".to_string())?.map_err(|e| e.to_string())?;
+    acceso::registrar(&dir, &c, &codigo).await.map_err(|f| format!("{f:?}"))?;
     let mut admin = Puerto::entrar_como(&dir, c, TipoCliente::ClienteAdminWeb).await.map_err(|f| format!("{f:?}"))?;
     admin
         .actuar(O::ControlarReloj(OrdenControlarReloj { accion: "fijar_factor".into(), factor_milesimas: Some(factor * 1000), hasta_ms: None }))

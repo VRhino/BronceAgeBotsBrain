@@ -61,6 +61,12 @@ pub struct Datos {
     pub techo_nivel_1: i64,
     /// El nivel de plaza que pide cada edificio para construirlo (`requisitoNivelAsentamientoConstruccion`; sin él, 1).
     pub nivel_para_construir: HashMap<String, u32>,
+    /// Los cultivos de aldea con el nivel que alguna plaza de la Facción ha de haber alcanzado para marcarlos (`PUEBLOS_EXTRACTORES.aldea.cultivos`).
+    pub cultivos: Vec<(String, u32)>,
+    /// La fertilidad mínima de una aldea, de 0 a 255 como los rásteres.
+    pub fertilidad_minima: u8,
+    /// La separación mínima de una aldea a otro pueblo o a una plaza, en milésimas.
+    pub separacion_aldea: i64,
     /// Lo que pide subir a cada nivel.
     pub requisitos: HashMap<u32, Requisito>,
     /// Pueblos extractores: el nivel de la madre que pide y cuántos admite por nivel.
@@ -117,6 +123,11 @@ impl Datos {
             .collect();
         let pueblos = &eco["PUEBLOS_EXTRACTORES"];
         let pueblos_por_nivel = pueblos["cupoPorNivel"].as_object().into_iter().flatten().filter_map(|(n, c)| Some((n.parse().ok()?, c.as_u64()? as usize))).collect();
+        let aldea = &pueblos["aldea"];
+        let mut cultivos: Vec<(String, u32)> = aldea["cultivos"].as_object().into_iter().flatten().filter_map(|(c, x)| Some((c.clone(), x["nivelMadre"].as_u64()? as u32))).collect();
+        cultivos.sort_by_key(|(c, n)| (*n, c.clone()));
+        let fertilidad_minima = (aldea["fertilidadMinima"].as_f64().unwrap_or(0.3) * 255.0).ceil() as u8;
+        let separacion_aldea = (aldea["separacionMinima"].as_f64().unwrap_or(3.0) * 1000.0) as i64;
         let avanzadas = &eco["AVANZADAS"];
         let anillo = &d["Generacion_Del_Mundo"]["CAMPAMENTOS_BANDIDOS"]["anillo"];
         let territorio = &v["reglas"]["territorio"];
@@ -138,6 +149,9 @@ impl Datos {
             radio_inicial: territorio["radio_inicial"].as_i64().ok_or_else(|| falta("radio_inicial"))?,
             techo_nivel_1: territorio["techos"][0].as_i64().ok_or_else(|| falta("techos"))?,
             nivel_para_construir,
+            cultivos,
+            fertilidad_minima,
+            separacion_aldea,
             requisitos,
             pueblos_nivel_madre: pueblos["nivelMadreMinimo"]["extractor"].as_u64().unwrap_or(1) as u32,
             pueblos_por_nivel,

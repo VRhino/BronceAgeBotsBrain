@@ -38,8 +38,8 @@ pub fn acciones() -> &'static tokio::sync::broadcast::Sender<serde_json::Value> 
     ACCIONES.get_or_init(|| tokio::sync::broadcast::channel(256).0)
 }
 
-/// Cada `MarcharA` aceptada fuera de casa: Facción, columna, a qué va (`band:`, `as:`, `pueblo:` o `celda:` de 20 u) y cuándo. Para medir cuántas veces dos columnas de una Facción
-/// salen por separado a lo mismo.
+/// Cada `MarcharA` aceptada fuera de casa: Facción, columna, a qué va (`band:`, `as:`, `pueblo:`, `obra:`, `avanzada:`; un punto, `celda:` de 20 u, o `ver:` si va sin tropa,
+/// como un explorador) y cuándo. Para medir cuántas veces dos columnas de una Facción salen por separado a lo mismo.
 static MARCHAS: std::sync::Mutex<Vec<(String, String, String, i64)>> = std::sync::Mutex::new(Vec::new());
 
 /// Las salidas apuntadas hasta ahora ([`MARCHAS`]).
@@ -197,12 +197,15 @@ impl Puerto {
                     E::Asentamiento(x) if cerca(&x.posicion) => Some(if x.faccion_id == faccion { casa.clone() } else { format!("as:{}", x.id) }),
                     E::CampamentoMercenarios(k) if cerca(&k.posicion) => Some(casa.clone()),
                     E::Pueblo(x) if cerca(&x.posicion) => Some(format!("pueblo:{}", x.id)),
+                    E::Obra(x) if cerca(&x.posicion) => Some(format!("obra:{}", x.id)),
+                    E::Avanzada(x) if cerca(&x.posicion) => Some(format!("avanzada:{}", x.id)),
                     _ => None,
                 });
+                let tipo = if col.escuadron_ids.is_empty() { "ver" } else { "celda" };
                 match c {
                     Some(c) if c.is_empty() => return,
                     Some(c) => c,
-                    None => format!("celda:{},{}", p.x.div_euclid(20_000), p.y.div_euclid(20_000)),
+                    None => format!("{tipo}:{},{}", p.x.div_euclid(20_000), p.y.div_euclid(20_000)),
                 }
             }
             None => return,

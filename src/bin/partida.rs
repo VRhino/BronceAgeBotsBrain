@@ -29,7 +29,8 @@ fn num(k: &str, d: &str) -> Result<f64, String> {
 }
 
 /// Cuánto trabajo repiten las Facciones: de los viajes (una columna que sale a un objetivo, y sus órdenes de seguir hacia él en las 2 h siguientes cuentan como el mismo),
-/// cuántos salen a algo a lo que otra columna de su Facción salió en las últimas 2 h. Por tipo de objetivo.
+/// cuántos salen a algo a lo que otra columna de su Facción salió en las últimas 2 h. Por tipo de objetivo. De los viajes sin tropa a un punto (`ver`, la exploración),
+/// además, cuántas casillas distintas pisaron y cuántos fueron a la casilla de al lado de la de otra columna de su Facción en las últimas 2 h (`cerca`).
 fn repetidos() -> serde_json::Value {
     const VENTANA: i64 = 2 * 3_600_000;
     let mut m = puerto::marchas();
@@ -37,7 +38,13 @@ fn repetidos() -> serde_json::Value {
     let mut ultimo: BTreeMap<(String, String, String), i64> = BTreeMap::new();
     let mut por_objetivo: BTreeMap<(String, String), BTreeMap<String, i64>> = BTreeMap::new();
     let mut tipos: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let (mut casillas, mut cerca, mut vistas): (std::collections::BTreeSet<(String, String)>, u32, Vec<(String, String, (i64, i64), i64)>) = Default::default();
     for (f, col, clave, t) in m {
+        if let Some((x, y)) = clave.strip_prefix("ver:").and_then(|c| c.split_once(',')).and_then(|(x, y)| Some((x.parse::<i64>().ok()?, y.parse::<i64>().ok()?))) {
+            casillas.insert((f.clone(), clave.clone()));
+            cerca += vistas.iter().any(|(g, c, (a, b), u)| *g == f && *c != col && t - u < VENTANA && (a - x).abs() <= 1 && (b - y).abs() <= 1) as u32;
+            vistas.push((f.clone(), col.clone(), (x, y), t));
+        }
         let nuevo = ultimo.get(&(f.clone(), col.clone(), clave.clone())).is_none_or(|u| t - u >= VENTANA);
         ultimo.insert((f.clone(), col.clone(), clave.clone()), t);
         let otros = por_objetivo.entry((f, clave.clone())).or_default();
@@ -48,7 +55,12 @@ fn repetidos() -> serde_json::Value {
         }
         otros.insert(col, t);
     }
-    json!(tipos.into_iter().map(|(k, (v, r))| (k, json!({"viajes": v, "repetidos": r}))).collect::<serde_json::Map<_, _>>())
+    let mut j: serde_json::Map<_, _> = tipos.into_iter().map(|(k, (v, r))| (k, json!({"viajes": v, "repetidos": r}))).collect();
+    if let Some(v) = j.get_mut("ver") {
+        v["casillas"] = json!(casillas.len());
+        v["cerca"] = json!(cerca);
+    }
+    json!(j)
 }
 
 /// Lo que ve `ADMIN` en un momento: una fila del informe.
@@ -255,6 +267,9 @@ async fn main() -> Result<(), String> {
     md.push_str("\n## Viajes repetidos\n\nUn viaje es repetido si otra columna de la misma Facción salió al mismo objetivo en las 2 h anteriores (`band`: campamento de bandidos, `as`: plaza ajena, `pueblo`, `celda`: un punto, en casillas de 20 u).\n\n| Objetivo | Viajes | Repetidos |\n|---|---|---|\n");
     for (k, v) in informe["repetidos"].as_object().into_iter().flatten() {
         let _ = writeln!(md, "| {k} | {} | {} |", v["viajes"], v["repetidos"]);
+    }
+    if let Some(v) = informe["repetidos"].get("ver") {
+        let _ = writeln!(md, "\nExploración (`ver`): {} casillas distintas; {} órdenes a la casilla de al lado de la de otra columna de su Facción en las 2 h anteriores.", v["casillas"], v["cerca"]);
     }
     md.push_str("\n## Órdenes de los bots\n\n| Orden | Resultado | Veces |\n|---|---|---|\n");
     for ((que, como), n) in puerto::ordenes_dadas() {

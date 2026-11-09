@@ -59,6 +59,8 @@ pub const SITIOS_A_COMPARAR: u32 = 6;
 pub const RADIO_ACOSO: i64 = 7_000;
 /// Cuánto recuerda una Facción dónde hay un campamento de bandidos: no se mueven, y el camino de una caravana se juzga con lo que recuerda.
 pub const RECUERDO_BANDIDO_MS: i64 = 7 * 24 * 3_600_000;
+/// Cuánto vale que un bot sin plaza diga «este campamento es mío»: los demás buscan otra presa. Si no vuelve a tiempo, queda libre.
+pub const CAZA_RESERVADA_MS: i64 = 2 * 3_600_000;
 /// A cuánto de la línea recta se mira si hay bandidos antes de lanzar una caravana: el camino real no va recto.
 pub const ANCHO_DEL_CAMINO: i64 = 20_000;
 /// Hasta dónde caza una plaza los campamentos de su alrededor, en milésimas: los que le cortan las caravanas.

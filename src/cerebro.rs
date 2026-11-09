@@ -120,6 +120,8 @@ pub struct Pizarra {
     explorado: BTreeMap<String, i64>,
     /// Quién está dentro de qué campamento, listo para salir a cazar, con el poder de su leva y hasta cuándo vale.
     listos: BTreeMap<String, (String, u32, i64)>,
+    /// Los campamentos de bandidos que ya tiene alguien (solo o llevando a su grupo), y hasta cuándo: así cada uno sale a por una presa distinta.
+    cazas: BTreeMap<String, (String, i64)>,
     /// La columna que sale de un campamento a cazar en grupo y espera en la puerta: la columna, quién la lleva y hasta cuándo.
     salidas: BTreeMap<String, (String, String, i64)>,
     /// La Facción de cada Rey que la apuntó: los amigos buscan la de su líder; los tardíos, una cualquiera. ponytail: hace de la lista pública de Facciones, que el contrato no manda.
@@ -595,11 +597,13 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         p.listos.iter().filter(|(_, (k, _, _))| k == casa).map(|(h, (_, poder, _))| (h.clone(), *poder)).collect()
     });
     let juntos: u32 = grupo.iter().map(|(_, p)| p).sum();
-    // La presa: el bandido apuntado del anillo más cercano que pueden vencer los que están listos.
+    // La presa: el bandido apuntado del anillo más cercano que pueden vencer los que están listos y que no tenga ya otro de la Facción.
     let presa = ctx.con_pizarra(|p| {
+        p.cazas.retain(|_, (_, hasta)| *hasta > t);
+        let cazas = &p.cazas;
         p.bandidos
             .iter()
-            .filter(|(_, (pos, poder_b, visto))| t - *visto <= VIGENCIA_BANDIDO_MS && *poder_b < juntos && distancia(pos, &puerta) <= d.anillo.1)
+            .filter(|(id, (pos, poder_b, visto))| t - *visto <= VIGENCIA_BANDIDO_MS && *poder_b < juntos && distancia(pos, &puerta) <= d.anillo.1 && !cazas.contains_key(*id))
             .min_by_key(|(id, (pos, _, _))| (distancia(pos, &puerta), (*id).clone()))
             .map(|(id, (pos, poder_b, _))| (id.clone(), pos.clone(), *poder_b))
     });
@@ -607,12 +611,14 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         if poder_b < poder {
             // Solo puede: sale derecho a ella.
             if salir(ctx, casa, true).await? {
+                reservar(ctx, &bandidos);
                 ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(sitio) })).await?;
                 ctx.memoria.plan = Some(Plan::Cazar { bandidos });
             }
         } else if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar"), None).await? {
             // Lleva al grupo el de menor id: sale, espera en la puerta y los demás se le unen al pensar.
             if let Some(col) = columna(ctx.puerto.observar(), &yo) {
+                reservar(ctx, &bandidos);
                 ctx.con_pizarra(|p| p.salidas.insert(casa.into(), (col.id, yo, t + ESPERA_GRUPO_MS)));
                 ctx.memoria.plan = Some(Plan::Esperar { bandidos, cuantos: grupo.len(), desde: t });
             }
@@ -703,13 +709,21 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         }
         Some(Plan::Cazar { bandidos }) => {
             let sitio = ctx.con_pizarra(|p| p.bandidos.get(&bandidos).map(|b| b.0.clone()));
+            // En el sitio y sin campamento a la vista: ya no existe.
+            let lo_ve = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::CampamentoBandidos(b) if b.id == bandidos));
+            let sitio = sitio.filter(|s| lo_ve || distancia(s, &aqui) > d.radio_encuentro);
+            if sitio.is_none() {
+                ctx.con_pizarra(|p| p.bandidos.remove(&bandidos));
+            }
             match sitio {
                 Some(s) if parada && distancia(&s, &aqui) <= d.radio_encuentro => {
                     let objetivo = Some(orden_atacar::Objetivo { tipo: Some(orden_atacar::objetivo::Tipo::CampamentoId(bandidos.clone())) });
                     let r = ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: ctx.yo.into(), objetivo, declara_guerra: None })).await?;
-                    if r.resultado == Resultado::OrdenAceptada as i32 {
+                    // Atacado, o ya no existe (lo destruyó otro): fuera de la pizarra, o todos volverían a por él una y otra vez.
+                    if r.resultado == Resultado::OrdenAceptada as i32 || r.rechazo.as_ref().is_some_and(|x| x.codigo == "bandidos.desconocido") {
                         ctx.con_pizarra(|p| p.bandidos.remove(&bandidos));
                     }
+                    ctx.con_pizarra(|p| p.cazas.remove(&bandidos));
                     ctx.memoria.plan = Some(Plan::Volver);
                     ctx.puerto.actuar(marchar(puerta)).await?;
                 }
@@ -721,6 +735,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
                     ctx.memoria.plan = Some(Plan::Cazar { bandidos });
                 }
                 _ => {
+                    ctx.con_pizarra(|p| p.cazas.remove(&bandidos));
                     ctx.memoria.plan = Some(Plan::Volver);
                     ctx.puerto.actuar(marchar(puerta)).await?;
                 }
@@ -738,6 +753,12 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         _ => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
     }
     Ok(())
+}
+
+/// Dice a su Facción que esa presa es suya.
+fn reservar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, bandidos: &str) {
+    let (yo, hasta) = (ctx.yo.to_string(), ctx.ahora_ms + balance::CAZA_RESERVADA_MS);
+    ctx.con_pizarra(|p| p.cazas.insert(bandidos.into(), (yo, hasta)));
 }
 
 /// A casa: en la puerta, entra y vacía el carro en su almacén personal; si no, marcha a ella.

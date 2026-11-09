@@ -1710,6 +1710,10 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
                     let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::CampamentoId(bandidos.clone())) });
                     ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: yo.clone(), objetivo, declara_guerra: None })).await?;
                 }
+                // Ya no está: que la Facción lo olvide, o seguiría juzgando sus caminos por él.
+                None => {
+                    ctx.con_pizarra(|p| p.bandidos.remove(&bandidos));
+                }
                 _ => {}
             }
             soltar(ctx, format!("bandido:{bandidos}"));

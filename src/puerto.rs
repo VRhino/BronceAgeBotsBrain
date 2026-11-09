@@ -38,6 +38,15 @@ pub fn acciones() -> &'static tokio::sync::broadcast::Sender<serde_json::Value> 
     ACCIONES.get_or_init(|| tokio::sync::broadcast::channel(256).0)
 }
 
+/// Cada `MarcharA` aceptada fuera de casa: Facción, columna, a qué va (`band:`, `as:`, `pueblo:` o `celda:` de 20 u) y cuándo. Para medir cuántas veces dos columnas de una Facción
+/// salen por separado a lo mismo.
+static MARCHAS: std::sync::Mutex<Vec<(String, String, String, i64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Las salidas apuntadas hasta ahora ([`MARCHAS`]).
+pub fn marchas() -> Vec<(String, String, String, i64)> {
+    MARCHAS.lock().unwrap().clone()
+}
+
 /// Las órdenes que dieron todos los puertos del proceso hasta ahora, por orden y resultado.
 pub fn ordenes_dadas() -> BTreeMap<(String, String), u64> {
     ORDENES.lock().unwrap().clone().unwrap_or_default()
@@ -157,7 +166,48 @@ impl Puerto {
             let _ = acciones().send(serde_json::json!({"heroeId": heroe, "tipo": que, "ok": ok, "motivo": (!ok).then_some(&como), "ms": self.mundo_ms(), "en": en}));
         }
         *ORDENES.lock().unwrap().get_or_insert_with(BTreeMap::new).entry((que, como)).or_default() += 1;
+        if let (Some(orden::Cuerpo::MarcharA(m)), Ok(x)) = (&o.cuerpo, &r) {
+            if x.resultado == Resultado::OrdenAceptada as i32 {
+                self.apuntar_marcha(m);
+            }
+        }
         r
+    }
+
+    /// Apunta en [`MARCHAS`] una salida aceptada, salvo la vuelta a casa (una plaza propia o un campamento).
+    fn apuntar_marcha(&self, m: &contrato::v1::OrdenMarcharA) {
+        use contrato::v1::{entidad::Cuerpo as E, orden_marchar_a::objetivo::Tipo};
+        let a = self.observar();
+        let Some(faccion) = a.ambitos.keys().find_map(|k| k.strip_prefix("FACCION:")) else { return };
+        let Some(col) = crate::cerebro::columna(a, &m.heroe_id) else { return };
+        let todo = || crate::cerebro::entidades(a);
+        let clave = match m.objetivo.as_ref().and_then(|o| o.tipo.as_ref()) {
+            Some(Tipo::AsentamientoId(id)) => match todo().find_map(|c| match c {
+                E::Asentamiento(x) if x.id == *id => Some(x.faccion_id == faccion),
+                _ => None,
+            }) {
+                Some(true) => return,
+                _ => format!("as:{id}"),
+            },
+            Some(Tipo::Punto(p)) => {
+                let cerca = |q: &Option<contrato::v1::Punto>| q.as_ref().is_some_and(|q| crate::cerebro::distancia(q, p) <= 3_000);
+                let casa = String::new();
+                let c = todo().find_map(|c| match c {
+                    E::CampamentoBandidos(b) if cerca(&b.posicion) => Some(format!("band:{}", b.id)),
+                    E::Asentamiento(x) if cerca(&x.posicion) => Some(if x.faccion_id == faccion { casa.clone() } else { format!("as:{}", x.id) }),
+                    E::CampamentoMercenarios(k) if cerca(&k.posicion) => Some(casa.clone()),
+                    E::Pueblo(x) if cerca(&x.posicion) => Some(format!("pueblo:{}", x.id)),
+                    _ => None,
+                });
+                match c {
+                    Some(c) if c.is_empty() => return,
+                    Some(c) => c,
+                    None => format!("celda:{},{}", p.x.div_euclid(20_000), p.y.div_euclid(20_000)),
+                }
+            }
+            None => return,
+        };
+        MARCHAS.lock().unwrap().push((faccion.into(), col.id, clave, self.mundo_ms()));
     }
 
     /// Mira una zona del mapa (en milésimas de unidad) y aplica la `Foto` de su `VISTA`. Se recuerda: al reconectar se vuelve a abrir.

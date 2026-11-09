@@ -28,6 +28,29 @@ fn num(k: &str, d: &str) -> Result<f64, String> {
     var(k, d).parse().map_err(|e| format!("{k}: {e}"))
 }
 
+/// Cuánto trabajo repiten las Facciones: de los viajes (una columna que sale a un objetivo, y sus órdenes de seguir hacia él en las 2 h siguientes cuentan como el mismo),
+/// cuántos salen a algo a lo que otra columna de su Facción salió en las últimas 2 h. Por tipo de objetivo.
+fn repetidos() -> serde_json::Value {
+    const VENTANA: i64 = 2 * 3_600_000;
+    let mut m = puerto::marchas();
+    m.sort_by_key(|x| x.3);
+    let mut ultimo: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+    let mut por_objetivo: BTreeMap<(String, String), BTreeMap<String, i64>> = BTreeMap::new();
+    let mut tipos: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    for (f, col, clave, t) in m {
+        let nuevo = ultimo.get(&(f.clone(), col.clone(), clave.clone())).is_none_or(|u| t - u >= VENTANA);
+        ultimo.insert((f.clone(), col.clone(), clave.clone()), t);
+        let otros = por_objetivo.entry((f, clave.clone())).or_default();
+        if nuevo {
+            let e = tipos.entry(clave.split(':').next().unwrap_or("").into()).or_default();
+            e.0 += 1;
+            e.1 += otros.iter().any(|(c, u)| *c != col && t - u < VENTANA) as u32;
+        }
+        otros.insert(col, t);
+    }
+    json!(tipos.into_iter().map(|(k, (v, r))| (k, json!({"viajes": v, "repetidos": r}))).collect::<serde_json::Map<_, _>>())
+}
+
 /// Lo que ve `ADMIN` en un momento: una fila del informe.
 fn foto(admin: &Puerto, dia: u32) -> serde_json::Value {
     let todo = || admin.observar().ambitos.get("ADMIN:").into_iter().flat_map(|a| a.entidades.values());
@@ -212,7 +235,7 @@ async fn main() -> Result<(), String> {
 
     // El informe.
     let ordenes: Vec<_> = puerto::ordenes_dadas().into_iter().filter(|((_, como), _)| !como.is_empty()).map(|((que, como), n)| json!({"orden": que, "resultado": como, "veces": n})).collect();
-    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido, "acosos": acosos });
+    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido, "acosos": acosos, "repetidos": repetidos() });
     let base = salida.join(format!("partida-{semilla}"));
     std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&informe).unwrap()).map_err(|e| e.to_string())?;
     let mut md = format!("# Partida con bots (semilla {semilla}, {dias} días a ×{factor})\n\n| Día | Facciones | Plazas | Niveles | Héroes (con plaza) | Escuadras (soldados) | Batallas en curso | Caravanas |\n|---|---|---|---|---|---|---|---|\n");
@@ -229,6 +252,10 @@ async fn main() -> Result<(), String> {
     let _ = writeln!(md, "- Recintos por plaza (niveles): {}", m["recintos"]);
     let _ = writeln!(md, "- Tecnologías adoptadas por Facción: {}", m["tecnologias_adoptadas"]);
     let _ = writeln!(md, "- Residentes por plaza: {}", m["residentes"]);
+    md.push_str("\n## Viajes repetidos\n\nUn viaje es repetido si otra columna de la misma Facción salió al mismo objetivo en las 2 h anteriores (`band`: campamento de bandidos, `as`: plaza ajena, `pueblo`, `celda`: un punto, en casillas de 20 u).\n\n| Objetivo | Viajes | Repetidos |\n|---|---|---|\n");
+    for (k, v) in informe["repetidos"].as_object().into_iter().flatten() {
+        let _ = writeln!(md, "| {k} | {} | {} |", v["viajes"], v["repetidos"]);
+    }
     md.push_str("\n## Órdenes de los bots\n\n| Orden | Resultado | Veces |\n|---|---|---|\n");
     for ((que, como), n) in puerto::ordenes_dadas() {
         let _ = writeln!(md, "| {que} | {como} | {n} |");

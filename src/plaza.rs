@@ -812,10 +812,11 @@ pub(crate) enum Salida {
 
 impl Salida {
     /// La tarea del tablero de su Facción que lleva quien sale a esto: la renueva mientras sigue y la suelta al acabar.
-    pub(crate) fn tarea(&self) -> Option<String> {
+    pub(crate) fn tarea(&self, casa: &str) -> Option<String> {
         match self {
             Self::Cazar { bandidos } | Self::CazarEnGrupo { bandidos, .. } => Some(format!("cazar:{bandidos}")),
-            Self::Explorar { .. } | Self::Buscar { .. } => Some("explorador".into()),
+            Self::Explorar { .. } => Some("explorador".into()),
+            Self::Buscar { .. } => Some(format!("batida:{casa}")),
             Self::Campana { plaza, lidera: true, .. } => Some(format!("campana:{plaza}")),
             Self::Entregar { obra } => Some(format!("obra:{obra}")),
             Self::Saquear { pueblo } => Some(format!("saquear:{pueblo}")),
@@ -1414,25 +1415,29 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     Ok(true)
 }
 
-/// Un explorador por Facción, si tiene al menos tres héroes: sale sin tropa a la plaza ajena más cercana cuya defensa no está en la pizarra o está vieja.
+/// Exploradores, sin tropa, si la Facción tiene al menos tres héroes. Uno por Facción inspecciona la plaza ajena más cercana cuya defensa no está en la pizarra o está
+/// vieja. Sin ninguna que inspeccionar, cada plaza bate su región por la rejilla de la Facción ([`batir`]): una batida a la vez por plaza, como mucho cada `entre_batidas`,
+/// y solo si queda algo por ver.
 async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
-    let yo = ctx.yo.to_string();
+    let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     let f = plaza.faccion_id.clone();
     let ciudadanos = entidades(ctx.puerto.observar()).find_map(|c| match c {
         Cuerpo::Faccion(x) if x.id == f => Some(x.ciudadanos_ids.len()),
         _ => None,
     });
-    // La tarea de explorador caduca: si quien lo tenía perdió el plan (un reinicio, una batida sin camino), otro lo toma al día siguiente.
-    let libre = ctx.con_pizarra(|p| p.tablero.libre("explorador", &yo, ctx.ahora_ms)) || !vetado(ctx, "explorador");
-    if ciudadanos.unwrap_or(0) < 3 || !libre {
+    if ciudadanos.unwrap_or(0) < 3 {
         return Ok(false);
     }
     let casa = plaza.posicion.clone().unwrap_or_default();
-    let objetivo = siguiente_a_explorar(ctx, &f, &casa);
-    // Sin plaza ajena conocida, una batida al día para encontrarlas (la memoria de la Facción guarda lo que ve).
-    let t = ctx.ahora_ms;
-    let entre = Personalidad::de(&f).entre_batidas();
-    let toca_batida = ctx.con_pizarra(|p| p.batida_en.is_none_or(|en| t - en > entre));
+    // La tarea de explorador caduca: si quien lo tenía perdió el plan (un reinicio, una batida sin camino), otro lo toma al día siguiente.
+    let libre = ctx.con_pizarra(|p| p.tablero.libre("explorador", &yo, t)) || !vetado(ctx, "explorador");
+    let objetivo = if libre { siguiente_a_explorar(ctx, &f, &casa) } else { None };
+    let batida = format!("batida:{}", plaza.id);
+    let toca_batida = objetivo.is_none()
+        && plaza.presentes_ids.len() >= 2
+        && !vetado(ctx, &batida)
+        && ctx.con_pizarra(|p| p.tablero.libre(&batida, &yo, t))
+        && casilla_por_ver(ctx, &casa, radio_de_batida(ctx, &f), &casa).is_some();
     if objetivo.is_none() && !toca_batida {
         return Ok(false);
     }
@@ -1440,20 +1445,59 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     if !aceptada(&ctx.intentar("salir:explorar", salida, ESPERA_TRAS_RECHAZO_MS).await?) {
         return Ok(false);
     }
-    ctx.con_pizarra(|p| p.tablero.tomar("explorador", &yo, t, t + b::TAREA_VALE_MS));
-    vetar(ctx, "explorador", 24 * 3_600_000);
     match objetivo {
         Some(objetivo) => {
+            ctx.con_pizarra(|p| p.tablero.tomar("explorador", &yo, t, t + b::TAREA_VALE_MS));
+            vetar(ctx, "explorador", 24 * 3_600_000);
             if marchar_a_plaza(ctx, &objetivo).await? {
                 ctx.memoria.salida = Some(Salida::Explorar { plaza: objetivo });
             }
         }
         None => {
-            ctx.con_pizarra(|p| p.batida_en = Some(t));
+            ctx.con_pizarra(|p| p.tablero.tomar(&batida, &yo, t, t + b::TAREA_VALE_MS));
+            vetar(ctx, &batida, Personalidad::de(&f).entre_batidas());
             batir(ctx, &casa, 0).await?;
         }
     }
     Ok(true)
+}
+
+/// Hasta dónde bate una Facción: su región mientras es joven; estable, la batida lejana, a buscar plazas ajenas.
+fn radio_de_batida<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str) -> i64 {
+    if estable(ctx, mia) {
+        BATIDA.1
+    } else {
+        b::REGION
+    }
+}
+
+/// La casilla por ver de la rejilla de su Facción, a no más de `radio` de `centro`: no vista desde hace [`b::CASILLA_VALE_MS`] y lejos ([`b::SEPARACION_EXPLORADORES`])
+/// de las que ya llevan otros exploradores. Así cada uno abre su propio frente en vez de ir al mismo sitio.
+fn casilla_por_ver<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, centro: &Punto, radio: i64, desde: &Punto) -> Option<((i64, i64), Punto)> {
+    use crate::cerebro::{casilla, centro_de_casilla};
+    let (yo, t) = (ctx.yo, ctx.ahora_ms);
+    let (cx, cy) = casilla(centro);
+    let n = radio / b::CASILLA + 1;
+    ctx.con_pizarra(|p| {
+        let otras: Vec<Punto> = p
+            .tablero
+            .de_otros("casilla:", yo, t)
+            .iter()
+            .filter_map(|k| {
+                let (x, y) = k.strip_prefix("casilla:")?.split_once(',')?;
+                Some(centro_de_casilla((x.parse().ok()?, y.parse().ok()?)))
+            })
+            .collect();
+        (-n..=n)
+            .flat_map(|i| (-n..=n).map(move |j| (cx + i, cy + j)))
+            .map(|c| (c, centro_de_casilla(c)))
+            .filter(|(c, q)| {
+                distancia(q, centro) <= radio && p.rejilla.get(c).is_none_or(|&v| t - v >= b::CASILLA_VALE_MS) && otras.iter().all(|o| distancia(o, q) >= b::SEPARACION_EXPLORADORES)
+            })
+            // Primero lo que nunca se vio, por cercanía: así avanza el borde de lo conocido. Visto todo, lo que lleva más días sin verse; si no, volvería cada día al
+            // primer anillo, el primero en caducar.
+            .min_by_key(|(c, q)| (p.rejilla.get(c).map_or(i64::MIN, |&v| v / b::CASILLA_VALE_MS), distancia(q, desde), *c))
+    })
 }
 
 fn plazas_propias<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str) -> Vec<pb::Asentamiento> {
@@ -1523,22 +1567,23 @@ async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &
     Ok(())
 }
 
-/// El siguiente tramo de la batida: un punto lejano al que se pueda llegar (uno en el agua o sin camino se rechaza y prueba otro).
+/// El siguiente tramo de la batida: la casilla por ver más cercana ([`casilla_por_ver`]) alrededor de su plaza más cercana, que aparta para que otro explorador de la
+/// Facción no vaya a lo mismo. A una casilla a la que no se llega (agua, sin camino) la da por vista y prueba otra.
 async fn batir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, desde: &Punto, paso: u32) -> Result<(), Fallo> {
-    let yo = ctx.yo.to_string();
+    let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     let mia = ctx.faccion().unwrap_or_default();
-    // Una Facción joven bate su región, desde su plaza más cercana; una estable, lejos.
-    let casa = (!estable(ctx, &mia)).then(|| plazas_propias(ctx, &mia).into_iter().filter_map(|p| p.posicion).min_by_key(|p| distancia(p, desde))).flatten();
-    let (centro, anillo) = casa.map_or((desde.clone(), BATIDA), |c| (c, (b::REGION / 2, b::REGION)));
+    let centro = plazas_propias(ctx, &mia).into_iter().filter_map(|p| p.posicion).min_by_key(|p| distancia(p, desde)).unwrap_or_else(|| desde.clone());
+    let radio = radio_de_batida(ctx, &mia);
+    ctx.con_pizarra(|p| p.tablero.soltar_de("casilla:", &yo));
     for _ in 0..8 {
-        let angulo = ctx.azar.real() * std::f64::consts::TAU;
-        let radio = anillo.0 as f64 + ctx.azar.real() * (anillo.1 - anillo.0) as f64;
-        let p = Punto { x: centro.x + (radio * angulo.cos()) as i64, y: centro.y + (radio * angulo.sin()) as i64 };
+        let Some((c, p)) = casilla_por_ver(ctx, &centro, radio, desde) else { return Ok(()) };
         let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
         if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
+            ctx.con_pizarra(|pz| pz.tablero.tomar(&format!("casilla:{},{}", c.0, c.1), &yo, t, t + b::CASILLA_APARTADA_MS));
             ctx.memoria.salida = Some(Salida::Buscar { paso: paso + 1 });
             return Ok(());
         }
+        ctx.con_pizarra(|pz| pz.rejilla.insert(c, t));
     }
     Ok(())
 }
@@ -1729,7 +1774,7 @@ async fn rotar_guarnicion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &
 /// Fuera, con un plan. Devuelve si sigue con él (si no, vuelve a casa). Mientras sigue, renueva su tarea en el tablero de la Facción; al acabar, la suelta.
 async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<bool, Fallo> {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
-    let tarea = ctx.memoria.salida.as_ref().and_then(Salida::tarea);
+    let tarea = ctx.memoria.salida.as_ref().and_then(|s| s.tarea(casa));
     if let Some(x) = &tarea {
         ctx.con_pizarra(|p| p.tablero.tomar(x, &yo, t, t + b::TAREA_VALE_MS));
     }
@@ -1847,17 +1892,27 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 ctx.memoria.salida = Some(Salida::Buscar { paso });
                 return Ok(true);
             }
-            // Ya conoce alguna: a inspeccionarla. Si no, otro tramo o, acabada la batida, a casa.
-            if let Some(otra) = siguiente_a_explorar(ctx, &ctx.faccion().unwrap_or_default(), &aqui) {
+            // Ya conoce alguna y nadie la inspecciona: a inspeccionarla. Si no, otro tramo o, acabada la batida, a casa.
+            let t = ctx.ahora_ms;
+            let libre = ctx.con_pizarra(|p| p.tablero.libre("explorador", &yo, t));
+            if let Some(otra) = siguiente_a_explorar(ctx, &ctx.faccion().unwrap_or_default(), &aqui).filter(|_| libre) {
                 if marchar_a_plaza(ctx, &otra).await? {
+                    ctx.con_pizarra(|p| {
+                        p.tablero.tomar("explorador", &yo, t, t + b::TAREA_VALE_MS);
+                        p.tablero.soltar(&format!("batida:{casa}"), &yo);
+                        p.tablero.soltar_de("casilla:", &yo);
+                    });
                     ctx.memoria.salida = Some(Salida::Explorar { plaza: otra });
                     return Ok(true);
                 }
             }
             if paso < PASOS_DE_BATIDA {
                 batir(ctx, &aqui, paso).await?;
-                return Ok(ctx.memoria.salida.is_some());
+                if ctx.memoria.salida.is_some() {
+                    return Ok(true);
+                }
             }
+            ctx.con_pizarra(|p| p.tablero.soltar_de("casilla:", &yo));
             Ok(false)
         }
         Salida::Explorar { plaza } => {
@@ -1964,7 +2019,8 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                     ctx.memoria.salida = Some(Salida::Saquear { pueblo });
                     Ok(true)
                 }
-                Some(s) if distancia(&s, &aqui) <= d.radio_encuentro => {
+                // Solo un ejército saquea (`combate.solo_un_ejercito`): una columna personal vuelve a casa.
+                Some(s) if distancia(&s, &aqui) <= d.radio_encuentro && col.tipo == pb::TipoColumna::ColumnaEjercito as i32 => {
                     // Un mismo pueblo no se saquea sin pausa: se vuelve cuando tenga algo que llevarse.
                     vetar(ctx, &format!("saquear:{pueblo}"), b::ENTRE_SAQUEOS_MS);
                     let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::PuebloId(pueblo.clone())) });

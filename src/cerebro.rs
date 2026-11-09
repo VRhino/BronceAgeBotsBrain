@@ -106,8 +106,8 @@ pub struct Pizarra {
     pub(crate) ajenas: BTreeMap<String, (String, Punto)>,
     /// Los pueblos que vio algún bot de la Facción, por lo mismo: su madre (si se vio el pueblo) o su Facción (si se recuerda), dónde están y si tenían guarnición o batalla.
     pub(crate) pueblos: BTreeMap<String, (String, String, Punto, bool)>,
-    /// Cuándo salió el explorador a la última batida en busca de plazas ajenas.
-    pub(crate) batida_en: Option<i64>,
+    /// Cuándo vio la Facción por última vez cada casilla de la rejilla ([`balance::CASILLA`]): lo que miran todos sus bots fuera de un campamento.
+    pub(crate) rejilla: BTreeMap<(i64, i64), i64>,
     /// Lo que un rechazo vetó para toda la Facción hasta un instante (`fundar` con el cupo de plazas lleno, atacar una plaza protegida): las esperas de cada bot son suyas,
     /// y sin esto cada residente vuelve a probar lo que a otro ya le dijeron que no.
     pub(crate) vetos: BTreeMap<String, i64>,
@@ -263,6 +263,30 @@ pub fn posicion(e: &pb::Ejercito, t: i64) -> Punto {
         }
     }
     v.last().and_then(|x| x.p.clone()).unwrap_or_else(quieto)
+}
+
+/// La casilla de la rejilla en que cae `p`.
+pub(crate) fn casilla(p: &Punto) -> (i64, i64) {
+    (p.x.div_euclid(balance::CASILLA), p.y.div_euclid(balance::CASILLA))
+}
+
+/// El centro de una casilla de la rejilla.
+pub(crate) fn centro_de_casilla((cx, cy): (i64, i64)) -> Punto {
+    let l = balance::CASILLA;
+    Punto { x: cx * l + l / 2, y: cy * l + l / 2 }
+}
+
+/// Las casillas cuyo centro cae en el cuadrado que se ve desde `p` (de `mira` a cada lado) quedan vistas en `t`.
+pub(crate) fn marcar_vistas(rejilla: &mut BTreeMap<(i64, i64), i64>, p: &Punto, mira: i64, t: i64) {
+    let (a, b) = (casilla(&Punto { x: p.x - mira, y: p.y - mira }), casilla(&Punto { x: p.x + mira, y: p.y + mira }));
+    for cx in a.0..=b.0 {
+        for cy in a.1..=b.1 {
+            let c = centro_de_casilla((cx, cy));
+            if (c.x - p.x).abs() <= mira && (c.y - p.y).abs() <= mira {
+                rejilla.insert((cx, cy), t);
+            }
+        }
+    }
 }
 
 pub(crate) fn distancia(a: &Punto, b: &Punto) -> i64 {
@@ -470,6 +494,10 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
     match ctx.puerto.mirar(r).await {
         Err(Fallo::Vista(_)) => return Ok(()), // sin derecho a ver: piensa con lo que tiene
         r => r?,
+    }
+    // Lo que ve queda visto en la rejilla de la Facción, salvo desde dentro de un campamento: desde ahí no se ven los bandidos.
+    if !matches!(h.ubicacion.as_ref().and_then(|u| u.donde.as_ref()), Some(Donde::CampamentoId(_))) {
+        ctx.con_pizarra(|pz| marcar_vistas(&mut pz.rejilla, &p, mira, t));
     }
     let vistos: Vec<_> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
@@ -1108,4 +1136,21 @@ async fn fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, sitio: 
     ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: ctx.yo.into(), objetivo: a_punto(otro.clone()) })).await?;
     ctx.memoria.plan = Some(Plan::Fundar { sitio: otro, intentos: intentos + 1 });
     Ok(())
+}
+
+#[cfg(test)]
+mod rejilla {
+    use super::*;
+
+    #[test]
+    fn lo_que_se_ve_queda_visto_en_las_casillas_cuyo_centro_cae_dentro() {
+        let mut r = BTreeMap::new();
+        marcar_vistas(&mut r, &Punto { x: 0, y: 0 }, 45_000, 7);
+        // Centros a −30, −10, 10 y 30 mil en cada eje: 4 × 4.
+        assert_eq!(r.len(), 16);
+        assert_eq!(r.get(&(0, 0)), Some(&7));
+        assert!(r.contains_key(&(-2, 1)) && !r.contains_key(&(2, 0)) && !r.contains_key(&(-3, 0)));
+        assert_eq!(casilla(&Punto { x: -1, y: 19_999 }), (-1, 0));
+        assert_eq!(centro_de_casilla((-1, 0)), Punto { x: -10_000, y: 10_000 });
+    }
 }

@@ -69,6 +69,14 @@ pub const TAREA_VALE_MS: i64 = 24 * 3_600_000;
 pub const ESPERA_GRUPO_TOPE_MS: i64 = 2 * 3_600_000;
 /// Lo que la Facción deja en paz un objetivo (un campamento de bandidos, una plaza) después de que un grupo no juntara fuerza para él: si no, volvería a esperar en la puerta.
 pub const VETO_TRAS_DESHACER_MS: i64 = 6 * 3_600_000;
+/// El lado de las casillas de la rejilla con que la Facción sabe qué ha visto de su región (en milésimas).
+pub const CASILLA: i64 = 20_000;
+/// Lo que vale «esta casilla ya se vio»: después vuelve a estar por ver (los campamentos de bandidos reaparecen, las plazas cambian).
+pub const CASILLA_VALE_MS: i64 = 24 * 3_600_000;
+/// Lo que un explorador aparta la casilla a la que va.
+pub const CASILLA_APARTADA_MS: i64 = 6 * 3_600_000;
+/// Lo lejos que un explorador elige su casilla de las que ya llevan otros de su Facción: cada uno abre su propio frente.
+pub const SEPARACION_EXPLORADORES: i64 = 40_000;
 /// Cuántas veces sale mal fundar (la espera se acaba sin fuerza, o ningún sitio admite la plaza) antes de que una Facción sin plaza se rinda: sus héroes la dejan y piden
 /// entrar en una Facción de bots que ya tenga plaza, como haría un jugador.
 pub const FRACASOS_PARA_RENDIRSE: u32 = 3;

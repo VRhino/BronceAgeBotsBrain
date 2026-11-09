@@ -97,6 +97,16 @@ impl Tablero {
         }
     }
 
+    /// Las tareas vigentes que empiezan por `prefijo` y lleva otro que `yo`.
+    pub fn de_otros(&self, prefijo: &str, yo: &str, t: i64) -> Vec<&str> {
+        self.tareas.range(prefijo.to_string()..).take_while(|(k, _)| k.starts_with(prefijo)).filter(|(_, x)| x.lider != yo && x.hasta > t).map(|(k, _)| k.as_str()).collect()
+    }
+
+    /// Suelta todas las suyas que empiezan por `prefijo`.
+    pub fn soltar_de(&mut self, prefijo: &str, yo: &str) {
+        self.tareas.retain(|k, x| !(k.starts_with(prefijo) && x.lider == yo));
+    }
+
     /// Olvida lo caducado.
     pub fn limpiar(&mut self, t: i64) {
         self.tareas.retain(|_, x| x.hasta > t);
@@ -133,5 +143,18 @@ mod pruebas {
         assert_eq!(tb.a_unirse("as-1", "h2", 12), None, "salió: ya no se une nadie");
         assert!(!tb.libre("campana:as-9", "h2", 12), "pero la tarea sigue tomada");
         assert!(tb.reunir("cazar:b1", "h2", "as-1", "ej-2", "b1", 12, 30, 1000), "y la puerta queda libre");
+    }
+
+    #[test]
+    fn cada_explorador_ve_las_casillas_de_los_demas_y_suelta_las_suyas() {
+        let mut tb = Tablero::default();
+        tb.tomar("casilla:1,2", "h1", 0, 100);
+        tb.tomar("casilla:3,4", "h1", 0, 100);
+        tb.tomar("casilla:5,6", "h2", 0, 100);
+        tb.tomar("cazar:b1", "h2", 0, 100);
+        assert_eq!(tb.de_otros("casilla:", "h2", 50), vec!["casilla:1,2", "casilla:3,4"]);
+        assert!(tb.de_otros("casilla:", "h2", 100).is_empty(), "las caducadas no cuentan");
+        tb.soltar_de("casilla:", "h1");
+        assert_eq!(tb.de_otros("casilla:", "h3", 50), vec!["casilla:5,6"]);
     }
 }

@@ -109,7 +109,8 @@ pub const ESTANO_A_MANO: i64 = 70_000;
 pub const ESTANO_PASO: i64 = 70_000;
 /// Hasta qué distancia de casa se va a por el estaño fundando: si el camino no es seguro, espera antes que gastar el cupo de plazas en otra parte. Más lejos no llegaría con ese cupo.
 pub const ESTANO_ALCANCE: i64 = 280_000;
-/// Una búsqueda en espiral, la del buscador de estaño y la del mercenario que no ve a su objetivo: cuántos tramos hace, a qué distancia va el primero y cuánto se aleja en cada uno.
+/// Cuántos tramos hace una búsqueda: la del buscador de estaño (cada tramo, una casilla de la rejilla) y la del mercenario que no ve a su objetivo (en espiral: a qué
+/// distancia va el primero y cuánto se aleja en cada uno).
 pub const TRAMOS_DE_BUSQUEDA: u32 = 14;
 pub const BUSQUEDA_RADIO_INICIAL: i64 = 40_000;
 pub const BUSQUEDA_RADIO_POR_TRAMO: i64 = 20_000;

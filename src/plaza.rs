@@ -784,8 +784,8 @@ pub(crate) enum Salida {
     Cazar { bandidos: String },
     /// Espera en la puerta, desde `inicio`, a los compañeros para ir a por un campamento que no puede solo.
     CazarEnGrupo { bandidos: String, inicio: i64 },
-    /// El buscador de su Facción recorre en espiral los alrededores hasta ver estaño a su alcance; va por el tramo `paso` y salió con rumbo `rumbo`, en grados.
-    BuscarEstano { paso: u32, rumbo: u32 },
+    /// El buscador de su Facción recorre la rejilla de su región hasta ver estaño a su alcance; va por el tramo `paso`.
+    BuscarEstano { paso: u32 },
     /// El explorador de su Facción va a inspeccionar una plaza ajena.
     Explorar { plaza: String },
     /// El explorador, sin plaza ajena conocida, recorre el mapa a buscarlas; va por el paso `paso`.
@@ -1541,51 +1541,47 @@ async fn buscar_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb:
         return Ok(false);
     }
     vetar(ctx, "buscador", b::ENTRE_BUSQUEDAS_MS);
-    let rumbo = (ctx.azar.real() * 360.0) as u32;
-    tramo_de_busqueda(ctx, &casa, 0, rumbo).await?;
+    tramo_de_busqueda(ctx, &casa, &casa, 0).await?;
     Ok(true)
 }
 
-/// El siguiente tramo de la espiral alrededor de `casa`; si no hay camino (agua), prueba más adelante en la espiral.
-async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &Punto, desde: u32, rumbo: u32) -> Result<(), Fallo> {
-    let yo = ctx.yo.to_string();
+/// El siguiente tramo del buscador de estaño: como la batida, la casilla por ver de la rejilla de su Facción ([`ir_a_casilla`]) alrededor de su plaza, hasta
+/// [`b::TRAMOS_DE_BUSQUEDA`] tramos. El estaño que pasa a su vista queda en el libro de su Facción.
+async fn tramo_de_busqueda<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &Punto, desde: &Punto, paso: u32) -> Result<(), Fallo> {
     let mia = ctx.faccion().unwrap_or_default();
-    for paso in desde..b::TRAMOS_DE_BUSQUEDA {
-        let radio = (b::BUSQUEDA_RADIO_INICIAL + paso as i64 * b::BUSQUEDA_RADIO_POR_TRAMO) as f64;
-        let angulo = ((rumbo + paso * b::BUSQUEDA_GIRO) as f64).to_radians();
-        let p = Punto { x: casa.x + (radio * angulo.cos()) as i64, y: casa.y + (radio * angulo.sin()) as i64 };
-        // La espiral crece: si este tramo se sale de su región, los siguientes también.
-        if !en_su_region(ctx, &mia, &p) {
-            return Ok(());
-        }
-        let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
-        if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
-            ctx.memoria.salida = Some(Salida::BuscarEstano { paso: paso + 1, rumbo });
-            return Ok(());
-        }
+    let radio = radio_de_batida(ctx, &mia);
+    if paso < b::TRAMOS_DE_BUSQUEDA && ir_a_casilla(ctx, casa, radio, desde).await? {
+        ctx.memoria.salida = Some(Salida::BuscarEstano { paso: paso + 1 });
     }
     Ok(())
 }
 
-/// El siguiente tramo de la batida: la casilla por ver más cercana ([`casilla_por_ver`]) alrededor de su plaza más cercana, que aparta para que otro explorador de la
-/// Facción no vaya a lo mismo. A una casilla a la que no se llega (agua, sin camino) la da por vista y prueba otra.
+/// El siguiente tramo de la batida: la casilla por ver ([`ir_a_casilla`]) alrededor de su plaza más cercana.
 async fn batir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, desde: &Punto, paso: u32) -> Result<(), Fallo> {
-    let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     let mia = ctx.faccion().unwrap_or_default();
     let centro = plazas_propias(ctx, &mia).into_iter().filter_map(|p| p.posicion).min_by_key(|p| distancia(p, desde)).unwrap_or_else(|| desde.clone());
     let radio = radio_de_batida(ctx, &mia);
+    if ir_a_casilla(ctx, &centro, radio, desde).await? {
+        ctx.memoria.salida = Some(Salida::Buscar { paso: paso + 1 });
+    }
+    Ok(())
+}
+
+/// Marcha a la casilla por ver ([`casilla_por_ver`]) a no más de `radio` de `centro`, y la aparta para que otro explorador de la Facción no vaya a lo mismo (suelta la
+/// que llevaba). A una casilla a la que no se llega (agua, sin camino) la da por vista y prueba otra. ¿Ha salido?
+async fn ir_a_casilla<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto, radio: i64, desde: &Punto) -> Result<bool, Fallo> {
+    let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     ctx.con_pizarra(|p| p.tablero.soltar_de("casilla:", &yo));
     for _ in 0..8 {
-        let Some((c, p)) = casilla_por_ver(ctx, &centro, radio, desde) else { return Ok(()) };
+        let Some((c, p)) = casilla_por_ver(ctx, centro, radio, desde) else { return Ok(false) };
         let destino = Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
         if ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
             ctx.con_pizarra(|pz| pz.tablero.tomar(&format!("casilla:{},{}", c.0, c.1), &yo, t, t + b::CASILLA_APARTADA_MS));
-            ctx.memoria.salida = Some(Salida::Buscar { paso: paso + 1 });
-            return Ok(());
+            return Ok(true);
         }
         ctx.con_pizarra(|pz| pz.rejilla.insert(c, t));
     }
-    Ok(())
+    Ok(false)
 }
 
 fn siguiente_a_explorar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, desde: &Punto) -> Option<String> {
@@ -1779,8 +1775,13 @@ async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa
         ctx.con_pizarra(|p| p.tablero.tomar(x, &yo, t, t + b::TAREA_VALE_MS));
     }
     let sigue = seguir_salida(ctx, d, casa).await?;
-    if let Some(x) = tarea.filter(|_| !sigue) {
-        ctx.con_pizarra(|p| p.tablero.soltar(&x, &yo));
+    if !sigue {
+        ctx.con_pizarra(|p| {
+            if let Some(x) = &tarea {
+                p.tablero.soltar(x, &yo);
+            }
+            p.tablero.soltar_de("casilla:", &yo);
+        });
     }
     Ok(sigue)
 }
@@ -1847,14 +1848,14 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
             }
             Ok(false)
         }
-        Salida::BuscarEstano { paso, rumbo } => {
+        Salida::BuscarEstano { paso } => {
             if !parada {
-                ctx.memoria.salida = Some(Salida::BuscarEstano { paso, rumbo });
+                ctx.memoria.salida = Some(Salida::BuscarEstano { paso });
                 return Ok(true);
             }
             let Some(hogar) = plaza_de(ctx, casa).filter(|p| !estano_a_su_alcance(ctx, p)) else { return Ok(false) };
             vetar(ctx, "buscador", b::ENTRE_BUSQUEDAS_MS);
-            tramo_de_busqueda(ctx, &hogar, paso, rumbo).await?;
+            tramo_de_busqueda(ctx, &hogar, &aqui, paso).await?;
             Ok(ctx.memoria.salida.is_some())
         }
         Salida::CazarEnGrupo { bandidos, inicio } => {
@@ -1908,12 +1909,8 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
             }
             if paso < PASOS_DE_BATIDA {
                 batir(ctx, &aqui, paso).await?;
-                if ctx.memoria.salida.is_some() {
-                    return Ok(true);
-                }
             }
-            ctx.con_pizarra(|p| p.tablero.soltar_de("casilla:", &yo));
-            Ok(false)
+            Ok(ctx.memoria.salida.is_some())
         }
         Salida::Explorar { plaza } => {
             let sitio = plazas_ajenas(ctx, &ctx.faccion().unwrap_or_default()).into_iter().find(|(id, _, _)| *id == plaza).map(|(_, _, p)| p);

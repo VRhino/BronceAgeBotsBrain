@@ -14,6 +14,7 @@ pub mod plaza;
 pub mod politica;
 pub mod puerto;
 pub mod runner;
+pub mod tablero;
 
 pub use acceso::Credenciales;
 pub use puerto::Puerto;

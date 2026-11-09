@@ -63,6 +63,12 @@ pub const RECUERDO_BANDIDO_MS: i64 = 7 * 24 * 3_600_000;
 pub const CAZA_RESERVADA_MS: i64 = 2 * 3_600_000;
 /// Lo más que espera en la puerta, con la Caravana de Fundación, a que el grupo pueda con lo que hay en el camino: con horario, los compañeros no están todos a la vez.
 pub const ESPERA_PARA_FUNDAR_MS: i64 = 12 * 3_600_000;
+/// Lo que vale una tarea del tablero de la Facción si quien la lleva no la renueva (se desconecta, desaparece): después, otro la puede tomar.
+pub const TAREA_VALE_MS: i64 = 24 * 3_600_000;
+/// Lo más que espera en la puerta un grupo de caza o de campaña a juntar la fuerza que necesita; después se deshace.
+pub const ESPERA_GRUPO_TOPE_MS: i64 = 2 * 3_600_000;
+/// Lo que la Facción deja en paz un objetivo (un campamento de bandidos, una plaza) después de que un grupo no juntara fuerza para él: si no, volvería a esperar en la puerta.
+pub const VETO_TRAS_DESHACER_MS: i64 = 6 * 3_600_000;
 /// Cuántas veces sale mal fundar (la espera se acaba sin fuerza, o ningún sitio admite la plaza) antes de que una Facción sin plaza se rinda: sus héroes la dejan y piden
 /// entrar en una Facción de bots que ya tenga plaza, como haría un jugador.
 pub const FRACASOS_PARA_RENDIRSE: u32 = 3;

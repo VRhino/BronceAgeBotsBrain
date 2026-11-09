@@ -59,6 +59,10 @@ pub trait Cerebro: Send + Sync + 'static {
     fn despedida() -> Option<O> {
         None
     }
+    /// Un hecho que oye un bot de la Facción, en cuanto llega: lo apunta en la pizarra y dice a qué compañeros despertar (se adelanta su turno de pensar).
+    fn oir(_hecho: &EventoDominio, _pizarra: &mut Self::Pizarra) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Lo que recibe un cerebro al pensar.
@@ -76,6 +80,7 @@ pub struct Contexto<'a, C: Cerebro + ?Sized> {
     esperas: &'a mut HashMap<String, i64>,
     pizarras: &'a Mutex<HashMap<String, C::Pizarra>>,
     refuerzos: &'a Mutex<Vec<String>>,
+    avisos: &'a Mutex<std::collections::HashSet<String>>,
 }
 
 /// Lo que espera un bot tras un rechazo, por defecto: media hora de mundo.
@@ -101,6 +106,11 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
     /// Una plaza nueva de `faccion`: el runner da de alta [`REFUERZOS`] cuentas que piden entrar en ella (§16).
     pub fn pedir_refuerzos(&self, faccion: &str) {
         self.refuerzos.lock().unwrap().push(faccion.into());
+    }
+
+    /// Despierta a unos compañeros: piensan en cuanto pueden, sin esperar su turno (un evento de la Facción: una reunión en la puerta, una plaza atacada).
+    pub fn avisar(&self, heroes: impl IntoIterator<Item = String>) {
+        self.avisos.lock().unwrap().extend(heroes.into_iter().filter(|h| h != self.yo));
     }
 
     /// ¿Sigue `clave` en su espera?
@@ -279,6 +289,8 @@ pub struct Control {
     pub retirar: Mutex<Vec<String>>,
     /// Los que piensan ya, sin esperar su turno.
     pub pensar_ya: Mutex<std::collections::HashSet<String>>,
+    /// Los que despierta un evento de su Facción ([`Contexto::avisar`], [`Cerebro::oir`]): piensan antes de su turno, salvo en pausa.
+    pub avisos: Mutex<std::collections::HashSet<String>>,
     /// Llegadas forzadas desde el panel, fuera del plan.
     pub forzadas: Mutex<Vec<TipoPerfil>>,
     pub bots: Mutex<std::collections::BTreeMap<String, InfoBot>>,
@@ -580,8 +592,9 @@ async fn jugar<C: Cerebro>(
         }
         let nombrado = hechos.iter().any(|h| h.heroes_ids.contains(&b.heroe_id));
         let ya = control.pensar_ya.lock().unwrap().remove(&b.heroe_id);
+        let avisado = control.avisos.lock().unwrap().remove(&b.heroe_id);
         let quieto = modo == Modo::Congelado || control.pausado.load(std::sync::atomic::Ordering::Relaxed);
-        if ya || (!quieto && (t >= proximo || nombrado)) {
+        if ya || (!quieto && (t >= proximo || nombrado || avisado)) {
             while proximo <= t {
                 proximo += cfg.cada_ms;
             }
@@ -596,6 +609,7 @@ async fn jugar<C: Cerebro>(
                 esperas: &mut esperas,
                 pizarras: &pizarras,
                 refuerzos: &refuerzos,
+                avisos: &control.avisos,
             };
             let r = cerebro.pensar(&mut ctx).await;
             let mut volcado = C::volcar(&memoria);
@@ -617,14 +631,24 @@ async fn jugar<C: Cerebro>(
             }
             continue;
         }
-        // Hasta su turno, atendiendo la sesión; como mucho 1 s, para ver el horario y si hay que parar.
+        // Hasta su turno, atendiendo la sesión; como mucho 100 ms, para ver el horario, si hay que parar y si un compañero o un hecho le despierta.
         let (r, _) = reloj.lock().unwrap().clone();
         let real = if r.pausado || r.factor_milesimas == 0 { 1000 } else { (proximo - t) * 1000 / r.factor_milesimas as i64 };
-        if let Err(f) = puerto.atender(Duration::from_millis(real.clamp(1, 1000) as u64)).await {
+        if let Err(f) = puerto.atender(Duration::from_millis(real.clamp(1, 100) as u64)).await {
             eprintln!("bots: {}: {f:?}", b.cuenta.nick);
             pausa().await;
         }
-        hechos.extend(puerto.hechos().into_iter().map(|(_, h)| h));
+        let nuevos: Vec<EventoDominio> = puerto.hechos().into_iter().map(|(_, h)| h).collect();
+        // Lo que oye, en cuanto llega, pasa por la pizarra de su Facción: puede despertar a compañeros.
+        if let Some(f) = puerto.observar().ambitos.keys().find_map(|k| k.strip_prefix("FACCION:")).filter(|_| !nuevos.is_empty()) {
+            let despiertan: Vec<String> = {
+                let mut pz = pizarras.lock().unwrap();
+                let p = pz.entry(f.to_string()).or_default();
+                nuevos.iter().flat_map(|h| C::oir(h, p)).collect()
+            };
+            control.avisos.lock().unwrap().extend(despiertan);
+        }
+        hechos.extend(nuevos);
     }
     if conectado {
         let _ = puerto.actuar(O::Desconectarse(OrdenDesconectarse { heroe_id: b.heroe_id.clone() })).await;

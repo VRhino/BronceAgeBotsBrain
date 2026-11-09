@@ -1,0 +1,137 @@
+//! El tablero de tareas de una Facción, en su pizarra: qué va a hacer cada bot, para que dos no salgan por separado a lo mismo, y qué grupo se reúne en qué puerta, para que
+//! los que coinciden se le unan y salgan como un solo ejército.
+//!
+//! Una tarea se nombra por lo que hace y a qué (`cazar:band-3`, `campana:as-12`, `saquear:pu-4`, `explorador`). Quien la toma la lleva hasta que la suelta o caduca: un bot
+//! que se desconecta o desaparece no la retiene para siempre.
+
+use std::collections::BTreeMap;
+
+/// Lo que alguien de la Facción va a hacer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tarea {
+    /// Quién la lleva.
+    pub lider: String,
+    /// Hasta cuándo vale si nadie la renueva.
+    pub hasta: i64,
+    /// Mientras reúne a su grupo en la puerta.
+    pub reunion: Option<Reunion>,
+}
+
+/// Un grupo que espera en la puerta de una plaza o un campamento a que se le unan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reunion {
+    /// La plaza o el campamento.
+    pub puerta: String,
+    /// La columna que espera.
+    pub columna: String,
+    /// A qué va (para quien se une): una plaza, un campamento de bandidos o `fundar`.
+    pub objetivo: String,
+    /// Hasta cuándo se le puede unir uno.
+    pub hasta: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct Tablero {
+    tareas: BTreeMap<String, Tarea>,
+}
+
+impl Tablero {
+    /// ¿Puede `yo` hacer `clave`? Nadie más la lleva ahora.
+    pub fn libre(&self, clave: &str, yo: &str, t: i64) -> bool {
+        self.tareas.get(clave).is_none_or(|x| x.lider == yo || x.hasta <= t)
+    }
+
+    /// La toma, o la renueva, hasta `hasta`. ¿La lleva? Si otro la lleva vigente, no.
+    pub fn tomar(&mut self, clave: &str, yo: &str, t: i64, hasta: i64) -> bool {
+        if !self.libre(clave, yo, t) {
+            return false;
+        }
+        let x = self.tareas.entry(clave.into()).or_default();
+        if x.lider != yo || x.hasta <= t {
+            *x = Tarea { lider: yo.into(), ..Default::default() };
+        }
+        x.hasta = x.hasta.max(hasta);
+        true
+    }
+
+    /// La suelta: hecha, fallida o abandonada. Solo quien la lleva.
+    pub fn soltar(&mut self, clave: &str, yo: &str) {
+        if self.tareas.get(clave).is_some_and(|x| x.lider == yo) {
+            self.tareas.remove(clave);
+        }
+    }
+
+    /// Abre, o alarga, la reunión de su grupo: toma la tarea y espera en `puerta` con `columna` hasta `hasta_reunion`. ¿La abre? No, si otro lleva la tarea o ya reúne
+    /// a otro grupo en esa puerta.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reunir(&mut self, clave: &str, yo: &str, puerta: &str, columna: &str, objetivo: &str, t: i64, hasta_reunion: i64, hasta: i64) -> bool {
+        if self.reunida_en(puerta, t).is_some_and(|(c, _)| c != clave) || !self.tomar(clave, yo, t, hasta) {
+            return false;
+        }
+        let r = Reunion { puerta: puerta.into(), columna: columna.into(), objetivo: objetivo.into(), hasta: hasta_reunion };
+        self.tareas.get_mut(clave).unwrap().reunion = Some(r);
+        true
+    }
+
+    /// El grupo que se reúne ahora en `puerta`, si hay uno: su tarea y quién lo lleva.
+    pub fn reunida_en(&self, puerta: &str, t: i64) -> Option<(&str, &Tarea)> {
+        self.tareas.iter().find(|(_, x)| x.hasta > t && x.reunion.as_ref().is_some_and(|r| r.puerta == puerta && r.hasta > t)).map(|(c, x)| (c.as_str(), x))
+    }
+
+    /// ¿Sigue `yo` reuniendo a su grupo en `puerta`?
+    pub fn reuniendo(&self, puerta: &str, yo: &str, t: i64) -> bool {
+        self.reunida_en(puerta, t).is_some_and(|(_, x)| x.lider == yo)
+    }
+
+    /// La reunión de `puerta` a la que se puede unir `yo` (no la suya): la columna y a qué va.
+    pub fn a_unirse(&self, puerta: &str, yo: &str, t: i64) -> Option<(String, String)> {
+        self.reunida_en(puerta, t).filter(|(_, x)| x.lider != yo).and_then(|(_, x)| x.reunion.as_ref()).map(|r| (r.columna.clone(), r.objetivo.clone()))
+    }
+
+    /// El grupo de `yo` sale (o se deshace): cierra su reunión en `puerta`. La tarea sigue tomada.
+    pub fn cerrar_reunion(&mut self, puerta: &str, yo: &str) {
+        for x in self.tareas.values_mut().filter(|x| x.lider == yo) {
+            if x.reunion.as_ref().is_some_and(|r| r.puerta == puerta) {
+                x.reunion = None;
+            }
+        }
+    }
+
+    /// Olvida lo caducado.
+    pub fn limpiar(&mut self, t: i64) {
+        self.tareas.retain(|_, x| x.hasta > t);
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn una_tarea_la_lleva_uno_hasta_que_la_suelta_o_caduca() {
+        let mut tb = Tablero::default();
+        assert!(tb.tomar("cazar:b1", "h1", 0, 100));
+        assert!(!tb.libre("cazar:b1", "h2", 50) && !tb.tomar("cazar:b1", "h2", 50, 200), "otro no la toma");
+        assert!(tb.tomar("cazar:b1", "h1", 50, 200), "quien la lleva la renueva");
+        assert!(tb.libre("cazar:b1", "h2", 200), "caducada, queda libre");
+        tb.soltar("cazar:b1", "h2");
+        assert!(!tb.libre("cazar:b1", "h2", 100), "solo la suelta quien la lleva");
+        tb.soltar("cazar:b1", "h1");
+        assert!(tb.libre("cazar:b1", "h2", 100));
+    }
+
+    #[test]
+    fn una_puerta_reune_un_grupo_a_la_vez_y_los_demas_se_le_unen() {
+        let mut tb = Tablero::default();
+        assert!(tb.reunir("campana:as-9", "h1", "as-1", "ej-1", "as-9", 0, 10, 1000));
+        assert_eq!(tb.a_unirse("as-1", "h2", 5), Some(("ej-1".into(), "as-9".into())));
+        assert_eq!(tb.a_unirse("as-1", "h1", 5), None, "a la suya no se une");
+        assert!(!tb.reunir("cazar:b1", "h2", "as-1", "ej-2", "b1", 5, 15, 1000), "la puerta está ocupada");
+        assert!(tb.reuniendo("as-1", "h1", 5) && !tb.reuniendo("as-1", "h1", 10), "la reunión acaba a su hora");
+        assert!(tb.reunir("campana:as-9", "h1", "as-1", "ej-1", "as-9", 10, 20, 1000), "y el líder la alarga");
+        tb.cerrar_reunion("as-1", "h1");
+        assert_eq!(tb.a_unirse("as-1", "h2", 12), None, "salió: ya no se une nadie");
+        assert!(!tb.libre("campana:as-9", "h2", 12), "pero la tarea sigue tomada");
+        assert!(tb.reunir("cazar:b1", "h2", "as-1", "ej-2", "b1", 12, 30, 1000), "y la puerta queda libre");
+    }
+}

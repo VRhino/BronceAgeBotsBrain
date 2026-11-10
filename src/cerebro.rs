@@ -54,6 +54,8 @@ pub struct Memoria {
     pub(crate) salida: Option<plaza::Salida>,
     /// La Facción con plaza a la que pide entrar tras dejar la suya, que no lograba fundar.
     destino: Option<String>,
+    /// Por qué está en casa sin salir, para el panel («caza en espera 1,5 h · sin tropa libre»).
+    pub(crate) en_casa: Option<String>,
 }
 
 enum Plan {
@@ -187,7 +189,7 @@ impl Cerebro for Bot {
 
     fn volcar(m: &Memoria) -> serde_json::Value {
         let mut v = json!({ "leva": m.leva_max });
-        if let Some(plan) = m.salida.as_ref().map(plaza::Salida::volcar).or(m.plan.as_ref().map(Plan::volcar)) {
+        if let Some(plan) = m.salida.as_ref().map(plaza::Salida::volcar).or(m.plan.as_ref().map(Plan::volcar)).or(m.en_casa.as_ref().map(|x| json!({ "tipo": x }))) {
             v["plan"] = plan;
         }
         if let Some((faccion, desde)) = &m.solicitud {
@@ -219,6 +221,7 @@ pub(crate) fn resumen_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
             "listos": p.listos.iter().map(|(h, (k, poder, hasta))| json!({"heroeId": h, "campamentoId": k, "conRacion": *poder > 0, "poder": poder, "hasta": hasta})).collect::<Vec<_>>(),
         },
         "rejilla": {"vistas": p.rejilla.len(), "apartadas": tareas.iter().filter(|(k, _)| k.starts_with("casilla:")).count()},
+        "necesidades": p.tablero.necesidades(t).into_iter().map(|(k, n, quien)| json!({"clave": k, "texto": n.texto, "prioridad": n.prioridad, "plazaId": n.plaza, "hasta": n.hasta, "cubiertaPor": quien})).collect::<Vec<_>>(),
         "cooperacion": p.cuentas,
         "relaciones": p.libro.paginas.keys().map(|f| (f.clone(), json!({"puntaje": p.libro.relacion(f, t, v), "estado": p.libro.estado(f, t, v)}))).collect::<serde_json::Map<_, _>>(),
         "rey": p.rey,
@@ -809,6 +812,7 @@ async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &st
 
 /// Dentro de su campamento: la leva, y salir a cazar lo que puede vencer o, sin presa conocida, a explorar el anillo.
 async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<(), Fallo> {
+    ctx.memoria.en_casa = None;
     // Dentro no lleva nada en curso: lo que tuviera en el tablero se suelta ya.
     {
         let yo = ctx.yo.to_string();
@@ -909,7 +913,14 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         ctx.con_pizarra(|p| p.tablero.tomar(&vuelta, &yo, t, t + balance::TAREA_VALE_MS));
         let inicio = (t / 60_000) as u32 % VUELTA;
         ctx.memoria.plan = Some(Plan::Explorar { inicio, paso: inicio });
+        return Ok(());
     }
+    let conocidos = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS && distancia(q, &puerta) <= d.anillo.1).count());
+    ctx.memoria.en_casa = Some(if conocidos == 0 {
+        "En el campamento: no conoce bandidos en el anillo y otro lo recorre o lo recorrió hace poco".into()
+    } else {
+        format!("En el campamento: {conocidos} campamentos de bandidos en el anillo, ninguno libre que puedan vencer los {} listos (fuerza {juntos})", grupo.len())
+    });
     Ok(())
 }
 

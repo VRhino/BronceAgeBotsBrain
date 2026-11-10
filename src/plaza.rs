@@ -43,7 +43,7 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
     // En casa no lleva nada en curso: lo que tuviera en el tablero (una salida que acabó sin pasar por su final, una que no llegó a salir) se suelta ya.
     {
         let yo = ctx.yo.to_string();
-        ctx.memoria.salida = None;
+        (ctx.memoria.salida, ctx.memoria.en_casa) = (None, None);
         ctx.con_pizarra(|p| p.tablero.soltar_todas(&yo));
     }
     let Some(plaza) = plaza(ctx, casa) else { return Ok(()) };
@@ -158,8 +158,8 @@ impl Personalidad {
     /// Cada cuánto sale a una batida su explorador.
     fn entre_batidas(self) -> i64 {
         match self {
-            Self::Militarista => ENTRE_BATIDAS_MS / 2,
-            _ => ENTRE_BATIDAS_MS,
+            Self::Militarista => b::ENTRE_BATIDAS_MS / 2,
+            _ => b::ENTRE_BATIDAS_MS,
         }
     }
 }
@@ -868,7 +868,6 @@ const INTENTOS_DE_FUNDAR: u32 = 3;
 /// La batida del explorador que no conoce plazas ajenas: hasta dónde se aleja de cada punto, cuántos tramos da y cada cuánto vuelve a salir. ponytail: a calibrar.
 const BATIDA: (i64, i64) = (200_000, 600_000);
 const PASOS_DE_BATIDA: u32 = 8;
-const ENTRE_BATIDAS_MS: i64 = 24 * 3_600_000;
 
 fn vetado<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, clave: &str) -> bool {
     let t = ctx.ahora_ms;
@@ -965,8 +964,12 @@ fn aliada<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, otra: &str) -> bo
 /// explorar para su Facción, de campaña contra lo que puede ganar o a vivir a la plaza de su Facción que menos residentes tiene.
 async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
-    let con_cargo = [&cargos.gobernador_id, &cargos.tesorero_id, &cargos.general_id, &cargos.maestro_obras_id, &cargos.sacerdote_id].iter().any(|c| c.as_deref() == Some(yo.as_str()));
-    if con_cargo {
+    apuntar_necesidades(ctx, plaza).await?;
+    let cargo = [("gobernador", &cargos.gobernador_id), ("tesorero", &cargos.tesorero_id), ("general", &cargos.general_id), ("maestro de obras", &cargos.maestro_obras_id), ("sacerdote", &cargos.sacerdote_id)]
+        .into_iter()
+        .find(|(_, c)| c.as_deref() == Some(yo.as_str()));
+    if let Some((cargo, _)) = cargo {
+        ctx.memoria.en_casa = Some(format!("En casa: es {cargo} de la plaza y no sale"));
         return Ok(());
     }
     if defender(ctx).await?
@@ -1010,7 +1013,84 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     if sale {
         return Ok(());
     }
-    repartirse(ctx, plaza).await
+    repartirse(ctx, plaza).await?;
+    if ctx.memoria.salida.is_none() {
+        ctx.memoria.en_casa = Some(por_que_no_sale(ctx, plaza));
+    }
+    Ok(())
+}
+
+/// Lo que su plaza necesita y alguien libre puede hacer, en el tablero de la Facción (lo apunta cualquiera de sus residentes al pensar; si deja de hacer falta, caduca):
+/// llevar materiales a sus obras, limpiar los campamentos de bandidos de alrededor, guarnecer sus pueblos sin guarnición, explorar lo que nunca se vio y, para toda la
+/// Facción, conseguir el estaño.
+async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    use crate::tablero::Necesidad;
+    let t = ctx.ahora_ms;
+    let hasta = t + b::NECESIDAD_VALE_MS;
+    let casa = plaza.posicion.clone().unwrap_or_default();
+    let mut nuevas: Vec<(String, String, u8)> = Vec::new();
+    for c in entidades(ctx.puerto.observar()) {
+        match c {
+            Cuerpo::Obra(o) if o.asentamiento_madre_id == plaza.id && o.termina_en_ms.is_none() => {
+                nuevas.push((format!("obra:{}", o.id), format!("Llevar materiales a la obra {} de {}", o.id, plaza.id), 1));
+            }
+            Cuerpo::CampamentoBandidos(x) if x.asentamiento_id.as_deref() == Some(plaza.id.as_str()) || x.posicion.as_ref().is_some_and(|p| distancia(p, &casa) <= b::RADIO_DE_CAZA) => {
+                nuevas.push((format!("cazar:{}", x.id), format!("Limpiar el campamento de bandidos {} (poder {}) cerca de {}", x.id, x.poder, plaza.id), 2));
+            }
+            Cuerpo::Pueblo(x) if x.asentamiento_madre_id == plaza.id && x.guarnicion_escuadron_id.is_none() => {
+                nuevas.push((format!("guarnecer:{}", x.id), format!("Guarnecer el pueblo {} de {}", x.id, plaza.id), 3));
+            }
+            _ => {}
+        }
+    }
+    if casilla_por_ver(ctx, &casa, radio_de_batida(ctx, &plaza.faccion_id), &casa, b::CASILLA_VALE_MS).is_some() {
+        nuevas.push((format!("batida:{}", plaza.id), format!("Explorar alrededor de {}", plaza.id), 4));
+    }
+    let estano = ctx.con_pizarra(|p| p.libro.estano.clone());
+    if let Some(e) = estano {
+        let texto = match &e.via {
+            Via::Propio => format!("Marcar la mina de estaño de {}", e.nodo),
+            Via::Fundar => format!("Fundar junto al estaño de {}", e.nodo),
+            Via::Trueque { faccion } => format!("Conseguir estaño de {faccion} por trueque"),
+            Via::Guerra { faccion } => format!("Quitarle a {faccion} el estaño de {}", e.nodo),
+        };
+        nuevas.push(("estano".into(), texto, 1));
+    }
+    let plaza_id = plaza.id.clone();
+    ctx.con_pizarra(|p| {
+        for (clave, texto, prioridad) in nuevas {
+            let de = if clave == "estano" { String::new() } else { plaza_id.clone() };
+            p.tablero.apuntar_necesidad(&clave, Necesidad { texto, prioridad, plaza: de, hasta });
+        }
+    });
+    Ok(())
+}
+
+/// Por qué no sale quien está en casa sin cargo: las esperas de su plaza y de su Facción, si no tiene tropa libre, y lo que la Facción necesita sin que nadie lo cubra.
+fn por_que_no_sale<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &pb::Asentamiento) -> String {
+    let t = ctx.ahora_ms;
+    let mut motivos: Vec<String> = Vec::new();
+    if libres(ctx).is_empty() {
+        motivos.push("sin tropa libre".into());
+    }
+    for (clave, que) in [(format!("caza:{}", plaza.id), "caza"), (format!("batida:{}", plaza.id), "batida"), ("buscador".into(), "búsqueda de estaño"), ("fundar".into(), "fundar")] {
+        if let Some(h) = ctx.con_pizarra(|p| p.vetos.get(&clave).copied()).filter(|h| *h > t) {
+            motivos.push(format!("{que} en espera {:.1} h", (h - t) as f64 / 3_600_000.0));
+        }
+    }
+    let lleno = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Faccion(x) if x.id == plaza.faccion_id && x.cap_fundacion.as_ref().is_some_and(|k| k.plazas + k.caravanas >= k.cap)));
+    if lleno {
+        motivos.push("tope de plazas lleno".into());
+    }
+    let sin_cubrir = ctx.con_pizarra(|p| p.tablero.necesidades(t).into_iter().filter(|(_, n, quien)| quien.is_none() && (n.plaza.is_empty() || n.plaza == plaza.id)).count());
+    if sin_cubrir > 0 {
+        motivos.push(format!("{sin_cubrir} necesidades sin cubrir que no puede hacer él"));
+    }
+    if motivos.is_empty() {
+        "En casa: nada a su alcance".into()
+    } else {
+        format!("En casa: {}", motivos.join(" · "))
+    }
 }
 
 /// Desde su plaza de nivel 2 con lo que cuesta y residentes de sobra, lanza la Caravana de Fundación, sale con su tropa como ejército (una columna personal no lleva
@@ -1159,7 +1239,9 @@ async fn guarnecer_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza:
 async fn guarnecer_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
     let mut escuadras = libres(ctx);
-    if escuadras.len() < 2 || ctx.con_pizarra(|p| p.libro.pueblos_hasta <= t) {
+    // Tras un saqueo (cicatriz), con dos escuadras libres; sin él, como necesidad de la plaza, solo si le sobran (`ESCUADRAS_PARA_GUARNECER`).
+    let cicatriz = ctx.con_pizarra(|p| p.libro.pueblos_hasta > t);
+    if escuadras.len() < if cicatriz { 2 } else { b::ESCUADRAS_PARA_GUARNECER } {
         return Ok(false);
     }
     let pueblo = entidades(ctx.puerto.observar()).find_map(|c| match c {

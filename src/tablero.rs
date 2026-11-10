@@ -33,9 +33,20 @@ pub struct Reunion {
     pub fuerza: u32,
 }
 
+/// Algo que la Facción necesita y que alguien libre puede hacer: lo apunta cada plaza al pensar, con su prioridad (1, lo primero), y dura mientras se vuelva a apuntar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Necesidad {
+    pub texto: String,
+    pub prioridad: u8,
+    /// La plaza que la apunta (o vacío, si es de toda la Facción).
+    pub plaza: String,
+    pub hasta: i64,
+}
+
 #[derive(Debug, Default)]
 pub struct Tablero {
     tareas: BTreeMap<String, Tarea>,
+    necesidades: BTreeMap<String, Necesidad>,
 }
 
 impl Tablero {
@@ -128,9 +139,27 @@ impl Tablero {
         self.tareas.retain(|_, x| x.lider != yo);
     }
 
+    /// Apunta (o renueva) una necesidad de la Facción. La clave es la de la tarea que la cubre: quien la toma, la cubre.
+    pub fn apuntar_necesidad(&mut self, clave: &str, n: Necesidad) {
+        self.necesidades.insert(clave.into(), n);
+    }
+
+    /// Las necesidades vigentes, con quién las cubre si alguien lleva su tarea.
+    pub fn necesidades(&self, t: i64) -> Vec<(&str, &Necesidad, Option<&str>)> {
+        let mut v: Vec<_> = self
+            .necesidades
+            .iter()
+            .filter(|(_, n)| n.hasta > t)
+            .map(|(k, n)| (k.as_str(), n, self.tareas.get(k).filter(|x| x.hasta > t).map(|x| x.lider.as_str())))
+            .collect();
+        v.sort_by_key(|(k, n, _)| (n.prioridad, *k));
+        v
+    }
+
     /// Olvida lo caducado.
     pub fn limpiar(&mut self, t: i64) {
         self.tareas.retain(|_, x| x.hasta > t);
+        self.necesidades.retain(|_, n| n.hasta > t);
     }
 }
 
@@ -164,6 +193,19 @@ mod pruebas {
         assert_eq!(tb.a_unirse("as-1", "h2", 12), None, "salió: ya no se une nadie");
         assert!(!tb.libre("campana:as-9", "h2", 12), "pero la tarea sigue tomada");
         assert!(tb.reunir("cazar:b1", "h2", "as-1", "ej-2", "b1", 12, 30, 1000), "y la puerta queda libre");
+    }
+
+    #[test]
+    fn una_necesidad_dice_quien_la_cubre_y_caduca_si_nadie_la_renueva() {
+        let mut tb = Tablero::default();
+        let n = |texto: &str, prioridad| Necesidad { texto: texto.into(), prioridad, plaza: "as-1".into(), hasta: 100 };
+        tb.apuntar_necesidad("guarnecer:pu-1", n("guarnecer", 3));
+        tb.apuntar_necesidad("cazar:b1", n("cazar", 2));
+        tb.tomar("cazar:b1", "h1", 0, 50);
+        let v = tb.necesidades(10);
+        assert_eq!(v.iter().map(|(k, _, q)| (*k, *q)).collect::<Vec<_>>(), vec![("cazar:b1", Some("h1")), ("guarnecer:pu-1", None)], "por prioridad, con quién la cubre");
+        tb.limpiar(100);
+        assert!(tb.necesidades(100).is_empty());
     }
 
     #[test]

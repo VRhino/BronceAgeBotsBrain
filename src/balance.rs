@@ -84,8 +84,10 @@ pub const FRACASOS_PARA_RENDIRSE: u32 = 3;
 pub const ANCHO_DEL_CAMINO: i64 = 20_000;
 /// Hasta dónde caza una plaza los campamentos de su alrededor, en milésimas: los que le cortan las caravanas.
 pub const RADIO_DE_CAZA: i64 = 30_000;
-/// Una plaza sale de caza como mucho cada tanto: los campamentos reaparecen, y sus héroes tienen más que hacer.
-pub const ENTRE_CAZAS_MS: i64 = 12 * 3_600_000;
+/// Una plaza sale de caza como mucho cada tanto: al ritmo con que reaparecen los campamentos de bandidos (una oleada cada 2 h).
+pub const ENTRE_CAZAS_MS: i64 = 2 * 3_600_000;
+/// Cada plaza sale de batida por la rejilla como mucho cada tanto (la militarista, el doble de a menudo).
+pub const ENTRE_BATIDAS_MS: i64 = 6 * 3_600_000;
 
 /// Cuánto espera un bot para volver a saquear un mismo pueblo.
 pub const ENTRE_SAQUEOS_MS: i64 = 24 * 3_600_000;
@@ -116,7 +118,7 @@ pub const BUSQUEDA_RADIO_INICIAL: i64 = 40_000;
 pub const BUSQUEDA_RADIO_POR_TRAMO: i64 = 20_000;
 /// Cuánto gira en cada tramo, en grados, y cuánto tarda otro en relevarlo si se pierde o vuelve sin nada.
 pub const BUSQUEDA_GIRO: u32 = 60;
-pub const ENTRE_BUSQUEDAS_MS: i64 = 3 * 24 * 3_600_000;
+pub const ENTRE_BUSQUEDAS_MS: i64 = 12 * 3_600_000;
 /// El buscador de estaño de una Facción estable busca por anillos alrededor de su plaza: hasta `ESTANO_ANILLO`; cuando ya vio todo ahí, hasta el doble, y así hasta
 /// `ESTANO_ANILLOS` anillos. El estaño no se mueve: una casilla ya vista no se vuelve a buscar. Una Facción joven no sale de su región.
 pub const ESTANO_ANILLO: i64 = 200_000;
@@ -144,3 +146,7 @@ pub const UNION_CONTRA_DOMINIO_POR_HORA: f64 = 0.125;
 pub const LISTO_MS: i64 = 10 * 60_000;
 /// Al elegir dónde fundar, se prefiere un sitio con un yacimiento de cobre a esta distancia: la zona de una plaza de nivel 2, donde ya puede marcar su mina.
 pub const COBRE_EN_ZONA: i64 = 15_000;
+/// Lo que dura una necesidad en el tablero de la Facción si ninguna plaza la vuelve a apuntar.
+pub const NECESIDAD_VALE_MS: i64 = 30 * 60_000;
+/// Sin cicatriz de saqueo, una plaza guarnece sus pueblos sin guarnición solo con al menos tantas escuadras libres (deja el resto en casa).
+pub const ESCUADRAS_PARA_GUARNECER: usize = 3;

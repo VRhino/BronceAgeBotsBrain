@@ -377,8 +377,9 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
         let o = O::ComprometerRecinto(pb::OrdenComprometerRecinto { asentamiento_id: id.clone(), cargo: "gobernador".into(), nivel: "1".into() });
         ctx.intentar(&format!("recinto:{id}"), o, ESPERA_TRAS_RECHAZO_MS).await?;
     }
-    // Subir de nivel en cuanto cumple: el servidor decide los gates, el coste y la solvencia.
-    if plaza.ascenso.is_none() {
+    // Subir de nivel en cuanto cumple: el servidor decide los gates y el coste.
+    // El motor ya no la rechaza por solvencia (2026-11-10): solo avisa en `insolvencia_ascenso`. Con algo sin cubrir, no sube: no pagaría el nivel nuevo con lo que produce.
+    if plaza.ascenso.is_none() && plaza.insolvencia_ascenso.is_empty() {
         ctx.intentar(&format!("ascenso:{id}"), O::SolicitarAscenso(pb::OrdenSolicitarAscenso { asentamiento_id: id }), ESPERA_TRAS_RECHAZO_MS).await?;
     }
     // Una plaza recobrada lleva su historia en el nombre.
@@ -392,7 +393,29 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
     cocina(ctx, plaza).await?;
     marcar_pueblo(ctx, d, plaza).await?;
     comprar_intel(ctx, plaza).await?;
+    comprar_rumor_de_estano(ctx, plaza).await?;
     reponer_carros(ctx, plaza).await
+}
+
+/// El rumor de las vetas de estaño (taberna, 2026-11-10): una plaza que ya lo necesita (su nivel lo pide) y no sabe de estaño a su alcance lo compra en su taberna, si le
+/// sobra el oro. Deja explorados los yacimientos de estaño de la región de la taberna, y los bots los apuntan al leer la niebla de su Facción ([`crate::cerebro`], `mirar`).
+/// Uno por plaza cada [`b::ENTRE_RUMORES_MS`]: el motor rechaza sin cobrar si no hay nada nuevo (`rumor.sin_novedad`).
+async fn comprar_rumor_de_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let clave = format!("rumor:{}", plaza.id);
+    let taberna = plaza.edificios.iter().any(|e| e.tipo == "taberna" && e.estado == EstadoEdificio::EdificioActivo as i32);
+    let oro = plaza.almacen.get("oro").map_or(0, |e| cantidad(e, t));
+    let casa = plaza.posicion.clone().unwrap_or_default();
+    if !taberna || plaza.nivel_actual < b::ESTANO_NIVEL_PLAZA || oro < (b::RUMOR_ESTANO_ORO + b::RUMOR_ESTANO_RESERVA) * 1000 || vetado(ctx, &clave) || estano_a_su_alcance(ctx, &casa) {
+        return Ok(());
+    }
+    vetar(ctx, &clave, b::ENTRE_RUMORES_MS);
+    let origen = Some(pb::orden_comprar_rumor::Origen { tipo: "asentamiento".into(), id: plaza.id.clone() });
+    let r = ctx.puerto.actuar(O::ComprarRumor(pb::OrdenComprarRumor { origen, tipo: "vetas_estano".into() })).await?;
+    if r.resultado == pb::Resultado::OrdenAceptada as i32 {
+        crate::cerebro::evento(ctx, "rumor", format!("compra en {} el rumor de las vetas de estaño", plaza.id), serde_json::json!({"plaza": plaza.id}));
+    }
+    Ok(())
 }
 
 /// La intel de la taberna, con un presupuesto por Facción y día: el Informe de la plaza ajena que toca mirar y, sin ninguna, una Mirada lejos de casa. Solo con oro de sobra.

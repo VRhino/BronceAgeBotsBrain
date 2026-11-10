@@ -363,6 +363,14 @@ pub fn posicion(e: &pb::Ejercito, t: i64) -> Punto {
     v.last().and_then(|x| x.p.clone()).unwrap_or_else(quieto)
 }
 
+/// ¿Tiene su Facción explorada la celda de `q`? La máscara de la niebla: celda `i` = fila × columnas + columna, byte `i >> 3`, bit `i & 7` (Niebla_De_Guerra §2.1).
+pub(crate) fn explorado_en(n: &pb::NieblaProyectada, q: &Punto) -> bool {
+    let l = n.tamano_celda.max(1) as i64;
+    let (c, f) = (q.x.div_euclid(l), q.y.div_euclid(l));
+    let i = (f * n.columnas as i64 + c) as usize;
+    c >= 0 && f >= 0 && c < n.columnas as i64 && f < n.filas as i64 && n.celdas.get(i >> 3).is_some_and(|b| b >> (i & 7) & 1 == 1)
+}
+
 /// La casilla de la rejilla en que cae `p`.
 pub(crate) fn casilla(p: &Punto) -> (i64, i64) {
     (p.x.div_euclid(balance::CASILLA), p.y.div_euclid(balance::CASILLA))
@@ -596,7 +604,10 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
     let mira = d.anillo.1 + MARGEN_VISTA;
     // El mapa trae todos los yacimientos, pero la Facción solo cuenta los que han pasado a la vista de sus bots.
     let mapa = mapa::de(ctx.puerto).await?;
-    let vistos: Vec<(String, (i64, i64))> = mapa.nodos.iter().filter(|(_, tipo, q)| tipo == "estano" && distancia(q, &p) <= mira).map(|(id, _, q)| (id.clone(), (q.x, q.y))).collect();
+    // También el que su Facción tiene explorado aunque ningún bot lo viera con sus ojos (un rumor de la taberna, un jugador de la Facción): la niebla de la vista lo dice.
+    let niebla = ctx.puerto.observar().ambitos.values().find_map(|x| x.niebla.clone());
+    let explorado = |q: &Punto| niebla.as_ref().is_some_and(|n| explorado_en(n, q));
+    let vistos: Vec<(String, (i64, i64))> = mapa.nodos.iter().filter(|(_, tipo, q)| tipo == "estano" && (distancia(q, &p) <= mira || explorado(q))).map(|(id, _, q)| (id.clone(), (q.x, q.y))).collect();
     if !vistos.is_empty() {
         ctx.con_pizarra(|pz| pz.libro.estano_visto.extend(vistos));
     }
@@ -1291,6 +1302,14 @@ mod rejilla {
         assert!(r.contains_key(&(-2, 0)) && !r.contains_key(&(-2, 1)) && !r.contains_key(&(2, 0)) && !r.contains_key(&(-3, 0)));
         assert_eq!(casilla(&Punto { x: -1, y: 19_999 }), (-1, 0));
         assert_eq!(centro_de_casilla((-1, 0)), Punto { x: -10_000, y: 10_000 });
+    }
+
+    #[test]
+    fn la_niebla_dice_que_celdas_estan_exploradas() {
+        // 10 columnas × 2 filas de 5 u: la celda (3, 1) es la 13 → byte 1, bit 5.
+        let n = pb::NieblaProyectada { tamano_celda: 5_000, columnas: 10, filas: 2, celdas: vec![0, 1 << 5, 0], ..Default::default() };
+        assert!(explorado_en(&n, &Punto { x: 17_000, y: 6_000 }));
+        assert!(!explorado_en(&n, &Punto { x: 12_000, y: 6_000 }) && !explorado_en(&n, &Punto { x: -1, y: 6_000 }) && !explorado_en(&n, &Punto { x: 17_000, y: 12_000 }));
     }
 }
 

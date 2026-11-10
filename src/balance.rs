@@ -150,3 +150,8 @@ pub const COBRE_EN_ZONA: i64 = 15_000;
 pub const NECESIDAD_VALE_MS: i64 = 30 * 60_000;
 /// Sin cicatriz de saqueo, una plaza guarnece sus pueblos sin guarnición solo con al menos tantas escuadras libres (deja el resto en casa).
 pub const ESCUADRAS_PARA_GUARNECER: usize = 3;
+/// El rumor de las vetas de estaño de la taberna: lo que cuesta (el motor, `INTEL.rumores.vetasEstano.oro`; si cambia, rechaza con `intel.sin_oro`), el oro que la plaza se guarda
+/// además, y cada cuánto lo vuelve a intentar cada plaza.
+pub const RUMOR_ESTANO_ORO: i64 = 80;
+pub const RUMOR_ESTANO_RESERVA: i64 = 100;
+pub const ENTRE_RUMORES_MS: i64 = 7 * 24 * 3_600_000;

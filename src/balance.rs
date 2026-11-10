@@ -155,3 +155,5 @@ pub const ESCUADRAS_PARA_GUARNECER: usize = 3;
 pub const RUMOR_ESTANO_ORO: i64 = 80;
 pub const RUMOR_ESTANO_RESERVA: i64 = 100;
 pub const ENTRE_RUMORES_MS: i64 = 7 * 24 * 3_600_000;
+/// Hasta qué nivel sube sus pueblos (aldeas, Cantera y minas; el motor, 2026-11-10): nunca por encima del de la plaza madre.
+pub const NIVEL_MAXIMO_PUEBLO: u32 = 3;

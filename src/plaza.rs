@@ -392,6 +392,7 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
     marcar_aldea(ctx, d, plaza).await?;
     cocina(ctx, plaza).await?;
     marcar_pueblo(ctx, d, plaza).await?;
+    mejorar_pueblos(ctx, plaza).await?;
     comprar_intel(ctx, plaza).await?;
     comprar_rumor_de_estano(ctx, plaza).await?;
     reponer_carros(ctx, plaza).await
@@ -519,6 +520,38 @@ fn nivel_de_faccion<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, f: &str) -> u32 {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// Sube de nivel sus pueblos hasta el de la plaza (el motor, 2026-11-10: la Cantera y las minas de 1 a 3, 10 / 20 / 30 por minuto, como la aldea), uno a la vez: primero
+/// el estaño y el cobre, luego la cantera, el resto de minas y al final las aldeas. La mejora queda pendiente de materiales; los lleva quien sale a las obras
+/// ([`llevar_materiales`]). Un rechazo (sin nivel de madre, mejora en curso) veta ese pueblo un rato.
+async fn mejorar_pueblos<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let a = ctx.puerto.observar();
+    let en_obra = entidades(a).any(|c| matches!(c, Cuerpo::Obra(o) if o.asentamiento_madre_id == plaza.id && o.tipo == pb::TipoObra::ObraMejoraAldea as i32));
+    if en_obra {
+        return Ok(());
+    }
+    let orden = |tipo: &str| match tipo {
+        "minaEstano" => 0,
+        "minaCobre" => 1,
+        "cantera" => 2,
+        "" => 4,
+        _ => 3,
+    };
+    let pueblo = entidades(a)
+        .filter_map(|c| match c {
+            Cuerpo::Pueblo(p) if p.asentamiento_madre_id == plaza.id && p.nivel_aldea.unwrap_or(1) < plaza.nivel_actual.min(b::NIVEL_MAXIMO_PUEBLO) => Some((orden(&p.tipo_extractor), p.nivel_aldea.unwrap_or(1), p.id.clone())),
+            _ => None,
+        })
+        .filter(|(_, _, id)| !vetado(ctx, &format!("mejorar:{id}")))
+        .min();
+    let Some((_, _, pueblo)) = pueblo else { return Ok(()) };
+    let clave = format!("mejorar:{pueblo}");
+    let o = O::MejorarAldea(pb::OrdenMejorarAldea { heroe_id: ctx.yo.into(), pueblo_id: pueblo.clone() });
+    if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        vetar(ctx, &clave, 6 * 3_600_000);
+    }
+    Ok(())
 }
 
 /// El Gobernador marca sus aldeas agrícolas en la tierra más fértil de su zona, como el panel del motor: primero la de trigo, que el nivel 2 pide

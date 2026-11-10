@@ -1234,6 +1234,11 @@ async fn fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, sitio: 
         matches!(c, Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.titular_id.as_deref() == Some(yo) && x.estado == pb::EstadoCaravana::CaravanaAdjunta as i32)
     });
     if lleva && ctx.puerto.actuar(O::Fundar(pb::OrdenFundar {})).await?.resultado == Resultado::OrdenAceptada as i32 {
+        // Fundada: la tarea está hecha y sale del tablero ya, no cuando caduque.
+        {
+            let yo = ctx.yo.to_string();
+            ctx.con_pizarra(|p| p.tablero.soltar_de("fundar:", &yo));
+        }
         evento(ctx, "funda", format!("funda en ({}, {}) desde el campamento", aqui.x / 1000, aqui.y / 1000), json!({"x": aqui.x, "y": aqui.y}));
         if let Some(f) = ctx.faccion() {
             ctx.pedir_refuerzos(&f);

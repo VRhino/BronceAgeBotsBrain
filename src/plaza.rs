@@ -2068,6 +2068,11 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 return Ok(true);
             }
             if ctx.puerto.actuar(O::Fundar(pb::OrdenFundar {})).await?.resultado == pb::Resultado::OrdenAceptada as i32 {
+                // Fundada: la tarea está hecha y sale del tablero ya, no cuando caduque.
+                {
+                    let yo = ctx.yo.to_string();
+                    ctx.con_pizarra(|p| p.tablero.soltar_de("fundar:", &yo));
+                }
                 crate::cerebro::evento(ctx, "funda", format!("funda en ({}, {}) desde {casa}", aqui.x / 1000, aqui.y / 1000), serde_json::json!({"x": aqui.x, "y": aqui.y, "desde": casa}));
                 if let Some(f) = ctx.faccion() {
                     ctx.pedir_refuerzos(&f);

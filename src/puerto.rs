@@ -57,6 +57,9 @@ pub fn salud() -> (usize, usize, u32, u32) {
     (r.len(), r.iter().filter(|(_, _, mal)| *mal).count(), p(0.5), p(0.95))
 }
 
+/// Si se apuntan las salidas en [`MARCHAS`]: solo `partida`, que las lee al final; el servicio, que corre días, no.
+pub static MEDIR_MARCHAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Las salidas apuntadas hasta ahora ([`MARCHAS`]).
 pub fn marchas() -> Vec<(String, String, String, i64)> {
     MARCHAS.lock().unwrap().clone()
@@ -182,7 +185,14 @@ impl Puerto {
             let _ = acciones().send(serde_json::json!({"heroeId": heroe, "tipo": que, "ok": ok, "motivo": (!ok).then_some(&como), "ms": self.mundo_ms(), "en": en}));
         }
         let mal = !matches!(&r, Ok(x) if x.rechazo.is_none());
-        RESPUESTAS.lock().unwrap().push_back((Instant::now(), empieza.elapsed().as_millis() as u32, mal));
+        {
+            // Solo el último minuto: sin panel que pida la salud, no crece.
+            let mut r = RESPUESTAS.lock().unwrap();
+            r.push_back((Instant::now(), empieza.elapsed().as_millis() as u32, mal));
+            while r.front().is_some_and(|(en, _, _)| en.elapsed() > Duration::from_secs(60)) {
+                r.pop_front();
+            }
+        }
         *ORDENES.lock().unwrap().get_or_insert_with(BTreeMap::new).entry((que, como)).or_default() += 1;
         if let (Some(orden::Cuerpo::MarcharA(m)), Ok(x)) = (&o.cuerpo, &r) {
             if x.resultado == Resultado::OrdenAceptada as i32 {
@@ -234,7 +244,9 @@ impl Puerto {
             }
             None => return,
         };
-        MARCHAS.lock().unwrap().push((faccion.into(), col.id, clave, self.mundo_ms()));
+        if MEDIR_MARCHAS.load(std::sync::atomic::Ordering::Relaxed) {
+            MARCHAS.lock().unwrap().push((faccion.into(), col.id, clave, self.mundo_ms()));
+        }
     }
 
     /// Mira una zona del mapa (en milésimas de unidad) y aplica la `Foto` de su `VISTA`. Se recuerda: al reconectar se vuelve a abrir.

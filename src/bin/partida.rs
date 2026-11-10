@@ -258,6 +258,7 @@ async fn main() -> Result<(), String> {
         None
     };
 
+    puerto::MEDIR_MARCHAS.store(true, std::sync::atomic::Ordering::Relaxed);
     let inicio = admin.mundo_ms();
     let mut filas = vec![foto(&admin, 0)];
     let estano: Vec<contrato::v1::Punto> = mapa::de(&admin).await.map(|m| m.nodos.iter().filter(|(_, tipo, _)| tipo == "estano").map(|(_, _, p)| p.clone()).collect()).unwrap_or_default();

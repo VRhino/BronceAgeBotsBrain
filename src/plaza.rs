@@ -574,13 +574,15 @@ async fn marcar_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
         })
         .collect();
     // Los yacimientos salen del mapa público (la vista no los trae todos): el más cercano libre dentro de la zona; el servidor dice si hay ruta y tecnología. Primero el estaño,
-    // al que se funda a propósito con un solo sitio libre a nivel 1; luego la cantera, que no se construye en la plaza y su piedra mantiene el nivel 2.
+    // al que se funda a propósito con un solo sitio libre a nivel 1; luego la cantera, que no se construye en la plaza y su piedra mantiene el nivel 2; luego el cobre, sin el
+    // que no hay fundición ni bronce.
     let mapa = crate::mapa::de(ctx.puerto).await?;
     let con_cantera = mapa.nodos.iter().any(|(id, tipo, _)| tipo == "piedra" && tomados.iter().any(|(n, madre)| n == id && *madre == plaza.id));
     let turno = |tipo: &str| match tipo {
         "estano" => 0,
         "piedra" if !con_cantera => 1,
-        _ => 2,
+        "cobre" => 2,
+        _ => 3,
     };
     let nodo = mapa
         .nodos
@@ -1044,9 +1046,17 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
     let ocupada = ctx.con_pizarra(|p| p.tablero.reunida_en(&plaza.id, t).is_some());
     let poder = if ocupada { solo } else { solo * plaza.presentes_ids.len().clamp(1, 4) as u32 };
     let al_alcance = hacia_el_estano.as_ref().is_some_and(|n| distancia(&centro, n) <= b::ESTANO_ALCANCE);
+    // La última plaza que le deja fundar su cap es para el estaño, si sabe dónde hay uno libre: el cap solo sube con el nivel, y el nivel 3 pide bronce.
+    let ultima = entidades(ctx.puerto.observar())
+        .find_map(|c| match c {
+            Cuerpo::Faccion(x) if x.id == plaza.faccion_id => x.cap_fundacion.as_ref().map(|k| k.cap.saturating_sub(k.plazas + k.caravanas) <= 1),
+            _ => None,
+        })
+        .unwrap_or(false);
     let sitio = match sitio {
         Some(s) if crate::cerebro::camino_seguro(ctx, poder, &centro, &s) => s,
         Some(_) if al_alcance => return Ok(false),
+        _ if ultima && hacia_el_estano.is_some() => return Ok(false),
         _ => {
             let Some(s) = crate::cerebro::sitio_para_fundar(ctx, d, &centro, ANILLO_PLAZA).await? else { return Ok(false) };
             if !crate::cerebro::camino_seguro(ctx, poder, &centro, &s) {

@@ -33,8 +33,7 @@ const MARGEN_VISTA: i64 = 20_000;
 /// Dónde buscar otro sitio para fundar si `fundar` dice que no: cerca de donde está (`crates/batch/src/simmil/pol.rs`); y cuántas veces.
 const OTRO_SITIO: (i64, i64) = (20_000, 60_000);
 const INTENTOS_DE_FUNDAR: u32 = 3;
-/// Lo que vale «estoy dentro y listo» en la pizarra, y lo que el que lleva al grupo espera en la puerta a que se le unan.
-const LISTO_MS: i64 = 15 * 60_000;
+/// Lo que el que lleva al grupo espera en la puerta a que se le unan.
 const ESPERA_GRUPO_MS: i64 = 10 * 60_000;
 /// Puntos de la vuelta al anillo del explorador.
 const VUELTA: u32 = 8;
@@ -863,7 +862,7 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     // Los que están dentro y listos, con su poder: juntos pueden con más.
     let grupo: Vec<(String, u32)> = ctx.con_pizarra(|p| {
         if poder > 0 {
-            p.listos.insert(yo.clone(), (casa.into(), poder, t + LISTO_MS));
+            p.listos.insert(yo.clone(), (casa.into(), poder, t + balance::LISTO_MS));
         }
         p.listos.retain(|_, (_, _, hasta)| *hasta > t);
         p.listos.iter().filter(|(_, (k, _, _))| k == casa).map(|(h, (_, poder, _))| (h.clone(), *poder)).collect()
@@ -1151,9 +1150,12 @@ pub(crate) async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, 
             _ => None,
         })
         .collect();
-    // Mejor un sitio verde (bosque y piedra: sin bosque la plaza no paga el mantenimiento y cae en ruinas); si no aparece, uno que solo sea fundable.
+    // Mejor un sitio verde (bosque y piedra: sin bosque la plaza no paga el mantenimiento y cae en ruinas) con cobre que su zona alcance a nivel 2 (sin cobre no hay
+    // fundición ni bronce); si no, verde; si no aparece, uno que solo sea fundable.
     let candidatos: Vec<Punto> = (0..128).map(|_| punto_en_anillo(ctx, centro, radios)).filter(|p| mapa.fundable(p, &plazas, d.separacion_plazas, d.exclusion_campamento, d.bosque_denso)).collect();
-    Ok(candidatos.iter().find(|p| mapa.viable(p, d.radio_inicial, d.techo_nivel_1)).or(candidatos.first()).cloned())
+    let verde = |p: &&Punto| mapa.viable(p, d.radio_inicial, d.techo_nivel_1);
+    let con_cobre = |p: &&Punto| mapa.nodos.iter().any(|(_, tipo, q)| tipo == "cobre" && distancia(q, p) <= balance::COBRE_EN_ZONA);
+    Ok(candidatos.iter().find(|p| verde(p) && con_cobre(p)).or(candidatos.iter().find(verde)).or(candidatos.first()).cloned())
 }
 
 /// Entre los sitios para fundar que encuentra y a los que `poder` llega sin que lo pare el peor bandido del camino, el del camino con menos bandidos conocidos a su paso.

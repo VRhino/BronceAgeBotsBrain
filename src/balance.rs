@@ -139,3 +139,8 @@ pub const DOMINIO_PLAZAS_MIN: usize = 4;
 pub const ROCE_DOMINIO_POR_HORA: f64 = -0.25;
 /// Lo que une a quienes temen al mismo, por hora.
 pub const UNION_CONTRA_DOMINIO_POR_HORA: f64 = 0.125;
+/// Lo que vale «estoy dentro del campamento y listo para salir» en la pizarra de un bot sin plaza: lo renueva cada vez que piensa, así que con más se fían de compañeros
+/// que ya se fueron, y los bandidos reaparecen cada 2 h.
+pub const LISTO_MS: i64 = 10 * 60_000;
+/// Al elegir dónde fundar, se prefiere un sitio con un yacimiento de cobre a esta distancia: la zona de una plaza de nivel 2, donde ya puede marcar su mina.
+pub const COBRE_EN_ZONA: i64 = 15_000;

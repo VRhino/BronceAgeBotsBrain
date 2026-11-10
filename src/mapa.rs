@@ -158,3 +158,17 @@ mod tests {
         assert_eq!(m.fertilidad("trigo", &p(9_000, 0)), 0, "fuera del mapa");
     }
 }
+
+#[cfg(test)]
+mod volcado {
+    /// `cargo test --lib volcar_nodos -- --ignored --nocapture`: los yacimientos del mundo de pruebas, para medir a qué distancia caen de las plazas.
+    #[test]
+    #[ignore]
+    fn volcar_nodos() {
+        let ruta = std::fs::read_dir("target/mundo-cec").unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("mundo-")).unwrap();
+        let m = super::Mapa::desde_bytes(&std::fs::read(ruta).unwrap()).unwrap();
+        for (id, tipo, p) in &m.nodos {
+            println!("NODO {id} {tipo} {} {}", p.x, p.y);
+        }
+    }
+}

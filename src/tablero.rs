@@ -123,6 +123,11 @@ impl Tablero {
         self.tareas.retain(|k, x| !(k.starts_with(prefijo) && x.lider == yo));
     }
 
+    /// Suelta todo lo que lleva `yo`: ha vuelto a casa sin nada en curso o deja la Facción.
+    pub fn soltar_todas(&mut self, yo: &str) {
+        self.tareas.retain(|_, x| x.lider != yo);
+    }
+
     /// Olvida lo caducado.
     pub fn limpiar(&mut self, t: i64) {
         self.tareas.retain(|_, x| x.hasta > t);
@@ -171,6 +176,9 @@ mod pruebas {
         assert_eq!(tb.de_otros("casilla:", "h2", 50), vec!["casilla:1,2", "casilla:3,4"]);
         assert!(tb.de_otros("casilla:", "h2", 100).is_empty(), "las caducadas no cuentan");
         tb.soltar_de("casilla:", "h1");
+        tb.tomar("explorador", "h3", 0, 100);
+        tb.soltar_todas("h3");
+        assert!(tb.libre("explorador", "h1", 50) && !tb.libre("cazar:b1", "h1", 50), "solo suelta las suyas");
         assert_eq!(tb.de_otros("casilla:", "h3", 50), vec!["casilla:5,6"]);
     }
 }

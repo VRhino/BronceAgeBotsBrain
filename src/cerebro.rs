@@ -666,6 +666,8 @@ async fn sin_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: p
     // Sin plaza tras varios intentos fallidos: deja su Facción, desde dentro del campamento y fuera de todo ejército (`faccion.en_ejercito`), para pedir entrar en una que ya tenga.
     if dentro.is_some() && columna(ctx.puerto.observar(), ctx.yo).is_none() {
         if let Some(destino) = rendirse(ctx, &faccion_id) {
+            let yo = ctx.yo.to_string();
+            ctx.con_pizarra(|p| p.tablero.soltar_todas(&yo));
             let r = ctx.intentar("dejar_faccion", O::DejarFaccion(pb::OrdenDejarFaccion {}), ESPERA_TRAS_RECHAZO_MS).await?;
             if aceptada(&r) {
                 evento(ctx, "se_rinde", format!("deja {faccion_id}, que no logra fundar, para pedir entrar en {destino}"), json!({"destino": destino}));
@@ -808,6 +810,11 @@ async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &st
 
 /// Dentro de su campamento: la leva, y salir a cazar lo que puede vencer o, sin presa conocida, a explorar el anillo.
 async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<(), Fallo> {
+    // Dentro no lleva nada en curso: lo que tuviera en el tablero se suelta ya.
+    {
+        let yo = ctx.yo.to_string();
+        ctx.con_pizarra(|p| p.tablero.soltar_todas(&yo));
+    }
     let a = ctx.puerto.observar();
     let leva: Vec<u32> = tropa_en_campamento(a, ctx.yo).iter().filter(|e| e.prestada_por_campamento_id.is_some()).map(|e| e.cantidad).collect();
     let lanceros: u32 = leva.iter().sum();

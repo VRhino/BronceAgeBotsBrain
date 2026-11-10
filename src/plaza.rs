@@ -40,6 +40,12 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
         }
         return volver_a_casa(ctx, d, casa).await;
     }
+    // En casa no lleva nada en curso: lo que tuviera en el tablero (una salida que acabó sin pasar por su final, una que no llegó a salir) se suelta ya.
+    {
+        let yo = ctx.yo.to_string();
+        ctx.memoria.salida = None;
+        ctx.con_pizarra(|p| p.tablero.soltar_todas(&yo));
+    }
     let Some(plaza) = plaza(ctx, casa) else { return Ok(()) };
     let cargos = plaza.cargos.clone().unwrap_or_default();
     // La avanzada la coloca quien tiene el cargo (Gobernador o Maestro de Obras) con su columna en el sitio: el Maestro de Obras sale a ello.

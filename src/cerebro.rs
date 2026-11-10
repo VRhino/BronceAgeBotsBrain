@@ -240,6 +240,7 @@ pub(crate) fn detalle_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
             "clave": k, "liderId": x.lider, "hasta": x.hasta,
             "reunion": x.reunion.as_ref().map(|r| json!({"puerta": r.puerta, "columna": r.columna, "objetivo": r.objetivo, "hasta": r.hasta, "unidos": r.unidos, "fuerza": r.fuerza})),
         })).collect::<Vec<_>>(),
+        "necesidades": p.tablero.necesidades(t).into_iter().map(|(k, n, quien)| json!({"clave": k, "texto": n.texto, "prioridad": n.prioridad, "plazaId": n.plaza, "hasta": n.hasta, "cubiertaPor": quien})).collect::<Vec<_>>(),
         "rejilla": {"lado": balance::CASILLA, "casillas": p.rejilla.iter().map(|((x, y), en)| json!([x, y, en])).collect::<Vec<_>>()},
         "defensas": p.defensas.iter().map(|(id, (poder, heroes, visto))| (id.clone(), json!({"poder": poder, "heroes": heroes, "vistoEn": visto}))).collect::<serde_json::Map<_, _>>(),
         "ajenas": p.ajenas.iter().map(|(id, (f, q))| (id.clone(), json!({"faccionId": f, "posicion": punto(q)}))).collect::<serde_json::Map<_, _>>(),

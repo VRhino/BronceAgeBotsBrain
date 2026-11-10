@@ -63,6 +63,45 @@ fn repetidos() -> serde_json::Value {
     json!(j)
 }
 
+/// La cadena del bronce en un momento: minas de estaño y de cobre, lo que guardan las plazas (mineral y lingotes, en unidades), fundiciones (y cuántas a nivel 2 o más),
+/// plazas con un yacimiento de estaño en su zona y cuántas Facciones tienen la aleación de bronce aparecida y adoptada.
+fn cadena_del_bronce(admin: &Puerto, estano: &[contrato::v1::Punto], dia: u32) -> serde_json::Value {
+    let todo = || admin.observar().ambitos.get("ADMIN:").into_iter().flat_map(|a| a.entidades.values());
+    let t = admin.mundo_ms();
+    let cantidad = |e: &contrato::v1::Existencia| {
+        e.cantidad.as_ref().map_or(0, |r| {
+            let v = if r.en_escalones { r.valor_en_t0 } else { r.valor_en_t0 + r.por_minuto * (t - r.t0_ms).max(0) / 60_000 };
+            v.min(r.maximo.unwrap_or(i64::MAX)).clamp(r.minimo.unwrap_or(0), e.capacidad.max(0)) / 1000
+        })
+    };
+    let (mut minas_estano, mut minas_cobre, mut fundiciones, mut fundiciones_2, mut junto_al_estano, mut aparecida, mut adoptada) = (0, 0, 0, 0, 0, 0, 0);
+    let mut almacen: BTreeMap<&str, i64> = BTreeMap::new();
+    for c in todo() {
+        match c {
+            Cuerpo::Pueblo(x) if x.tipo_extractor == "minaEstano" => minas_estano += 1,
+            Cuerpo::Pueblo(x) if x.tipo_extractor == "minaCobre" => minas_cobre += 1,
+            Cuerpo::Asentamiento(p) => {
+                for r in ["cobre", "estano", "lingoteCobre", "lingoteEstano", "lingoteBronce"] {
+                    *almacen.entry(r).or_default() += p.almacen.get(r).map_or(0, cantidad);
+                }
+                let f: Vec<_> = p.edificios.iter().filter(|e| e.tipo == "fundicion").collect();
+                fundiciones += f.len();
+                fundiciones_2 += f.iter().filter(|e| e.nivel_interno.unwrap_or(1) >= 2).count();
+                junto_al_estano += p.posicion.as_ref().is_some_and(|c| estano.iter().any(|q| ((q.x - c.x) as f64).hypot((q.y - c.y) as f64) <= p.radio_potencial as f64)) as u32;
+            }
+            Cuerpo::Tecnologias(x) => {
+                aparecida += x.aparecidas.iter().any(|t| t == "aleacion_bronce") as u32;
+                adoptada += x.adoptadas.iter().any(|t| t == "aleacion_bronce") as u32;
+            }
+            _ => {}
+        }
+    }
+    json!({
+        "dia": dia, "minas_estano": minas_estano, "minas_cobre": minas_cobre, "almacen": almacen, "fundiciones": fundiciones, "fundiciones_nivel_2": fundiciones_2,
+        "plazas_junto_al_estano": junto_al_estano, "bronce_aparecida": aparecida, "bronce_adoptada": adoptada,
+    })
+}
+
 /// Lo que ve `ADMIN` en un momento: una fila del informe.
 fn foto(admin: &Puerto, dia: u32) -> serde_json::Value {
     let todo = || admin.observar().ambitos.get("ADMIN:").into_iter().flat_map(|a| a.entidades.values());
@@ -221,6 +260,8 @@ async fn main() -> Result<(), String> {
 
     let inicio = admin.mundo_ms();
     let mut filas = vec![foto(&admin, 0)];
+    let estano: Vec<contrato::v1::Punto> = mapa::de(&admin).await.map(|m| m.nodos.iter().filter(|(_, tipo, _)| tipo == "estano").map(|(_, _, p)| p.clone()).collect()).unwrap_or_default();
+    let mut bronce = vec![cadena_del_bronce(&admin, &estano, 0)];
     let mut hechos: BTreeMap<String, u64> = BTreeMap::new();
     let mut acosos = Vec::new();
     for dia in 1..=dias {
@@ -236,6 +277,7 @@ async fn main() -> Result<(), String> {
         let f = foto(&admin, dia);
         eprintln!("partida: {f}");
         filas.push(f);
+        bronce.push(cadena_del_bronce(&admin, &estano, dia));
     }
     let medido = mediciones(&admin);
     p.parar().await.map_err(|f| format!("{f:?}"))?;
@@ -247,7 +289,7 @@ async fn main() -> Result<(), String> {
 
     // El informe.
     let ordenes: Vec<_> = puerto::ordenes_dadas().into_iter().filter(|((_, como), _)| !como.is_empty()).map(|((que, como), n)| json!({"orden": que, "resultado": como, "veces": n})).collect();
-    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido, "acosos": acosos, "repetidos": repetidos() });
+    let informe = json!({ "semilla": semilla, "dias": dias, "factor": factor, "filas": filas, "hechos": hechos, "ordenes": ordenes, "mediciones": medido, "acosos": acosos, "repetidos": repetidos(), "bronce": bronce });
     let base = salida.join(format!("partida-{semilla}"));
     std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&informe).unwrap()).map_err(|e| e.to_string())?;
     let mut md = format!("# Partida con bots (semilla {semilla}, {dias} días a ×{factor})\n\n| Día | Facciones | Plazas | Niveles | Héroes (con plaza) | Escuadras (soldados) | Batallas en curso | Caravanas |\n|---|---|---|---|---|---|---|---|\n");
@@ -264,6 +306,11 @@ async fn main() -> Result<(), String> {
     let _ = writeln!(md, "- Recintos por plaza (niveles): {}", m["recintos"]);
     let _ = writeln!(md, "- Tecnologías adoptadas por Facción: {}", m["tecnologias_adoptadas"]);
     let _ = writeln!(md, "- Residentes por plaza: {}", m["residentes"]);
+    md.push_str("\n## La cadena del bronce\n\n| Día | Minas de estaño | Minas de cobre | Cobre | Estaño | Lingote de cobre | Lingote de estaño | Lingote de bronce | Fundiciones (nivel 2+) | Plazas junto al estaño | Aleación (aparecida / adoptada) |\n|---|---|---|---|---|---|---|---|---|---|---|\n");
+    for b in informe["bronce"].as_array().into_iter().flatten() {
+        let a = &b["almacen"];
+        let _ = writeln!(md, "| {} | {} | {} | {} | {} | {} | {} | {} | {} ({}) | {} | {} / {} |", b["dia"], b["minas_estano"], b["minas_cobre"], a["cobre"], a["estano"], a["lingoteCobre"], a["lingoteEstano"], a["lingoteBronce"], b["fundiciones"], b["fundiciones_nivel_2"], b["plazas_junto_al_estano"], b["bronce_aparecida"], b["bronce_adoptada"]);
+    }
     md.push_str("\n## Viajes repetidos\n\nUn viaje es repetido si otra columna de la misma Facción salió al mismo objetivo en las 2 h anteriores (`band`: campamento de bandidos, `as`: plaza ajena, `pueblo`, `celda`: un punto, en casillas de 20 u).\n\n| Objetivo | Viajes | Repetidos |\n|---|---|---|\n");
     for (k, v) in informe["repetidos"].as_object().into_iter().flatten() {
         let _ = writeln!(md, "| {k} | {} | {} |", v["viajes"], v["repetidos"]);

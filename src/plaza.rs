@@ -395,10 +395,10 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
         let oro_de_sobra = plaza.almacen.get("oro").is_some_and(|e| fraccion(e, t) >= COLCHON);
         q.extend(["mercado", "barracon", "galeriaDeTiro", "taberna", "palacio"].into_iter().filter(|t| tiene(plaza, t) == 0 && (oro_de_sobra || !matches!(*t, "taberna" | "palacio"))).map(String::from));
         // La comida: la población come primero pan (pesants), queso (artesanos), vino, cerveza o aceite (nobleza), y crece más con ellos. Molino y horno siempre; la quesera,
-        // con la leche de la aldea de trigo; la bodega y la prensa, cuando una aldea de la plaza da su insumo.
+        // con la leche de la aldea ganadera (motor 2026-11-11); la bodega y la prensa, cuando una aldea de la plaza da su insumo.
         let cultivos = cultivos_de(ctx, &plaza.id);
         let da = |c: &[&str]| cultivos.iter().any(|x| c.contains(&x.as_str()));
-        let comida = [("molino", true), ("horno", true), ("quesera", da(&["trigo"])), ("bodega", da(&["vid", "cebada"])), ("prensa", da(&["oliva", "sesamo"]))];
+        let comida = [("molino", true), ("horno", true), ("quesera", da(&["ganado"])), ("bodega", da(&["vid", "cebada"])), ("prensa", da(&["oliva", "sesamo"]))];
         q.extend(comida.into_iter().filter(|(t, si)| *si && tiene(plaza, t) == 0).map(|(t, _)| t.to_string()));
         q.retain(|t| d.nivel_para_construir.get(t).copied().unwrap_or(1) <= nivel);
         q
@@ -579,7 +579,7 @@ async fn mejorar_pueblos<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &p
         "minaEstano" => 0,
         "minaCobre" => 1,
         "cantera" => 2,
-        "" => 4,
+        "aldeaAgricola" | "" => 4,
         _ => 3,
     };
     let pueblo = entidades(a)
@@ -598,8 +598,8 @@ async fn mejorar_pueblos<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &p
     Ok(())
 }
 
-/// El Gobernador marca sus aldeas agrícolas en la tierra más fértil de su zona, como el panel del motor: primero la de trigo, que el nivel 2 pide
-/// (`ascenso.falta_aldea`) y da ganado y leche; después, con un sitio libre del cupo, una del mejor cultivo que su Facción ya tenga desbloqueado y la plaza no tenga aún.
+/// El Gobernador marca sus aldeas agrícolas en la tierra más fértil de su zona, como el panel del motor: primero la de trigo; después, cuando ya tiene un pueblo extractor
+/// y le queda sitio en el cupo, la ganadera (carne y leche, desde el 2026-11-11) y luego el mejor cultivo que su Facción ya tenga desbloqueado y la plaza no tenga aún.
 /// El servidor rechaza lo que el mapa no sabe (sin ruta, demasiado cerca de algo); cada punto rechazado se veta un día.
 async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     // Una a la vez: la obra no dice su cultivo.
@@ -610,14 +610,28 @@ async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, p
     let cultivo = if tiene.is_empty() {
         "trigo".to_string()
     } else {
+        // Antes que otra aldea, un pueblo extractor (la cantera, el estaño o el cobre: `marcar_pueblo`), si no lo tiene ya: el cupo de pueblos es corto.
+        let extractores = entidades(ctx.puerto.observar()).any(|c| match c {
+            Cuerpo::Pueblo(p) => p.asentamiento_madre_id == plaza.id && p.tipo_extractor != "aldeaAgricola",
+            Cuerpo::Obra(o) => o.asentamiento_madre_id == plaza.id && o.tipo == pb::TipoObra::ObraPueblo as i32,
+            _ => false,
+        });
         let cupo = d.pueblos_por_nivel.get(&plaza.nivel_actual).copied().unwrap_or(0);
         let nivel = nivel_de_faccion(ctx, &plaza.faccion_id);
-        let siguiente = d.cultivos.iter().rev().find(|(c, n)| *n <= nivel && c != "trigo" && !tiene.contains(c)).map(|(c, _)| c.clone());
-        match siguiente.filter(|_| obras_de(ctx, &plaza.id).0 < cupo) {
+        // Luego la ganadera (la carne de la guarnición y la leche de la quesera, motor 2026-11-11) y después el mejor cultivo que su Facción ya tenga desbloqueado.
+        let siguiente = d
+            .cultivos
+            .iter()
+            .filter(|(c, n)| *n <= nivel && c != "trigo" && !tiene.contains(c))
+            .max_by_key(|(c, n)| (c == "ganado", *n, c.clone()))
+            .map(|(c, _)| c.clone());
+        match siguiente.filter(|_| extractores && obras_de(ctx, &plaza.id).0 < cupo) {
             Some(c) => c,
             None => return Ok(()),
         }
     };
+    // La ganadera pide la fertilidad de la capa del trigo: pasta donde se daría el trigo.
+    let capa = if cultivo == "ganado" { "trigo".to_string() } else { cultivo.clone() };
     let centro = plaza.posicion.clone().unwrap_or_default();
     let mapa = crate::mapa::de(ctx.puerto).await?;
     let mut puntos: Vec<(u8, Punto)> = (0..)
@@ -629,7 +643,7 @@ async fn marcar_aldea<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, p
             Punto { x: centro.x + (r as f64 * a.cos()) as i64, y: centro.y + (r as f64 * a.sin()) as i64 }
         })
         .filter(|p| en_zona(plaza, p))
-        .map(|p| (mapa.fertilidad(&cultivo, &p), p))
+        .map(|p| (mapa.fertilidad(&capa, &p), p))
         .filter(|(f, _)| *f >= d.fertilidad_minima)
         .collect();
     puntos.sort_by_key(|(f, _)| std::cmp::Reverse(*f));

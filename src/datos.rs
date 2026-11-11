@@ -2,7 +2,7 @@
 //! mismas con las que juega el núcleo. Se baja una vez por versión y lo comparten todos los bots; aquí, solo lo que usan los cerebros, en milésimas.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -75,9 +75,36 @@ pub struct Datos {
     /// Avanzadas: el nivel de la madre para la primera (la atalaya) y cuántas admite por nivel de la madre.
     pub avanzada_nivel_madre: u32,
     pub avanzadas_por_nivel: usize,
+    /// El precio base de cada bien, en oro por unidad: las materias primas del motor (`PRECIO_BASE`) y, de los manufacturados, lo que cuesta su receta más barata a precio
+    /// base, en cadena (como `comercio::precio`). El oro no cotiza.
+    pub precios: BTreeMap<String, f64>,
+}
+
+/// Los precios de los manufacturados a partir de los de `base` y de las `recetas` (`produce`, lo que consume por unidad): la más barata, resuelta en cadena (un lingote de
+/// bronce necesita antes los de cobre y estaño).
+pub fn precios_con_derivados(base: &BTreeMap<String, f64>, recetas: &[(String, Vec<(String, f64)>)]) -> BTreeMap<String, f64> {
+    let mut precios = base.clone();
+    loop {
+        let mut cambio = false;
+        for (produce, insumos) in recetas.iter().filter(|(p, _)| !base.contains_key(p)) {
+            let suma: Option<f64> = insumos.iter().map(|(i, n)| precios.get(i).map(|p| p * n)).sum();
+            if let Some(p) = suma.filter(|&p| p > 0.0 && precios.get(produce).is_none_or(|&antes| p < antes - 1e-9)) {
+                precios.insert(produce.clone(), p);
+                cambio = true;
+            }
+        }
+        if !cambio {
+            return precios;
+        }
+    }
 }
 
 impl Datos {
+    /// El precio base de `bien`, en oro por unidad (0 si no cotiza).
+    pub fn precio(&self, bien: &str) -> f64 {
+        self.precios.get(bien).copied().unwrap_or(0.0)
+    }
+
     pub fn desde_json(v: &Value) -> Result<Self, Fallo> {
         let falta = |que: &str| Fallo::Registro(format!("datos de juego sin {que}"));
         let d = &v["documentos"];
@@ -129,6 +156,15 @@ impl Datos {
         let fertilidad_minima = (aldea["fertilidadMinima"].as_f64().unwrap_or(0.3) * 255.0).ceil() as u8;
         let separacion_aldea = (aldea["separacionMinima"].as_f64().unwrap_or(3.0) * 1000.0) as i64;
         let avanzadas = &eco["AVANZADAS"];
+        let base: BTreeMap<String, f64> = d["Comercio_Caravanas"]["PRECIO_BASE"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect();
+        let recetas: Vec<(String, Vec<(String, f64)>)> = eco["EDIFICIO_CATALOGO"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, e)| e["niveles"].as_object().into_iter().flatten().flat_map(|(_, n)| n["recetas"].as_array().into_iter().flatten()))
+            .filter_map(|r| Some((r["produce"].as_str()?.to_string(), r["consumePorUnidad"].as_object()?.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect())))
+            .collect();
+        let precios = precios_con_derivados(&base, &recetas);
         let anillo = &d["Generacion_Del_Mundo"]["CAMPAMENTOS_BANDIDOS"]["anillo"];
         let territorio = &v["reglas"]["territorio"];
         Ok(Self {
@@ -157,6 +193,7 @@ impl Datos {
             pueblos_por_nivel,
             avanzada_nivel_madre: avanzadas["nivelMadre"]["atalaya"].as_u64().unwrap_or(2) as u32,
             avanzadas_por_nivel: avanzadas["cupoPorNivelDeLaMadre"].as_u64().unwrap_or(1) as usize,
+            precios,
         })
     }
 
@@ -178,4 +215,25 @@ pub async fn de(puerto: &Puerto) -> Result<Arc<Datos>, Fallo> {
     let d = Arc::new(Datos::desde_json(&v)?);
     DATOS.lock().unwrap().get_or_insert_with(HashMap::new).insert(info.version_datos_de_juego, d.clone());
     Ok(d)
+}
+
+#[cfg(test)]
+mod precios {
+    use super::*;
+
+    #[test]
+    fn el_bronce_cotiza_por_su_receta_en_cadena_y_la_mas_barata_gana() {
+        let base: BTreeMap<String, f64> = [("cobre", 3.0), ("estano", 6.0), ("madera", 1.0)].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let r = |p: &str, i: &[(&str, f64)]| (p.to_string(), i.iter().map(|(k, n)| (k.to_string(), *n)).collect::<Vec<_>>());
+        let recetas = vec![
+            r("lingoteBronce", &[("lingoteCobre", 1.6), ("lingoteEstano", 0.4)]),
+            r("lingoteCobre", &[("cobre", 2.0)]),
+            r("lingoteEstano", &[("estano", 5.0)]),
+            r("armaMadera", &[("madera", 3.0)]),
+            r("armaMadera", &[("madera", 2.0)]),
+        ];
+        let p = precios_con_derivados(&base, &recetas);
+        assert_eq!((p["lingoteCobre"], p["lingoteEstano"], p["armaMadera"]), (6.0, 30.0, 2.0));
+        assert!((p["lingoteBronce"] - 21.6).abs() < 1e-9, "como el motor: 1,6 × 6 + 0,4 × 30");
+    }
 }

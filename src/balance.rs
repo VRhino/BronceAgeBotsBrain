@@ -184,3 +184,29 @@ pub mod puntos {
     pub const TRUEQUE_CUMPLIDO: u64 = 5;
     pub const CARAVANA_EN_CASA: u64 = 1;
 }
+/// La clase de cada bien, para el tesorero: lo que se come cada día, la comida de lujo (hace crecer a artesanos y nobleza, y se puede dejar de comer para venderla), el
+/// material de obra, el mineral, los lingotes, las armas y el oro. Lo que no está aquí es materia prima.
+pub const CLASES_DE_BIENES: &[(&str, &str)] = &[
+    ("trigo", "comida"), ("pan", "comida"), ("carne", "comida"), ("leche", "comida"),
+    ("queso", "lujo"), ("vino", "lujo"), ("cerveza", "lujo"), ("aceite", "lujo"),
+    ("madera", "obra"), ("piedra", "obra"),
+    ("cobre", "mineral"), ("estano", "mineral"), ("hierro", "mineral"),
+    ("lingoteCobre", "lingote"), ("lingoteEstano", "lingote"), ("lingoteBronce", "lingote"), ("lingoteHierro", "lingote"),
+    ("oro", "oro"),
+];
+
+/// La clase de un bien ([`CLASES_DE_BIENES`]); las armas y armaduras, por su nombre.
+pub fn clase_de_bien(bien: &str) -> &'static str {
+    CLASES_DE_BIENES.iter().find(|(b, _)| *b == bien).map(|(_, c)| *c).unwrap_or(if bien.starts_with("arma") { "armas" } else { "materia" })
+}
+
+/// La meta del bronce de una plaza de nivel 2 o más (en unidades): los 100 lingotes que pide el nivel 3 y lo que hace falta para fundirlos (1,6 de lingote de cobre y 0,4
+/// de estaño por lingote; 2 de cobre por lingote de cobre y 5 de estaño por lingote de estaño). No se vende y se compra antes que nada.
+pub const META_BRONCE: &[(&str, i64)] = &[("lingoteBronce", 100), ("lingoteCobre", 160), ("lingoteEstano", 40), ("cobre", 320), ("estano", 200)];
+/// Las horas de lo que come la plaza que guarda como meta de cada comida (más que la reserva de supervivencia).
+pub const META_HORAS_DE_COMIDA: i64 = 24;
+/// Un trueque se acepta si lo que recibe vale al menos esta parte de lo que entrega (a precio base).
+pub const TRUEQUE_VALOR_MINIMO: f64 = 0.9;
+/// La comida de lujo deja de comerse (para venderla) cuando a la plaza le falta oro (por debajo de esta parte de su capacidad) y le sobra de ella (por encima de la otra).
+pub const LUJO_PAUSA_ORO: f64 = 0.2;
+pub const LUJO_PAUSA_SOBRA: f64 = 0.5;

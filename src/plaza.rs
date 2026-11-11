@@ -1147,6 +1147,18 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza
     if casilla_por_ver(ctx, &casa, radio_de_batida(ctx, &plaza.faccion_id), &casa, b::CASILLA_VALE_MS).is_some() {
         nuevas.push((format!("batida:{}", plaza.id), format!("Explorar alrededor de {}", plaza.id), 4));
     }
+    // Lo que le falta de sus metas: el bronce y la comida primero, luego las obras y el lujo. Lo cubre el Tesorero al comprarlo o pedirlo en trueque.
+    for (bien, (meta, por)) in metas(ctx, plaza) {
+        let hay = plaza.almacen.get(&bien).map_or(0, |e| cantidad(e, t));
+        if hay < meta {
+            let prioridad = match b::clase_de_bien(&bien) {
+                "lingote" | "mineral" | "comida" => 1,
+                "obra" => 2,
+                _ => 3,
+            };
+            nuevas.push((format!("comprar:{bien}"), format!("Conseguir {} de {bien} para {por} en {} (hay {})", (meta - hay) / 1000, plaza.id, hay / 1000), prioridad));
+        }
+    }
     let estano = ctx.con_pizarra(|p| p.libro.estano.clone());
     if let Some(e) = estano {
         let texto = match &e.via {
@@ -2453,16 +2465,74 @@ fn fraccion(e: &pb::Existencia, t: i64) -> f64 {
 
 async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     presion_fiscal(ctx, d, plaza).await?;
+    pausar_lujo(ctx, plaza).await?;
     let mercado = plaza.edificios.iter().any(|e| e.tipo == "mercado" && e.estado == EstadoEdificio::EdificioActivo as i32);
     // Contesta aunque no tenga mercado: sin él no tiene caravanas para su parte, y lo rechaza para que el otro no espere a que caduque.
-    contestar_trueques(ctx, plaza, mercado).await?;
+    contestar_trueques(ctx, d, plaza, mercado).await?;
     if !mercado {
         return Ok(());
     }
     caravanas_comerciales(ctx, plaza).await?;
     pedir_estano(ctx, plaza).await?;
-    proponer_trueque(ctx, plaza).await?;
+    proponer_trueque(ctx, d, plaza).await?;
     mercado_y_supervivencia(ctx, plaza).await
+}
+
+/// Lo que la plaza quiere guardar de cada bien (milésimas), y por qué: desde el nivel 2, la meta del bronce ([`b::META_BRONCE`]); lo que les falta a sus obras; y de cada
+/// comida que se le gasta, lo de [`b::META_HORAS_DE_COMIDA`]. Nunca más de lo que le cabe. Lo de la meta no se vende y se compra antes que nada.
+pub(crate) fn metas<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &pb::Asentamiento) -> BTreeMap<String, (i64, &'static str)> {
+    let mut m: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
+    if plaza.nivel_actual >= 2 {
+        for (bien, n) in b::META_BRONCE {
+            m.insert(bien.to_string(), (n * 1000, "el bronce del nivel 3"));
+        }
+    }
+    for c in entidades(ctx.puerto.observar()) {
+        if let Cuerpo::Obra(o) = c {
+            if o.asentamiento_madre_id == plaza.id && o.termina_en_ms.is_none() {
+                for (r, n) in o.requerido.as_ref().map(|x| x.por_id.clone()).unwrap_or_default() {
+                    let falta = n - o.entregado.as_ref().and_then(|e| e.por_id.get(&r)).copied().unwrap_or(0);
+                    if falta > 0 {
+                        let e = m.entry(r).or_insert((0, "sus obras"));
+                        e.0 += falta;
+                    }
+                }
+            }
+        }
+    }
+    for (r, e) in &plaza.almacen {
+        let gasto = e.cantidad.as_ref().map_or(0, |x| -x.por_minuto);
+        if gasto > 0 && matches!(b::clase_de_bien(r), "comida" | "lujo") {
+            let n = gasto * 60 * b::META_HORAS_DE_COMIDA;
+            let x = m.entry(r.clone()).or_insert((0, "lo que come su gente"));
+            x.0 = x.0.max(n);
+        }
+    }
+    for (r, x) in m.iter_mut() {
+        if let Some(e) = plaza.almacen.get(r) {
+            x.0 = x.0.min(e.capacidad.max(0));
+        }
+    }
+    m
+}
+
+/// La comida de lujo (queso, vino, cerveza, aceite) deja de comerse para venderla cuando a la plaza le falta oro y le sobra de ella; vuelve a comerse cuando el oro se recupera
+/// o se le acaba. Lo da el Tesorero o el Gobernador (`pausar_consumo`, motor 2026-11-10).
+async fn pausar_lujo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let oro = plaza.almacen.get("oro").map_or(1.0, |e| fraccion(e, t));
+    for (r, e) in &plaza.almacen {
+        if b::clase_de_bien(r) != "lujo" {
+            continue;
+        }
+        let pausado = plaza.consumo_pausado.contains(r);
+        let quiere = if pausado { oro < COLCHON && fraccion(e, t) > ESCASEZ } else { oro < b::LUJO_PAUSA_ORO && fraccion(e, t) > b::LUJO_PAUSA_SOBRA };
+        if quiere != pausado {
+            let o = O::PausarConsumo(pb::OrdenPausarConsumo { asentamiento_id: plaza.id.clone(), recurso: r.clone(), pausado: quiere });
+            ctx.intentar(&format!("pausar:{}:{r}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Cada cuánto propone un trueque el Tesorero: el mercantil, más a menudo. ponytail: a calibrar con el batch.
@@ -2478,25 +2548,32 @@ const MOSTRADOR_VALE_MS: i64 = 12 * 3_600_000;
 /// Comercio entre bots (Comercio_Caravanas §4): el Tesorero anuncia su mostrador y propone un trueque a la plaza más cercana (de otra Facción que no esté en guerra con la
 /// suya, o de la suya) cuyo mostrador ofrezca lo que a él le escasea (por debajo de [`ESCASEZ`]); a cambio da de lo que le sobra (por encima de [`EXCEDENTE`]), mejor si es
 /// lo que a la otra le falta. La otra plaza lo acepta si de verdad le sobra (`contestar_trueques`), y las caravanas comerciales de las dos lo llevan solas.
-async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
     let unidades = |n: i64| n / 1000 * 1000;
+    let metas = metas(ctx, plaza);
+    let meta = |r: &str| metas.get(r).map_or(0, |x| x.0);
+    // Sobra lo que pasa del excedente sin bajar de su meta; falta lo que no llega a su meta y lo escaso.
     let mut sobra: Vec<(String, i64)> = plaza
         .almacen
         .iter()
         .filter(|(_, e)| fraccion(e, t) >= EXCEDENTE)
-        .map(|(r, e)| (r.clone(), unidades(((cantidad(e, t) as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64)))
+        .map(|(r, e)| (r.clone(), unidades((((cantidad(e, t) as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64).min(cantidad(e, t) - meta(r)))))
         .filter(|(_, n)| *n > 0)
         .collect();
     let mut falta: Vec<(String, i64)> = plaza
         .almacen
         .iter()
-        .filter(|(_, e)| fraccion(e, t) <= ESCASEZ)
-        .map(|(r, e)| (r.clone(), unidades((e.capacidad as f64 * ESCASEZ) as i64 - cantidad(e, t))))
-        .filter(|(_, n)| *n > 0)
+        .filter_map(|(r, e)| {
+            let ahora = cantidad(e, t);
+            let n = (meta(r) - ahora).max(if fraccion(e, t) <= ESCASEZ { (e.capacidad as f64 * ESCASEZ) as i64 - ahora } else { 0 });
+            (unidades(n) > 0).then(|| (r.clone(), unidades(n)))
+        })
         .collect();
-    sobra.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), r.clone()));
-    falta.sort_by_key(|(r, n)| (std::cmp::Reverse(*n), r.clone()));
+    // Lo que vale más primero: así sale antes el bronce que la madera.
+    let valor = |r: &str, n: i64| (d.precio(r) * n as f64) as i64;
+    sobra.sort_by_key(|(r, n)| (std::cmp::Reverse(valor(r, *n)), r.clone()));
+    falta.sort_by_key(|(r, n)| (meta(r) == 0, std::cmp::Reverse(valor(r, *n)), r.clone()));
     let servidor = ctx.puerto.servidor().to_string();
     let mostradores: BTreeMap<String, Mostrador> = {
         let mut m = MOSTRADORES.lock().unwrap();
@@ -2535,15 +2612,21 @@ async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &
     let trato = candidatas.iter().find_map(|(id, _)| {
         let (su_sobra, su_falta, _) = mostradores.get(id)?;
         let (pide, n_pide) = falta.iter().find_map(|(r, n)| su_sobra.iter().find(|(s, _)| s == r).map(|(_, m)| (r.clone(), (*n).min(*m))))?;
-        let (da, n_da) = sobra.iter().find(|(r, _)| su_falta.iter().any(|(f, _)| f == r)).or(sobra.first())?;
-        Some((id.clone(), pide, da.clone(), n_pide.min(*n_da)))
+        let (da, n_da) = sobra.iter().filter(|(r, _)| *r != pide).find(|(r, _)| su_falta.iter().any(|(f, _)| f == r)).or(sobra.iter().find(|(r, _)| *r != pide))?;
+        // Por valor, no por cantidad: da lo que vale lo que pide; si no le sobra tanto, pide menos.
+        let (p_pide, p_da) = (d.precio(&pide).max(0.01), d.precio(da).max(0.01));
+        let da_justo = unidades(((n_pide as f64 * p_pide / p_da) as i64 + 999) / 1000 * 1000);
+        let (n_da, n_pide) = if da_justo <= *n_da { (da_justo.max(1000), n_pide) } else { (*n_da, unidades((*n_da as f64 * p_da / p_pide) as i64)) };
+        Some((id.clone(), pide, da.clone(), n_pide, n_da))
     });
-    let Some((otra, pide, da, n)) = trato.filter(|(_, _, _, n)| *n > 0) else { return Ok(()) };
+    let Some((otra, pide, da, n_pide, n_da)) = trato.filter(|(_, _, _, n_pide, n_da)| *n_pide > 0 && *n_da > 0) else { return Ok(()) };
+    let yo = ctx.yo.to_string();
+    ctx.con_pizarra(|p| p.tablero.tomar(&format!("comprar:{pide}"), &yo, t, t + b::NECESIDAD_VALE_MS));
     let o = O::ProponerTrueque(pb::OrdenProponerTrueque {
         asentamiento_a_id: plaza.id.clone(),
-        lineas_a: vec![pb::orden_proponer_trueque::LineasA { recurso: da, cantidad: n }],
+        lineas_a: vec![pb::orden_proponer_trueque::LineasA { recurso: da, cantidad: n_da }],
         asentamiento_b_id: otra,
-        lineas_b: vec![pb::orden_proponer_trueque::LineasB { recurso: pide, cantidad: n }],
+        lineas_b: vec![pb::orden_proponer_trueque::LineasB { recurso: pide, cantidad: n_pide }],
     });
     let entre = if Personalidad::de(&mia) == Personalidad::Mercantil { ENTRE_TRUEQUES_MS / 3 } else { ENTRE_TRUEQUES_MS };
     vetar(ctx, &clave, entre);
@@ -2634,14 +2717,19 @@ async fn caravanas_comerciales<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, pla
 }
 
 /// Acepta los trueques que le proponen si tiene mercado (sus caravanas llevan su parte) y le sobra lo que tendría que entregar; si no, los rechaza.
-async fn contestar_trueques<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento, mercado: bool) -> Result<(), Fallo> {
+async fn contestar_trueques<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, mercado: bool) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
+    let metas = metas(ctx, plaza);
+    let valor = |l: &[pb::LineaTrueque]| l.iter().map(|x| d.precio(&x.recurso) * x.cantidad_total as f64).sum::<f64>();
     let duenas: BTreeMap<String, String> = plazas_ajenas(ctx, &plaza.faccion_id).into_iter().map(|(id, f, _)| (id, f)).collect();
     let codicioso = ctx.con_pizarra(|p| p.rey.as_deref().is_some_and(|r| rasgos(r).contains(&Rasgo::Codicioso)));
     let propuestos: Vec<(String, bool)> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
             Cuerpo::AcuerdoTrueque(x) if x.estado == pb::EstadoTrueque::TruequePropuesto as i32 && x.asentamiento_b_id == plaza.id => {
-                let sobra = mercado && x.lineas_b.iter().all(|l| plaza.almacen.get(&l.recurso).is_some_and(|e| fraccion(e, t) > COLCHON && cantidad(e, t) >= l.cantidad_total));
+                // Le sobra lo que entrega sin bajar de su meta, y lo que recibe vale lo que da (a precio base).
+                let sobra = mercado
+                    && x.lineas_b.iter().all(|l| plaza.almacen.get(&l.recurso).is_some_and(|e| fraccion(e, t) > COLCHON && cantidad(e, t) - l.cantidad_total >= metas.get(&l.recurso).map_or(0, |m| m.0)))
+                    && valor(&x.lineas_a) >= valor(&x.lineas_b) * b::TRUEQUE_VALOR_MINIMO;
                 let f = duenas.get(&x.asentamiento_a_id).cloned().unwrap_or_default();
                 // Embargo: con recelo no comercia, salvo un Rey codicioso.
                 Some((x.id.clone(), sobra && (codicioso || politica::estado(ctx, &f) > Estado::Recelo)))
@@ -2674,6 +2762,7 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
             _ => None,
         })
         .collect();
+    let metas = metas(ctx, plaza);
     let mut recursos: Vec<(&String, &pb::Existencia)> = plaza.almacen.iter().collect();
     recursos.sort_by_key(|(r, _)| (*r).clone());
     for (recurso, e) in recursos {
@@ -2681,13 +2770,17 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
             continue;
         }
         let ahora = cantidad(e, t);
+        let meta = metas.get(recurso).map_or(0, |m| m.0);
         // La tendencia: en escalones, la del minuto siguiente; si no, la del ritmo.
         let baja = e.cantidad.as_ref().map_or(0, |r| -r.por_minuto);
         let reserva = baja * 60 * HORAS_DE_RESERVA;
         let (es_compra, n) = if baja > 0 && ahora < reserva {
             (true, (reserva - ahora).min(e.capacidad - ahora))
+        } else if ahora < meta {
+            // Lo de su meta se compra antes que nada.
+            (true, meta - ahora)
         } else if fraccion(e, t) >= EXCEDENTE {
-            (false, ((ahora as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64)
+            (false, (((ahora as f64 - e.capacidad as f64 * EXCEDENTE) * FRACCION_A_VENDER) as i64).min(ahora - meta))
         } else if fraccion(e, t) <= ESCASEZ {
             (true, (e.capacidad as f64 * ESCASEZ) as i64 - ahora)
         } else {
@@ -2704,6 +2797,10 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
         // Una orden que caducó sin nadie al otro lado no se repone enseguida: el mercado no tenía con quién.
         if ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?.is_some_and(|r| r.resultado == pb::Resultado::OrdenAceptada as i32) {
             ctx.esperar(&clave, ESPERA_TRAS_MERCADO_MS);
+            if es_compra {
+                let yo = ctx.yo.to_string();
+                ctx.con_pizarra(|p| p.tablero.tomar(&format!("comprar:{recurso}"), &yo, t, t + ESPERA_TRAS_MERCADO_MS));
+            }
         }
     }
     Ok(())

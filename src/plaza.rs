@@ -826,42 +826,45 @@ fn en_zona(plaza: &pb::Asentamiento, p: &Punto) -> bool {
     dentro
 }
 
-/// Lleva a una obra de mapa de su plaza lo que le falta: sale con el carro cargado del almacén de la plaza (lo que quepa), marcha a ella y lo entrega. Una por Facción a la vez.
+/// Lleva a una obra de mapa de su plaza lo que le falta: la primera que nadie lleva y a la que la plaza tiene algo que llevar (la toma antes de salir: los compañeros
+/// piensan a la vez), sale con el carro cargado del almacén de la plaza (lo que quepa), marcha a ella y lo entrega. Un porteador por obra.
 async fn llevar_materiales<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
-    let obra = entidades(ctx.puerto.observar()).find_map(|c| match c {
-        Cuerpo::Obra(o) if o.asentamiento_madre_id == plaza.id && o.termina_en_ms.is_none() => {
-            let falta: BTreeMap<String, i64> = o
-                .requerido
-                .as_ref()
-                .map(|r| r.por_id.iter().map(|(k, n)| (k.clone(), n - o.entregado.as_ref().and_then(|e| e.por_id.get(k)).copied().unwrap_or(0))).filter(|(_, n)| *n > 0).collect())
-                .unwrap_or_default();
-            (!falta.is_empty()).then(|| (o.id.clone(), o.posicion.clone().unwrap_or_default(), falta))
-        }
-        _ => None,
-    });
-    let Some((obra, sitio, falta)) = obra else { return Ok(false) };
-    let clave = format!("obra:{obra}");
     let yo = ctx.yo.to_string();
-    let libre = ctx.con_pizarra(|p| p.tablero.libre(&clave, &yo, ctx.ahora_ms));
-    // Lleva lo que la plaza tiene de lo que falta (en unidades enteras).
-    let carga: BTreeMap<String, i64> = falta
-        .into_iter()
-        .filter_map(|(r, n)| {
-            let hay = plaza.almacen.get(&r).map_or(0, |e| cantidad(e, t)) / 1000 * 1000;
-            let lleva = n.min(hay) / 1000 * 1000;
-            (lleva > 0).then_some((r, lleva))
+    let obras: Vec<(String, Punto, BTreeMap<String, i64>)> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Obra(o) if o.asentamiento_madre_id == plaza.id && o.termina_en_ms.is_none() => {
+                let falta: BTreeMap<String, i64> = o
+                    .requerido
+                    .as_ref()
+                    .map(|r| r.por_id.iter().map(|(k, n)| (k.clone(), n - o.entregado.as_ref().and_then(|e| e.por_id.get(k)).copied().unwrap_or(0))).filter(|(_, n)| *n > 0).collect())
+                    .unwrap_or_default();
+                // Lleva lo que la plaza tiene de lo que falta (en unidades enteras).
+                let carga: BTreeMap<String, i64> = falta
+                    .into_iter()
+                    .filter_map(|(r, n)| {
+                        let hay = plaza.almacen.get(&r).map_or(0, |e| cantidad(e, t)) / 1000 * 1000;
+                        let lleva = n.min(hay) / 1000 * 1000;
+                        (lleva > 0).then_some((r, lleva))
+                    })
+                    .collect();
+                (!carga.is_empty()).then(|| (o.id.clone(), o.posicion.clone().unwrap_or_default(), carga))
+            }
+            _ => None,
         })
         .collect();
-    if !libre || carga.is_empty() || vetado(ctx, &clave) {
-        return Ok(false);
-    }
+    let elegida = obras.into_iter().find(|(obra, ..)| {
+        let clave = format!("obra:{obra}");
+        !vetado(ctx, &clave) && ctx.con_pizarra(|p| p.tablero.tomar(&clave, &yo, t, t + b::TAREA_VALE_MS))
+    });
+    let Some((obra, sitio, carga)) = elegida else { return Ok(false) };
+    let clave = format!("obra:{obra}");
     let o = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: Some(pb::Cantidades { por_id: carga }) });
     if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        ctx.con_pizarra(|p| p.tablero.soltar(&clave, &yo));
         vetar(ctx, &clave, 3_600_000);
         return Ok(false);
     }
-    ctx.con_pizarra(|p| p.tablero.tomar(&clave, &yo, ctx.ahora_ms, ctx.ahora_ms + b::TAREA_VALE_MS));
     ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio)) }) })).await?;
     ctx.memoria.salida = Some(Salida::Entregar { obra });
     Ok(true)

@@ -174,6 +174,11 @@ pub mod puntos {
     pub const PUEBLO_SAQUEADO: u64 = 5;
     pub const PLAZA_FUNDADA: u64 = 40;
     pub const ESTANO_DESCUBIERTO: u64 = 20;
+    /// Por cada yacimiento de cobre, hierro, oro o piedra que la Facción no conocía.
+    pub const COBRE_DESCUBIERTO: u64 = 5;
+    pub const HIERRO_DESCUBIERTO: u64 = 5;
+    pub const ORO_DESCUBIERTO: u64 = 5;
+    pub const PIEDRA_DESCUBIERTA: u64 = 1;
     pub const MATERIALES_ENTREGADOS: u64 = 5;
     pub const OBRA_TERMINADA: u64 = 10;
     pub const TRUEQUE_CUMPLIDO: u64 = 5;

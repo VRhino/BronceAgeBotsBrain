@@ -136,6 +136,8 @@ pub struct Pizarra {
     pub(crate) logros: std::collections::VecDeque<Logro>,
     /// Los puntos de cada bot por clase de logro (guerra, obras, exploracion, comercio). No se olvidan; van al registro.
     pub(crate) puntos: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Los yacimientos que conoce la Facción (estaño, cobre, hierro, oro, piedra): su tipo, dónde y cuándo se supo de él. Van al registro y al panel.
+    pub(crate) nodos: BTreeMap<String, (String, i64, i64, i64)>,
 }
 
 /// Algo que la Facción consiguió: cuándo, qué, quién lo logró y quiénes estuvieron, y lo que vale.
@@ -206,7 +208,7 @@ impl Cerebro for Bot {
     }
 
     fn guardar(p: &Pizarra) -> serde_json::Value {
-        json!({ "libro": p.libro, "puntos": p.puntos, "logros": p.logros })
+        json!({ "libro": p.libro, "puntos": p.puntos, "logros": p.logros, "nodos": p.nodos })
     }
 
     fn cargar(g: &serde_json::Value) -> Pizarra {
@@ -218,6 +220,7 @@ impl Cerebro for Bot {
             libro: serde_json::from_value(g["libro"].clone()).unwrap_or_default(),
             puntos: serde_json::from_value(g["puntos"].clone()).unwrap_or_default(),
             logros: serde_json::from_value(g["logros"].clone()).unwrap_or_default(),
+            nodos: serde_json::from_value(g["nodos"].clone()).unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -310,6 +313,10 @@ pub(crate) fn resumen_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
         "relaciones": p.libro.paginas.keys().map(|f| (f.clone(), json!({"puntaje": p.libro.relacion(f, t, v), "estado": p.libro.estado(f, t, v)}))).collect::<serde_json::Map<_, _>>(),
         "rey": p.rey,
         "estanoVisto": p.libro.estano_visto.len(),
+        "nodos": p.nodos.values().fold(BTreeMap::<String, usize>::new(), |mut m, (tipo, ..)| {
+            *m.entry(tipo.clone()).or_default() += 1;
+            m
+        }),
         "fracasosFundar": p.fracasos_fundar,
     })
 }
@@ -349,6 +356,7 @@ pub(crate) fn detalle_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
         "vidaMediaMs": v,
         "logros": p.logros.iter().rev().collect::<Vec<_>>(),
         "puntos": puntos_para_el_panel(p),
+        "nodos": p.nodos.iter().map(|(id, (tipo, x, y, en))| json!({"id": id, "tipo": tipo, "x": x, "y": y, "conocidoEn": en})).collect::<Vec<_>>(),
     })
 }
 
@@ -710,18 +718,48 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
     // También el que su Facción tiene explorado aunque ningún bot lo viera con sus ojos (un rumor de la taberna, un jugador de la Facción): la niebla de la vista lo dice.
     let niebla = ctx.puerto.observar().ambitos.values().find_map(|x| x.niebla.clone());
     let explorado = |q: &Punto| niebla.as_ref().is_some_and(|n| explorado_en(n, q));
-    let vistos: Vec<(String, (i64, i64))> = mapa.nodos.iter().filter(|(_, tipo, q)| tipo == "estano" && (distancia(q, &p) <= mira || explorado(q))).map(|(id, _, q)| (id.clone(), (q.x, q.y))).collect();
-    if !vistos.is_empty() {
+    // Los yacimientos que conoce la Facción: los que ve y los que tiene explorados. El primero que ve con sus ojos uno que la Facción no conocía lo descubre (un logro:
+    // uno por yacimiento de estaño; los demás, uno por tipo y vistazo, con los puntos de todos).
+    let conocidos: Vec<(String, String, Punto, bool)> = mapa
+        .nodos
+        .iter()
+        .filter_map(|(id, tipo, q)| {
+            let a_ojo = distancia(q, &p) <= mira;
+            (a_ojo || explorado(q)).then(|| (id.clone(), tipo.clone(), q.clone(), a_ojo))
+        })
+        .collect();
+    if !conocidos.is_empty() {
         let yo = ctx.yo.to_string();
-        let a_ojo: Vec<String> = mapa.nodos.iter().filter(|(_, tipo, q)| tipo == "estano" && distancia(q, &p) <= mira).map(|(id, _, _)| id.clone()).collect();
         ctx.con_pizarra(|pz| {
-            // El primero que ve con sus ojos un yacimiento que la Facción no conocía lo descubre.
-            let nuevos: Vec<&String> = a_ojo.iter().filter(|n| !pz.libro.estano_visto.contains_key(*n)).collect();
-            for nodo in nuevos {
-                let texto = format!("descubre el estaño de {nodo}");
-                apuntar_logro(pz, Logro { en: t, tipo: "estano_descubierto".into(), texto, clase: "exploracion".into(), puntos: balance::puntos::ESTANO_DESCUBIERTO, logrador: Some(yo.clone()), participantes: Vec::new(), plaza: None });
+            let mut descubiertos: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (id, tipo, q, a_ojo) in &conocidos {
+                if pz.nodos.contains_key(id) || (tipo == "estano" && pz.libro.estano_visto.contains_key(id)) {
+                    continue;
+                }
+                pz.nodos.insert(id.clone(), (tipo.clone(), q.x, q.y, t));
+                if tipo == "estano" {
+                    pz.libro.estano_visto.insert(id.clone(), (q.x, q.y));
+                }
+                if *a_ojo {
+                    descubiertos.entry(tipo.clone()).or_default().push(id.clone());
+                }
             }
-            pz.libro.estano_visto.extend(vistos);
+            for (tipo, ids) in descubiertos {
+                let (nombre, puntos) = match tipo.as_str() {
+                    "estano" => ("estaño", balance::puntos::ESTANO_DESCUBIERTO),
+                    "cobre" => ("cobre", balance::puntos::COBRE_DESCUBIERTO),
+                    "hierro" => ("hierro", balance::puntos::HIERRO_DESCUBIERTO),
+                    "oro" => ("oro", balance::puntos::ORO_DESCUBIERTO),
+                    "piedra" => ("piedra", balance::puntos::PIEDRA_DESCUBIERTA),
+                    _ => continue,
+                };
+                let grupos: Vec<Vec<String>> = if tipo == "estano" { ids.into_iter().map(|i| vec![i]).collect() } else { vec![ids] };
+                for g in grupos {
+                    let texto = if g.len() == 1 { format!("descubre el yacimiento de {nombre} {}", g[0]) } else { format!("descubre {} yacimientos de {nombre}", g.len()) };
+                    let l = Logro { en: t, tipo: format!("{tipo}_descubierto"), texto, clase: "exploracion".into(), puntos: puntos * g.len() as u64, logrador: Some(yo.clone()), participantes: Vec::new(), plaza: None };
+                    apuntar_logro(pz, l);
+                }
+            }
         });
     }
     let r = pb::Rectangulo { min: Some(Punto { x: p.x - mira, y: p.y - mira }), max: Some(Punto { x: p.x + mira, y: p.y + mira }) };

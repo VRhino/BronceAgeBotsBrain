@@ -33,7 +33,8 @@ pub struct Reunion {
     pub fuerza: u32,
 }
 
-/// Algo que la Facción necesita y que alguien libre puede hacer: lo apunta cada plaza al pensar, con su prioridad (1, lo primero), y dura mientras se vuelva a apuntar.
+/// Lo que la Facción necesita para sobrevivir (la comida, la defensa de sus plazas y pueblos): lo apunta cada plaza al pensar, con su prioridad (1, lo primero) y quién lo
+/// hace (un cargo, `libre` o `residentes`), y dura mientras se vuelva a apuntar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Necesidad {
     pub texto: String,
@@ -41,12 +42,35 @@ pub struct Necesidad {
     /// La plaza que la apunta (o vacío, si es de toda la Facción).
     pub plaza: String,
     pub hasta: i64,
+    /// Quién la hace: `gobernador`, `tesorero`, `rey`, `libre` (cualquiera sin cargo que esté en casa) o `residentes` (cada uno, lo suyo).
+    pub quien: String,
+}
+
+/// Un paso de una meta, que hace alguien de la Facción: la tarea que toma quien lo hace (vacía si nadie puede, como lo que pide el mundo), qué es y quién lo hace (como en
+/// [`Necesidad::quien`], o `mundo`: llega solo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasoDeMeta {
+    pub clave: String,
+    pub texto: String,
+    pub quien: String,
+}
+
+/// Lo que la Facción persigue para avanzar (una tecnología, el bronce, sus obras, explorar, mejor tropa), con su prioridad (1, lo primero) y los pasos con que se llega,
+/// cada uno de alguien. Como las necesidades, dura mientras se vuelva a apuntar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meta {
+    pub texto: String,
+    pub prioridad: u8,
+    pub plaza: String,
+    pub hasta: i64,
+    pub pasos: Vec<PasoDeMeta>,
 }
 
 #[derive(Debug, Default)]
 pub struct Tablero {
     tareas: BTreeMap<String, Tarea>,
     necesidades: BTreeMap<String, Necesidad>,
+    metas: BTreeMap<String, Meta>,
 }
 
 impl Tablero {
@@ -156,10 +180,51 @@ impl Tablero {
         v
     }
 
+    /// Apunta (o renueva) una meta de la Facción.
+    pub fn apuntar_meta(&mut self, clave: &str, m: Meta) {
+        self.metas.insert(clave.into(), m);
+    }
+
+    /// Quién lleva ahora la tarea `clave`.
+    fn quien_lleva(&self, clave: &str, t: i64) -> Option<&str> {
+        self.tareas.get(clave).filter(|x| x.hasta > t).map(|x| x.lider.as_str())
+    }
+
+    /// Las metas vigentes, por prioridad, con quién lleva cada paso.
+    pub fn metas(&self, t: i64) -> Vec<(&str, &Meta, Vec<Option<&str>>)> {
+        let mut v: Vec<_> = self.metas.iter().filter(|(_, m)| m.hasta > t).map(|(k, m)| (k.as_str(), m, m.pasos.iter().map(|p| self.quien_lleva(&p.clave, t)).collect())).collect();
+        v.sort_by_key(|(k, m, _)| (m.prioridad, *k));
+        v
+    }
+
+    /// Lo que puede hacer uno libre (sin cargo, en casa) de la plaza `plaza`, por prioridad: las necesidades `libre` sin cubrir y los pasos `libre` sin tomar de las metas,
+    /// de ella o de toda la Facción. A igual prioridad, las necesidades antes. Cada tarea, una vez.
+    pub fn para_libres(&self, plaza: &str, yo: &str, t: i64) -> Vec<String> {
+        let de_aqui = |p: &str| p.is_empty() || p == plaza;
+        let mut v: Vec<(u8, u8, String)> = self
+            .necesidades
+            .iter()
+            .filter(|(k, n)| n.hasta > t && n.quien == "libre" && de_aqui(&n.plaza) && self.libre(k, yo, t))
+            .map(|(k, n)| (n.prioridad, 0, k.clone()))
+            .collect();
+        for m in self.metas.values().filter(|m| m.hasta > t && de_aqui(&m.plaza)) {
+            v.extend(m.pasos.iter().filter(|p| p.quien == "libre" && !p.clave.is_empty() && self.libre(&p.clave, yo, t)).map(|p| (m.prioridad, 1, p.clave.clone())));
+        }
+        v.sort();
+        let mut claves: Vec<String> = Vec::new();
+        for (_, _, k) in v {
+            if !claves.contains(&k) {
+                claves.push(k);
+            }
+        }
+        claves
+    }
+
     /// Olvida lo caducado.
     pub fn limpiar(&mut self, t: i64) {
         self.tareas.retain(|_, x| x.hasta > t);
         self.necesidades.retain(|_, n| n.hasta > t);
+        self.metas.retain(|_, m| m.hasta > t);
     }
 }
 
@@ -198,7 +263,7 @@ mod pruebas {
     #[test]
     fn una_necesidad_dice_quien_la_cubre_y_caduca_si_nadie_la_renueva() {
         let mut tb = Tablero::default();
-        let n = |texto: &str, prioridad| Necesidad { texto: texto.into(), prioridad, plaza: "as-1".into(), hasta: 100 };
+        let n = |texto: &str, prioridad| Necesidad { texto: texto.into(), prioridad, plaza: "as-1".into(), hasta: 100, quien: "libre".into() };
         tb.apuntar_necesidad("guarnecer:pu-1", n("guarnecer", 3));
         tb.apuntar_necesidad("cazar:b1", n("cazar", 2));
         tb.tomar("cazar:b1", "h1", 0, 50);
@@ -222,5 +287,25 @@ mod pruebas {
         tb.soltar_todas("h3");
         assert!(tb.libre("explorador", "h1", 50) && !tb.libre("cazar:b1", "h1", 50), "solo suelta las suyas");
         assert_eq!(tb.de_otros("casilla:", "h3", 50), vec!["casilla:5,6"]);
+    }
+
+    #[test]
+    fn uno_libre_toma_por_prioridad_lo_libre_de_necesidades_y_metas_sin_tomar() {
+        let mut tb = Tablero::default();
+        let n = |prioridad, quien: &str| Necesidad { texto: String::new(), prioridad, plaza: "as-1".into(), hasta: 100, quien: quien.into() };
+        let paso = |clave: &str, quien: &str| PasoDeMeta { clave: clave.into(), texto: String::new(), quien: quien.into() };
+        tb.apuntar_necesidad("cazar:b1", n(2, "libre"));
+        tb.apuntar_necesidad("comprar:trigo", n(1, "tesorero"));
+        tb.apuntar_meta("meta:obras", Meta { texto: String::new(), prioridad: 2, plaza: "as-1".into(), hasta: 100, pasos: vec![paso("obra:o1", "libre"), paso("comprar:madera", "tesorero")] });
+        tb.apuntar_meta("meta:bronce", Meta { texto: String::new(), prioridad: 1, plaza: String::new(), hasta: 100, pasos: vec![paso("buscador", "libre"), paso("", "mundo")] });
+        tb.apuntar_meta("meta:otra", Meta { texto: String::new(), prioridad: 1, plaza: "as-2".into(), hasta: 100, pasos: vec![paso("batida:as-2", "libre")] });
+        assert_eq!(tb.para_libres("as-1", "h1", 10), vec!["buscador", "cazar:b1", "obra:o1"], "la meta de prioridad 1 antes; a igual prioridad, la necesidad; nada de otra plaza ni de un cargo");
+        tb.tomar("buscador", "h2", 10, 50);
+        assert_eq!(tb.para_libres("as-1", "h1", 10), vec!["cazar:b1", "obra:o1"], "lo que lleva otro, no");
+        let metas = tb.metas(10);
+        assert_eq!(metas[0].0, "meta:bronce");
+        assert_eq!(metas[0].2, vec![Some("h2"), None], "quién lleva cada paso");
+        tb.limpiar(100);
+        assert!(tb.metas(10).is_empty());
     }
 }

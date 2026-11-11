@@ -405,6 +405,9 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
         }
     }
     if let Some(s) = tropa_siguiente(d, plaza, &tec.adoptadas, t) {
+        if s.pasos.iter().any(|p| !matches!(p, Paso::Falta(_))) {
+            tomadas.push(format!("tropa:{}", plaza.id));
+        }
         pasos.extend(s.pasos);
     }
     {
@@ -502,7 +505,7 @@ async fn comprar_rumor_de_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
     let taberna = plaza.edificios.iter().any(|e| e.tipo == "taberna" && e.estado == EstadoEdificio::EdificioActivo as i32);
     let oro = plaza.almacen.get("oro").map_or(0, |e| cantidad(e, t));
     let casa = plaza.posicion.clone().unwrap_or_default();
-    if !taberna || plaza.nivel_actual < b::ESTANO_NIVEL_PLAZA || oro < (b::RUMOR_ESTANO_ORO + b::RUMOR_ESTANO_RESERVA) * 1000 || vetado(ctx, &clave) || estano_a_su_alcance(ctx, &casa) {
+    if !taberna || plaza.nivel_actual < b::ESTANO_NIVEL_PLAZA || oro < (b::RUMOR_ESTANO_ORO + b::RUMOR_ESTANO_RESERVA) * 1000 || vetado(ctx, &clave) || estano_a_su_alcance(ctx, &casa) || estano_resuelto(ctx, &plaza.faccion_id) {
         return Ok(());
     }
     vetar(ctx, &clave, b::ENTRE_RUMORES_MS);
@@ -1068,17 +1071,6 @@ struct Siguiente<'d> {
     oro: i64,
 }
 
-impl Siguiente<'_> {
-    fn texto(&self) -> String {
-        let mut v: Vec<String> = self.pasos.iter().map(Paso::texto).collect();
-        v.extend(self.equipo.iter().map(|(r, n)| format!("{} de {r}", n / 1000)));
-        if self.oro > 0 {
-            v.push(format!("{} de oro", self.oro / 1000));
-        }
-        v.join(", ")
-    }
-}
-
 /// Entre las tropas que la Facción sabe hacer y son mejores que la mejor que la plaza ya recluta y paga, la más cercana a esa que la plaza puede ir haciendo (sin nada que
 /// aún no deje); si todas esperan algo así, la más cercana.
 fn tropa_siguiente<'d>(d: &'d Datos, plaza: &pb::Asentamiento, adoptadas: &[String], t: i64) -> Option<Siguiente<'d>> {
@@ -1406,46 +1398,29 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         ctx.memoria.en_casa = Some(format!("En casa: es {cargo} de la plaza y no sale"));
         return Ok(());
     }
-    if defender(ctx).await?
-        || unirse_a_la_campana(ctx, d, plaza).await?
-        || llevar_materiales(ctx, plaza).await?
-        || guarnecer_avanzada(ctx, d, plaza).await?
-        || guarnecer_pueblo(ctx, d, plaza).await?
-        || escoltar(ctx, d, plaza).await?
-        || cazar_a_la_vista(ctx, d, plaza).await?
-        || buscar_estano(ctx, plaza).await?
-    {
+    if defender(ctx).await? || unirse_a_la_campana(ctx, d, plaza).await? {
         return Ok(());
     }
-    // La personalidad decide qué mira antes: fundar, cazar, explorar o salir de campaña. La escalera decide si hay a quién acosar.
-    let sale = match Personalidad::de(&plaza.faccion_id) {
-        Personalidad::Expansionista => {
-            fundar_desde_casa(ctx, d, plaza).await?
-                || cazar(ctx, d, plaza).await?
-                || explorar(ctx, plaza).await?
-                || campana(ctx, d, plaza).await?
-                || saquear(ctx, d, plaza).await?
-                || asaltar(ctx, d, plaza).await?
+    // Primero lo que pide el tablero, por prioridad (a igual prioridad, las necesidades antes que las metas); después, lo de siempre y lo que su personalidad mira antes
+    // (fundar, cazar, explorar o salir de campaña; la escalera decide si hay a quién acosar).
+    use Accion::*;
+    let t = ctx.ahora_ms;
+    let mut orden: Vec<Accion> = ctx.con_pizarra(|p| p.tablero.para_libres(&plaza.id, &yo, t)).iter().filter_map(|k| accion_de(k)).collect();
+    orden.extend([Materiales, GuarnecerAvanzada, GuarnecerPueblo, Escoltar, CazarALaVista, BuscarEstano]);
+    orden.extend(match Personalidad::de(&plaza.faccion_id) {
+        Personalidad::Expansionista => [Fundar, Cazar, Explorar, Campana, Saquear, Asaltar],
+        Personalidad::Mercantil => [Cazar, Fundar, Explorar, Campana, Asaltar, Saquear],
+        Personalidad::Militarista => [Cazar, Saquear, Asaltar, Explorar, Campana, Fundar],
+    });
+    let mut probadas: Vec<Accion> = Vec::new();
+    for a in orden {
+        if probadas.contains(&a) {
+            continue;
         }
-        Personalidad::Mercantil => {
-            cazar(ctx, d, plaza).await?
-                || fundar_desde_casa(ctx, d, plaza).await?
-                || explorar(ctx, plaza).await?
-                || campana(ctx, d, plaza).await?
-                || asaltar(ctx, d, plaza).await?
-                || saquear(ctx, d, plaza).await?
+        probadas.push(a);
+        if hacer(ctx, d, plaza, a).await? {
+            return Ok(());
         }
-        Personalidad::Militarista => {
-            cazar(ctx, d, plaza).await?
-                || saquear(ctx, d, plaza).await?
-                || asaltar(ctx, d, plaza).await?
-                || explorar(ctx, plaza).await?
-                || campana(ctx, d, plaza).await?
-                || fundar_desde_casa(ctx, d, plaza).await?
-        }
-    };
-    if sale {
-        return Ok(());
     }
     repartirse(ctx, d, plaza).await?;
     if ctx.memoria.salida.is_none() {
@@ -1454,84 +1429,46 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     Ok(())
 }
 
-/// Lo que su plaza necesita y alguien libre puede hacer, en el tablero de la Facción (lo apunta cualquiera de sus residentes al pensar; si deja de hacer falta, caduca):
-/// llevar materiales a sus obras, limpiar los campamentos de bandidos de alrededor, guarnecer sus pueblos sin guarnición, explorar lo que nunca se vio y, para toda la
-/// Facción, conseguir el estaño.
+/// El tablero de su Facción desde su plaza (lo apunta cualquiera de sus residentes al pensar; lo que deja de hacer falta caduca). Las **necesidades** son de supervivencia:
+/// la comida que le falta (el Tesorero), los campamentos de bandidos de alrededor y sus pueblos sin guarnición (uno libre), la guarnición de la plaza bajo la mitad del cupo
+/// y sus residentes sin tropa (cada residente). Las **metas** son de progreso, con su prioridad y sus pasos, cada uno de alguien (un cargo con su titular, uno libre, cada
+/// residente, o el mundo, que llega solo): asegurar el estaño, el bronce del nivel 3, las tecnologías y su adopción, sus obras, explorar alrededor, la tropa siguiente y
+/// sus escuadras, y la comida de lujo para crecer.
 async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
-    use crate::tablero::Necesidad;
+    use crate::tablero::{Meta, Necesidad, PasoDeMeta};
     let t = ctx.ahora_ms;
     let hasta = t + b::NECESIDAD_VALE_MS;
     let casa = plaza.posicion.clone().unwrap_or_default();
-    let mut nuevas: Vec<(String, String, u8)> = Vec::new();
+    let f = plaza.faccion_id.clone();
+    let pid = plaza.id.clone();
+    let paso = |clave: String, texto: String, quien: &str| PasoDeMeta { clave, texto, quien: quien.into() };
+    let necesidad = |texto: String, prioridad: u8, quien: &str| Necesidad { texto, prioridad, plaza: pid.clone(), hasta, quien: quien.into() };
+    let meta = |texto: String, prioridad: u8, plaza: String, pasos: Vec<PasoDeMeta>| Meta { texto, prioridad, plaza, hasta, pasos };
+    let mut necesidades: Vec<(String, Necesidad)> = Vec::new();
+    let mut nuevas: Vec<(String, Meta)> = Vec::new();
+
+    // Necesidades: los bandidos de alrededor y los pueblos sin guarnición (uno libre), la guarnición de la plaza y los residentes sin tropa (cada residente).
+    let mut obras: Vec<PasoDeMeta> = Vec::new();
     for c in entidades(ctx.puerto.observar()) {
         match c {
             Cuerpo::Obra(o) if o.asentamiento_madre_id == plaza.id && o.termina_en_ms.is_none() => {
-                nuevas.push((format!("obra:{}", o.id), format!("Llevar materiales a la obra {} de {}", o.id, plaza.id), 1));
+                obras.push(paso(format!("obra:{}", o.id), format!("Llevar materiales a la obra {}", o.id), "libre"));
             }
             Cuerpo::CampamentoBandidos(x) if x.asentamiento_id.as_deref() == Some(plaza.id.as_str()) || x.posicion.as_ref().is_some_and(|p| distancia(p, &casa) <= b::RADIO_DE_CAZA) => {
-                nuevas.push((format!("cazar:{}", x.id), format!("Limpiar el campamento de bandidos {} (poder {}) cerca de {}", x.id, x.poder, plaza.id), 2));
+                necesidades.push((format!("cazar:{}", x.id), necesidad(format!("Limpiar el campamento de bandidos {} (poder {}) cerca de {}", x.id, x.poder, plaza.id), 2, "libre")));
             }
             Cuerpo::Pueblo(x) if x.asentamiento_madre_id == plaza.id && x.guarnicion_escuadron_id.is_none() => {
-                nuevas.push((format!("guarnecer:{}", x.id), format!("Guarnecer el pueblo {} de {}", x.id, plaza.id), 3));
+                necesidades.push((format!("guarnecer:{}", x.id), necesidad(format!("Guarnecer el pueblo {} de {}", x.id, plaza.id), 3, "libre")));
             }
             _ => {}
-        }
-    }
-    if casilla_por_ver(ctx, &casa, radio_de_batida(ctx, &plaza.faccion_id), &casa, b::CASILLA_VALE_MS).is_some() {
-        nuevas.push((format!("batida:{}", plaza.id), format!("Explorar alrededor de {}", plaza.id), 4));
-    }
-    // Lo que le falta de sus metas: el bronce y la comida primero, luego las obras y el lujo. Lo cubre el Tesorero al comprarlo o pedirlo en trueque.
-    for (bien, (meta, por)) in metas(ctx, d, plaza) {
-        let hay = plaza.almacen.get(&bien).map_or(0, |e| cantidad(e, t));
-        if hay < meta {
-            let prioridad = match b::clase_de_bien(&bien) {
-                "lingote" | "mineral" | "comida" => 1,
-                "obra" => 2,
-                _ => 3,
-            };
-            nuevas.push((format!("comprar:{bien}"), format!("Conseguir {} de {bien} para {por} en {} (hay {})", (meta - hay) / 1000, plaza.id, hay / 1000), prioridad));
-        }
-    }
-    // Las tecnologías: lo que les falta del hito o, con él cumplido, del logro del servidor (en la plaza mayor de la Facción); y la tarifa de las que ya puede adoptar (en la capital).
-    let f = plaza.faccion_id.clone();
-    let (tec, estado) = tecnologias(ctx, &f);
-    let (mayor, capital) = (plaza_mayor(ctx, &f).unwrap_or_default(), capital_de(ctx, &f).unwrap_or_default());
-    let mut de_faccion: Vec<(String, String, u8, String)> = Vec::new();
-    for (x, faltan) in pendientes(ctx, d, &f) {
-        let que = if faltan.is_empty() {
-            texto_del_logro(x, estado.as_ref()).map(|l| format!("lo pide el mundo ({l})"))
-        } else {
-            Some(faltan.iter().map(|h| texto_de_hito(h)).collect::<Vec<_>>().join(", "))
-        };
-        if let Some(que) = que {
-            de_faccion.push((format!("tecnologia:{}", x.id), format!("Para {}: {que}", x.nombre), b::prioridad_tecnologia(&x.id), mayor.clone()));
-        }
-    }
-    for id in tec.aparecidas.iter().filter(|x| !tec.adoptadas.contains(x)) {
-        let x = d.tecnologias.iter().find(|x| x.id == *id);
-        let tarifa = x.and_then(|x| d.tarifas.get(&x.era)).map(|v| v.iter().map(|(r, n)| format!("{n} de {r}")).collect::<Vec<_>>().join(" y ")).unwrap_or_default();
-        de_faccion.push((format!("adoptar:{id}"), format!("Adoptar {} en la capital (cuesta {tarifa})", x.map_or(id.as_str(), |x| x.nombre.as_str())), 1, capital.clone()));
-    }
-    // La tropa siguiente de la plaza, sus residentes sin tropa y su guarnición si no llega a la mitad del cupo.
-    if let Some(s) = tropa_siguiente(d, plaza, &tec.adoptadas, t) {
-        let que = s.texto();
-        if !que.is_empty() {
-            nuevas.push((format!("tropa:{}", plaza.id), format!("Para reclutar {} en {}: {que}", s.tropa.id, plaza.id), 3));
         }
     }
     let (sin_tropa, por_completar) = ctx.con_pizarra(|p| {
         let de: Vec<(u32, usize)> = plaza.casas_compradas.iter().filter_map(|h| p.soldados.get(h).copied()).collect();
         (de.iter().filter(|(n, _)| *n == 0).count(), de.iter().map(|(_, k)| k).sum::<usize>())
     });
-    let mut que: Vec<String> = Vec::new();
     if sin_tropa > 0 {
-        que.push(format!("{sin_tropa} residentes sin tropa"));
-    }
-    if por_completar > 0 {
-        que.push(format!("{por_completar} escuadras por completar"));
-    }
-    if !que.is_empty() {
-        nuevas.push((format!("ejercito:{}", plaza.id), format!("Reclutar en {}: {}", plaza.id, que.join(" y ")), if sin_tropa > 0 { 2 } else { 3 }));
+        necesidades.push((format!("ejercito:{}", plaza.id), necesidad(format!("Reclutar en {}: {sin_tropa} residentes sin tropa", plaza.id), 2, "residentes")));
     }
     let dentro: u32 = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
@@ -1540,29 +1477,187 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
         })
         .sum();
     if (dentro as f64) < plaza.cupo_guarnicion as f64 * b::GUARNICION_MINIMA {
-        nuevas.push((format!("guarnicion:{}", plaza.id), format!("Guarnecer {}: {dentro} de {} soldados", plaza.id, plaza.cupo_guarnicion), 2));
+        necesidades.push((format!("guarnicion:{}", plaza.id), necesidad(format!("Guarnecer {}: {dentro} de {} soldados", plaza.id, plaza.cupo_guarnicion), 2, "residentes")));
     }
-    let estano = ctx.con_pizarra(|p| p.libro.estano.clone());
-    if let Some(e) = estano {
-        let texto = match &e.via {
-            Via::Propio => format!("Marcar la mina de estaño de {}", e.nodo),
-            Via::Fundar => format!("Fundar junto al estaño de {}", e.nodo),
-            Via::Trueque { faccion } => format!("Conseguir estaño de {faccion} por trueque"),
-            Via::Guerra { faccion } => format!("Quitarle a {faccion} el estaño de {}", e.nodo),
-        };
-        nuevas.push(("estano".into(), texto, 1));
-    }
-    let plaza_id = plaza.id.clone();
-    ctx.con_pizarra(|p| {
-        for (clave, texto, prioridad) in nuevas {
-            let de = if clave == "estano" { String::new() } else { plaza_id.clone() };
-            p.tablero.apuntar_necesidad(&clave, Necesidad { texto, prioridad, plaza: de, hasta });
+    // Lo que le falta de lo que guarda ([`metas`]): la comida es necesidad; lo demás, un paso del Tesorero en la meta de su razón.
+    let mut por_razon: BTreeMap<&'static str, Vec<PasoDeMeta>> = BTreeMap::new();
+    for (bien, (objetivo, por)) in metas(ctx, d, plaza) {
+        let hay = plaza.almacen.get(&bien).map_or(0, |e| cantidad(e, t));
+        if hay >= objetivo {
+            continue;
         }
-        for (clave, texto, prioridad, de) in de_faccion {
-            p.tablero.apuntar_necesidad(&clave, Necesidad { texto, prioridad, plaza: de, hasta });
+        let texto = format!("Conseguir {} de {bien} para {por} (hay {})", (objetivo - hay) / 1000, hay / 1000);
+        if b::clase_de_bien(&bien) == "comida" {
+            necesidades.push((format!("comprar:{bien}"), necesidad(format!("{texto} en {}", plaza.id), 1, "tesorero")));
+        } else {
+            por_razon.entry(por).or_default().push(paso(format!("comprar:{bien}"), texto, "tesorero"));
+        }
+    }
+
+    // Metas. El estaño, de toda la Facción: buscarlo hasta que sepa de uno libre (o ya lo saque) e ir a por él por la vía del libro.
+    let mut estano: Vec<PasoDeMeta> = Vec::new();
+    if !estano_resuelto(ctx, &f) && !estano_a_su_alcance(ctx, &casa) {
+        estano.push(paso("buscador".into(), "Buscar estaño donde nadie de la Facción ha mirado".into(), "libre"));
+    }
+    if let Some(e) = ctx.con_pizarra(|p| p.libro.estano.clone()) {
+        estano.push(match &e.via {
+            Via::Propio => paso(String::new(), format!("Marcar la mina de estaño de {}", e.nodo), "gobernador"),
+            Via::Fundar => paso(format!("fundar:{}", plaza.id), format!("Fundar junto al estaño de {}", e.nodo), "libre"),
+            Via::Trueque { faccion } => paso(String::new(), format!("Conseguir estaño de {faccion} por trueque"), "tesorero"),
+            Via::Guerra { faccion } => paso(String::new(), format!("Quitarle a {faccion} el estaño de {}", e.nodo), "general"),
+        });
+    }
+    if !estano.is_empty() {
+        nuevas.push(("meta:estano".into(), meta("Asegurar el estaño (sin él no hay bronce)".into(), 1, String::new(), estano)));
+    }
+    if let Some(pasos) = por_razon.remove("el bronce del nivel 3") {
+        nuevas.push((format!("meta:bronce:{}", plaza.id), meta(format!("El bronce del nivel 3 en {}", plaza.id), 1, plaza.id.clone(), pasos)));
+    }
+    // Las tecnologías, en la plaza mayor de la Facción: cada parte del hito que falta (el Gobernador levanta y mejora, el Tesorero lleva a la capital) o, con él cumplido,
+    // lo que pide el mundo (los campamentos de bandidos los puede destruir uno libre). Y la adopción de las que ya puede, del Rey en la capital.
+    let (tec, estado) = tecnologias(ctx, &f);
+    let (mayor, capital) = (plaza_mayor(ctx, &f).unwrap_or_default(), capital_de(ctx, &f).unwrap_or_default());
+    for (x, faltan) in pendientes(ctx, d, &f) {
+        let mut pasos: Vec<PasoDeMeta> = faltan
+            .iter()
+            .map(|h| match h {
+                Hito::Edificio(tipo, _) if HITOS_DE_PUEBLO.contains(&tipo.as_str()) => paso(String::new(), format!("{} (un pueblo)", texto_de_hito(h)), "gobernador"),
+                Hito::Edificio(..) => paso(format!("tecnologia:{}", x.id), format!("{} en {mayor}", texto_de_hito(h)), "gobernador"),
+                Hito::EnCapital(r) => paso(format!("comprar:{r}"), texto_de_hito(h), "tesorero"),
+                Hito::Tecnologia(_) => paso(String::new(), texto_de_hito(h), "mundo"),
+                Hito::Capital(..) | Hito::Yacimiento(_) => paso(String::new(), texto_de_hito(h), "gobernador"),
+            })
+            .collect();
+        if faltan.is_empty() {
+            if let Some(l) = texto_del_logro(x, estado.as_ref()) {
+                pasos.push(paso(String::new(), format!("lo pide el mundo: {l}"), "mundo"));
+                if x.logro.iter().any(|(c, ..)| c.starts_with("bandidos.")) {
+                    pasos.push(paso("cazar".into(), "destruir campamentos de bandidos".into(), "libre"));
+                }
+            }
+        }
+        if !pasos.is_empty() {
+            nuevas.push((format!("meta:tecnologia:{}", x.id), meta(format!("La tecnología {}", x.nombre), b::prioridad_tecnologia(&x.id), mayor.clone(), pasos)));
+        }
+    }
+    let mut tarifa_en_capital = por_razon.remove("adoptar una tecnología").unwrap_or_default();
+    por_razon.remove("el hito de una tecnología");
+    for id in tec.aparecidas.iter().filter(|x| !tec.adoptadas.contains(x)) {
+        let x = d.tecnologias.iter().find(|x| x.id == *id);
+        let tarifa = x.and_then(|x| d.tarifas.get(&x.era)).map(|v| v.iter().map(|(r, n)| format!("{n} de {r}")).collect::<Vec<_>>().join(" y ")).unwrap_or_default();
+        let mut pasos = vec![paso(format!("adoptar:{id}"), format!("Adoptarla en la capital (cuesta {tarifa})"), "rey")];
+        pasos.append(&mut tarifa_en_capital);
+        nuevas.push((format!("meta:adoptar:{id}"), meta(format!("Adoptar {}", x.map_or(id.as_str(), |x| x.nombre.as_str())), 1, capital.clone(), pasos)));
+    }
+    // Sus obras (uno libre lleva los materiales; el Tesorero compra lo que falta), explorar alrededor, la tropa siguiente y sus escuadras, y la comida de lujo.
+    obras.extend(por_razon.remove("sus obras").unwrap_or_default());
+    if !obras.is_empty() {
+        nuevas.push((format!("meta:obras:{}", plaza.id), meta(format!("Terminar las obras de {}", plaza.id), 2, plaza.id.clone(), obras)));
+    }
+    if casilla_por_ver(ctx, &casa, radio_de_batida(ctx, &f), &casa, b::CASILLA_VALE_MS).is_some() {
+        let pasos = vec![paso(format!("batida:{}", plaza.id), format!("Batir lo que no se ha visto alrededor de {}", plaza.id), "libre")];
+        nuevas.push((format!("meta:explorar:{}", plaza.id), meta(format!("Conocer los alrededores de {}", plaza.id), 3, plaza.id.clone(), pasos)));
+    }
+    let mut tropa: Vec<PasoDeMeta> = Vec::new();
+    let mut que_tropa = String::new();
+    if let Some(s) = tropa_siguiente(d, plaza, &tec.adoptadas, t) {
+        que_tropa = format!(": {}", s.tropa.id);
+        for p in &s.pasos {
+            tropa.push(match p {
+                Paso::Falta(_) => paso(String::new(), p.texto(), "mundo"),
+                _ => paso(format!("tropa:{}", plaza.id), p.texto(), "gobernador"),
+            });
+        }
+        if s.oro > 0 {
+            tropa.push(paso(String::new(), format!("{} de oro", s.oro / 1000), "tesorero"));
+        }
+    }
+    tropa.extend(por_razon.remove("equipar la tropa siguiente").unwrap_or_default());
+    if por_completar > 0 {
+        tropa.push(paso(String::new(), format!("Completar {por_completar} escuadras (una de cada tropa que sabe hacer la plaza)"), "residentes"));
+    }
+    if !tropa.is_empty() {
+        nuevas.push((format!("meta:tropa:{}", plaza.id), meta(format!("Mejor tropa en {}{que_tropa}", plaza.id), 3, plaza.id.clone(), tropa)));
+    }
+    let resto: Vec<PasoDeMeta> = por_razon.into_values().flatten().collect();
+    if !resto.is_empty() {
+        nuevas.push((format!("meta:crecer:{}", plaza.id), meta(format!("Comida de lujo para crecer en {}", plaza.id), 3, plaza.id.clone(), resto)));
+    }
+    ctx.con_pizarra(|p| {
+        for (clave, n) in necesidades {
+            p.tablero.apuntar_necesidad(&clave, n);
+        }
+        for (clave, m) in nuevas {
+            p.tablero.apuntar_meta(&clave, m);
         }
     });
     Ok(())
+}
+
+/// ¿Tiene ya la Facción su estaño? Lo saca de un pueblo suyo o sabe de un yacimiento libre (sin pueblo ni obra de nadie encima). Entonces buscarlo está hecho: el estaño no
+/// se mueve, e ir a por él es cosa del libro ([`Via`]).
+fn estano_resuelto<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, f: &str) -> bool {
+    let mias: Vec<String> = plazas_propias(ctx, f).into_iter().map(|p| p.id).collect();
+    let mut tomados: Vec<String> = Vec::new();
+    for c in entidades(ctx.puerto.observar()) {
+        match c {
+            Cuerpo::Pueblo(p) if p.tipo_extractor == "minaEstano" && mias.contains(&p.asentamiento_madre_id) => return true,
+            Cuerpo::Pueblo(p) => tomados.push(p.nodo_id.clone()),
+            Cuerpo::Obra(o) => tomados.extend(o.nodo_id.clone()),
+            _ => {}
+        }
+    }
+    ctx.con_pizarra(|p| p.libro.estano_visto.keys().any(|n| !tomados.contains(n)))
+}
+
+/// Lo que puede hacer uno libre al salir de casa: cada una de las salidas, para ordenarlas por lo que pide el tablero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Accion {
+    Materiales,
+    GuarnecerAvanzada,
+    GuarnecerPueblo,
+    Escoltar,
+    CazarALaVista,
+    BuscarEstano,
+    Fundar,
+    Cazar,
+    Explorar,
+    Campana,
+    Saquear,
+    Asaltar,
+}
+
+/// La salida que hace la tarea `clave` del tablero, por su prefijo.
+fn accion_de(clave: &str) -> Option<Accion> {
+    Some(match clave.split(':').next().unwrap_or_default() {
+        "obra" => Accion::Materiales,
+        "guarnecer" if clave.starts_with("guarnecer:av") => Accion::GuarnecerAvanzada,
+        "guarnecer" => Accion::GuarnecerPueblo,
+        "cazar" => Accion::Cazar,
+        "batida" | "explorador" => Accion::Explorar,
+        "buscador" => Accion::BuscarEstano,
+        "fundar" => Accion::Fundar,
+        "campana" => Accion::Campana,
+        _ => return None,
+    })
+}
+
+/// Intenta la salida `a`. ¿Ha salido?
+async fn hacer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, a: Accion) -> Result<bool, Fallo> {
+    match a {
+        Accion::Materiales => llevar_materiales(ctx, plaza).await,
+        Accion::GuarnecerAvanzada => guarnecer_avanzada(ctx, d, plaza).await,
+        Accion::GuarnecerPueblo => guarnecer_pueblo(ctx, d, plaza).await,
+        Accion::Escoltar => escoltar(ctx, d, plaza).await,
+        Accion::CazarALaVista => cazar_a_la_vista(ctx, d, plaza).await,
+        Accion::BuscarEstano => buscar_estano(ctx, plaza).await,
+        Accion::Fundar => fundar_desde_casa(ctx, d, plaza).await,
+        Accion::Cazar => cazar(ctx, d, plaza).await,
+        Accion::Explorar => explorar(ctx, plaza).await,
+        Accion::Campana => campana(ctx, d, plaza).await,
+        Accion::Saquear => saquear(ctx, d, plaza).await,
+        Accion::Asaltar => asaltar(ctx, d, plaza).await,
+    }
 }
 
 /// Por qué no sale quien está en casa sin cargo: las esperas de su plaza y de su Facción, si no tiene tropa libre, y lo que la Facción necesita sin que nadie lo cubra.
@@ -1581,9 +1676,10 @@ fn por_que_no_sale<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, plaza: &
     if lleno {
         motivos.push("tope de plazas lleno".into());
     }
-    let sin_cubrir = ctx.con_pizarra(|p| p.tablero.necesidades(t).into_iter().filter(|(_, n, quien)| quien.is_none() && (n.plaza.is_empty() || n.plaza == plaza.id)).count());
+    let yo = ctx.yo.to_string();
+    let sin_cubrir = ctx.con_pizarra(|p| p.tablero.para_libres(&plaza.id, &yo, t).len());
     if sin_cubrir > 0 {
-        motivos.push(format!("{sin_cubrir} necesidades sin cubrir que no puede hacer él"));
+        motivos.push(format!("{sin_cubrir} tareas libres del tablero que ahora no puede hacer"));
     }
     if motivos.is_empty() {
         "En casa: nada a su alcance".into()
@@ -2132,12 +2228,17 @@ async fn buscar_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb:
         _ => None,
     });
     let casa = plaza.posicion.clone().unwrap_or_default();
-    if ciudadanos.unwrap_or(0) < 2 || vetado(ctx, "buscador") || estano_a_su_alcance(ctx, &casa) || anillo_del_estano(ctx, &casa, &casa).is_none() {
+    if ciudadanos.unwrap_or(0) < 2 || vetado(ctx, "buscador") || estano_a_su_alcance(ctx, &casa) || estano_resuelto(ctx, &f) || anillo_del_estano(ctx, &casa, &casa).is_none() {
         return Ok(false);
     }
-    let yo = ctx.yo.to_string();
-    let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo, escuadron_ids: vec![], carga: None });
+    // Toma la tarea antes de salir: los compañeros piensan a la vez.
+    let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
+    if !ctx.con_pizarra(|p| p.tablero.tomar("buscador", &yo, t, t + b::TAREA_VALE_MS)) {
+        return Ok(false);
+    }
+    let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
     if !aceptada(&ctx.intentar("salir:buscador", salida, ESPERA_TRAS_RECHAZO_MS).await?) {
+        ctx.con_pizarra(|p| p.tablero.soltar("buscador", &yo));
         return Ok(false);
     }
     vetar(ctx, "buscador", b::ENTRE_BUSQUEDAS_MS);
@@ -2461,7 +2562,8 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 ctx.memoria.salida = Some(Salida::BuscarEstano { paso });
                 return Ok(true);
             }
-            let Some(hogar) = plaza_de(ctx, casa).filter(|p| !estano_a_su_alcance(ctx, p)) else { return Ok(false) };
+            let mia = ctx.faccion().unwrap_or_default();
+            let Some(hogar) = plaza_de(ctx, casa).filter(|p| !estano_a_su_alcance(ctx, p) && !estano_resuelto(ctx, &mia)) else { return Ok(false) };
             vetar(ctx, "buscador", b::ENTRE_BUSQUEDAS_MS);
             tramo_de_busqueda(ctx, &hogar, &aqui, paso).await?;
             Ok(ctx.memoria.salida.is_some())
@@ -3246,6 +3348,16 @@ mod tests {
     }
 
     #[test]
+    fn cada_tarea_del_tablero_lleva_a_su_salida() {
+        assert_eq!(accion_de("obra:ob-2"), Some(Accion::Materiales));
+        assert_eq!(accion_de("guarnecer:av-3"), Some(Accion::GuarnecerAvanzada));
+        assert_eq!(accion_de("guarnecer:pu-7"), Some(Accion::GuarnecerPueblo));
+        assert_eq!(accion_de("cazar"), Some(Accion::Cazar), "el paso de una tecnología que pide campamentos destruidos");
+        assert_eq!(accion_de("buscador"), Some(Accion::BuscarEstano));
+        assert_eq!(accion_de("comprar:trigo"), None, "lo del Tesorero no es de uno libre");
+    }
+
+    #[test]
     fn la_cantidad_sigue_su_ritmo_entre_minimo_y_capacidad() {
         let ritmo = |v, por_minuto| pb::Existencia { cantidad: Some(pb::Ritmo { valor_en_t0: v, t0_ms: 0, por_minuto, ..Default::default() }), capacidad: 100_000, ..Default::default() };
         assert_eq!(cantidad(&ritmo(50_000, -1_000), 10 * 60_000), 40_000);
@@ -3397,7 +3509,7 @@ mod tecnologias_y_tropas {
         let s = tropa_siguiente(&d, &p, &sabe, 0).unwrap();
         assert_eq!(s.tropa.id, "honderos");
         assert_eq!(s.pasos, vec![Paso::Levantar("galeriaDeTiro".into())]);
-        assert_eq!(s.texto(), "levantar galeriaDeTiro, 25 de armaMadera, 50 de oro");
+        assert_eq!((s.equipo.clone(), s.oro), (vec![("armaMadera".to_string(), 25_000)], 50_000), "25 armas de madera y 50 de oro para una escuadra entera");
         // Con la galería y oro, solo le faltan las armas: es lo que el tesorero guarda (y compra).
         let p = plaza(2, &[("centroUrbano", 1), ("galeriaDeTiro", 1)], &[("madera", 100), ("oro", 500)]);
         let s = tropa_siguiente(&d, &p, &sabe, 0).unwrap();

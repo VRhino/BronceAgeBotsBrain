@@ -293,6 +293,27 @@ impl Cerebro for Bot {
     }
 }
 
+/// Las necesidades (supervivencia) del tablero para el panel: con quién la hace (un cargo, `libre`, `residentes`) y quién la lleva ahora.
+fn necesidades_para_el_panel(p: &Pizarra, t: i64) -> Vec<serde_json::Value> {
+    p.tablero
+        .necesidades(t)
+        .into_iter()
+        .map(|(k, n, lleva)| json!({"clave": k, "texto": n.texto, "prioridad": n.prioridad, "plazaId": n.plaza, "hasta": n.hasta, "quien": n.quien, "cubiertaPor": lleva}))
+        .collect()
+}
+
+/// Las metas (progreso) del tablero para el panel, por prioridad: cada una con sus pasos, quién hace cada uno y quién lo lleva ahora.
+fn metas_para_el_panel(p: &Pizarra, t: i64) -> Vec<serde_json::Value> {
+    p.tablero
+        .metas(t)
+        .into_iter()
+        .map(|(k, m, lleva)| {
+            let pasos: Vec<_> = m.pasos.iter().zip(lleva).map(|(x, l)| json!({"clave": x.clave, "texto": x.texto, "quien": x.quien, "llevaId": l})).collect();
+            json!({"clave": k, "texto": m.texto, "prioridad": m.prioridad, "plazaId": m.plaza, "hasta": m.hasta, "pasos": pasos})
+        })
+        .collect()
+}
+
 /// Lo que el panel ve de una pizarra cada 2 s (`PizarraInfo` del contrato de control): lo que ya pinta (encargos, bandidos, salidas, anillos, listos, residencias) y,
 /// además, el tablero entero, la rejilla, los contadores de cooperación y la relación con las demás Facciones.
 pub(crate) fn resumen_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
@@ -315,7 +336,8 @@ pub(crate) fn resumen_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
             "listos": p.listos.iter().map(|(h, (k, poder, hasta))| json!({"heroeId": h, "campamentoId": k, "conRacion": *poder > 0, "poder": poder, "hasta": hasta})).collect::<Vec<_>>(),
         },
         "rejilla": {"vistas": p.rejilla.len(), "apartadas": tareas.iter().filter(|(k, _)| k.starts_with("casilla:")).count()},
-        "necesidades": p.tablero.necesidades(t).into_iter().map(|(k, n, quien)| json!({"clave": k, "texto": n.texto, "prioridad": n.prioridad, "plazaId": n.plaza, "hasta": n.hasta, "cubiertaPor": quien})).collect::<Vec<_>>(),
+        "necesidades": necesidades_para_el_panel(p, t),
+        "metas": metas_para_el_panel(p, t),
         "cooperacion": p.cuentas,
         "puntos": puntos_para_el_panel(p),
         "logros": p.logros.iter().rev().take(20).collect::<Vec<_>>(),
@@ -340,7 +362,8 @@ pub(crate) fn detalle_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
             "clave": k, "liderId": x.lider, "hasta": x.hasta,
             "reunion": x.reunion.as_ref().map(|r| json!({"puerta": r.puerta, "columna": r.columna, "objetivo": r.objetivo, "hasta": r.hasta, "unidos": r.unidos, "fuerza": r.fuerza})),
         })).collect::<Vec<_>>(),
-        "necesidades": p.tablero.necesidades(t).into_iter().map(|(k, n, quien)| json!({"clave": k, "texto": n.texto, "prioridad": n.prioridad, "plazaId": n.plaza, "hasta": n.hasta, "cubiertaPor": quien})).collect::<Vec<_>>(),
+        "necesidades": necesidades_para_el_panel(p, t),
+        "metas": metas_para_el_panel(p, t),
         "rejilla": {"lado": balance::CASILLA, "casillas": p.rejilla.iter().map(|((x, y), en)| json!([x, y, en])).collect::<Vec<_>>()},
         "defensas": p.defensas.iter().map(|(id, (poder, heroes, visto))| (id.clone(), json!({"poder": poder, "heroes": heroes, "vistoEn": visto}))).collect::<serde_json::Map<_, _>>(),
         "ajenas": p.ajenas.iter().map(|(id, (f, q))| (id.clone(), json!({"faccionId": f, "posicion": punto(q)}))).collect::<serde_json::Map<_, _>>(),

@@ -2036,20 +2036,24 @@ async fn explorar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asen
     if objetivo.is_none() && !toca_batida {
         return Ok(false);
     }
+    // Toma la tarea antes de salir: los compañeros piensan a la vez y, con la tarea tomada después, salían varios a lo mismo.
+    let clave = if objetivo.is_some() { "explorador".to_string() } else { batida.clone() };
+    if !ctx.con_pizarra(|p| p.tablero.tomar(&clave, &yo, t, t + b::TAREA_VALE_MS)) {
+        return Ok(false);
+    }
     let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
     if !aceptada(&ctx.intentar("salir:explorar", salida, ESPERA_TRAS_RECHAZO_MS).await?) {
+        ctx.con_pizarra(|p| p.tablero.soltar(&clave, &yo));
         return Ok(false);
     }
     match objetivo {
         Some(objetivo) => {
-            ctx.con_pizarra(|p| p.tablero.tomar("explorador", &yo, t, t + b::TAREA_VALE_MS));
             vetar(ctx, "explorador", 24 * 3_600_000);
             if marchar_a_plaza(ctx, &objetivo).await? {
                 ctx.memoria.salida = Some(Salida::Explorar { plaza: objetivo });
             }
         }
         None => {
-            ctx.con_pizarra(|p| p.tablero.tomar(&batida, &yo, t, t + b::TAREA_VALE_MS));
             vetar(ctx, &batida, Personalidad::de(&f).entre_batidas());
             batir(ctx, &casa, 0).await?;
         }

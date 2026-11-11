@@ -1061,11 +1061,13 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     });
     if let Some((bandidos, sitio, poder_b)) = presa {
         if poder_b < poder {
-            // Solo puede: sale derecho a ella.
+            // Solo puede: la reserva antes de salir (los compañeros piensan a la vez: con la reserva después, salían varios a por la misma) y sale derecho a ella.
+            reservar(ctx, &bandidos);
             if salir(ctx, casa, true).await? {
-                reservar(ctx, &bandidos);
                 ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(sitio) })).await?;
                 ctx.memoria.plan = Some(Plan::Cazar { bandidos });
+            } else {
+                ctx.con_pizarra(|p| p.tablero.soltar(&format!("cazar:{bandidos}"), &yo));
             }
         } else if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar"), None).await? {
             // Lleva al grupo el de menor id: sale, espera en la puerta y los demás se le unen al pensar.
@@ -1077,15 +1079,18 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         }
         return Ok(());
     }
-    // Nadie del anillo sabe de una presa que se pueda: si nadie lo ha recorrido hace poco, uno sale sin tropa (no come) a dar la vuelta.
+    // Nadie del anillo sabe de una presa que se pueda: si nadie lo ha recorrido hace poco, uno sale sin tropa (no come) a dar la vuelta, y el siguiente cuando acabe. Toma la
+    // vuelta antes de salir: los compañeros piensan a la vez y, con la tarea tomada después, salían todos.
     let yo = ctx.yo.to_string();
     let vuelta = format!("explorar:{casa}");
-    let toca = ctx.con_pizarra(|p| p.tablero.libre(&vuelta, &yo, t) && p.explorado.get(casa).is_none_or(|&en| t - en > balance::EXPLORAR_ANILLO_CADA_MS));
-    if toca && salir(ctx, casa, false).await? {
-        ctx.con_pizarra(|p| p.tablero.tomar(&vuelta, &yo, t, t + balance::TAREA_VALE_MS));
-        let inicio = (t / 60_000) as u32 % VUELTA;
-        ctx.memoria.plan = Some(Plan::Explorar { inicio, paso: inicio });
-        return Ok(());
+    let toca = ctx.con_pizarra(|p| p.explorado.get(casa).is_none_or(|&en| t - en > balance::EXPLORAR_ANILLO_CADA_MS) && p.tablero.tomar(&vuelta, &yo, t, t + balance::TAREA_VALE_MS));
+    if toca {
+        if salir(ctx, casa, false).await? {
+            let inicio = (t / 60_000) as u32 % VUELTA;
+            ctx.memoria.plan = Some(Plan::Explorar { inicio, paso: inicio });
+            return Ok(());
+        }
+        ctx.con_pizarra(|p| p.tablero.soltar(&vuelta, &yo));
     }
     let conocidos = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS && distancia(q, &puerta) <= d.anillo.1).count());
     ctx.memoria.en_casa = Some(if conocidos == 0 {

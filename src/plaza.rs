@@ -19,7 +19,7 @@ use contrato::v1::{self as pb, entidad::Cuerpo, Punto, orden::Cuerpo as O, orden
 use crate::{
     cerebro::{columna, decidir_grupo, distancia, entidades, posicion, reunir, Grupo, Tipos},
     balance as b,
-    datos::Datos,
+    datos::{Datos, Hito, Tecnologia, Tropa},
     libro::{rasgos, Estado, Rasgo, Via},
     politica,
     runner::{Contexto, ESPERA_TRAS_RECHAZO_MS},
@@ -380,6 +380,41 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
     let id = plaza.id.clone();
     repartir_cargos(ctx, plaza, cargos).await?;
     let nivel = plaza.nivel_actual;
+    let t = ctx.ahora_ms;
+    // Lo que piden los hitos de las tecnologías que persigue la Facción (en su plaza mayor; no las que esperan otra tecnología) y la tropa siguiente de la plaza: lo que
+    // levantar y lo que mejorar.
+    let (tec, _) = tecnologias(ctx, &plaza.faccion_id);
+    let mut pasos: Vec<Paso> = Vec::new();
+    let mut tomadas: Vec<String> = Vec::new();
+    if plaza_mayor(ctx, &plaza.faccion_id).as_deref() == Some(plaza.id.as_str()) {
+        for (x, faltan) in pendientes(ctx, d, &plaza.faccion_id) {
+            if faltan.iter().any(|h| matches!(h, Hito::Tecnologia(_))) {
+                continue;
+            }
+            let antes = pasos.len();
+            for h in faltan {
+                if let Hito::Edificio(tipo, n) = h {
+                    if !HITOS_DE_PUEBLO.contains(&tipo.as_str()) {
+                        pasos_para(d, plaza, &tec.adoptadas, tipo, *n, &mut pasos);
+                    }
+                }
+            }
+            if pasos[antes..].iter().any(|p| !matches!(p, Paso::Falta(_))) {
+                tomadas.push(format!("tecnologia:{}", x.id));
+            }
+        }
+    }
+    if let Some(s) = tropa_siguiente(d, plaza, &tec.adoptadas, t) {
+        pasos.extend(s.pasos);
+    }
+    {
+        let yo = ctx.yo.to_string();
+        ctx.con_pizarra(|p| {
+            for k in tomadas {
+                p.tablero.tomar(&k, &yo, t, t + b::NECESIDAD_VALE_MS);
+            }
+        });
+    }
     // Lo que pide la subida siguiente (los que faltan de su lista, o los distintos que falten hasta su mínimo), el mercado y los edificios militares, la taberna y el palacio; solo
     // lo que el nivel de la plaza ya deja construir. La Granja no: la ciudad solo tiene la que trae la fundación, y el trigo de más sale de las aldeas.
     let quiere: Vec<String> = {
@@ -390,8 +425,14 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
             let cuantos = r.minimo.map_or(faltan.len(), |m| m.saturating_sub(hechos));
             q.extend(faltan.into_iter().take(cuantos).cloned());
         }
+        for p in &pasos {
+            if let Paso::Levantar(x) = p {
+                if !q.contains(x) {
+                    q.push(x.clone());
+                }
+            }
+        }
         // Con el oro escaso, ni taberna ni palacio: el oro, para reclutar (§15).
-        let t = ctx.ahora_ms;
         let oro_de_sobra = plaza.almacen.get("oro").is_some_and(|e| fraccion(e, t) >= COLCHON);
         q.extend(["mercado", "barracon", "galeriaDeTiro", "taberna", "palacio"].into_iter().filter(|t| tiene(plaza, t) == 0 && (oro_de_sobra || !matches!(*t, "taberna" | "palacio"))).map(String::from));
         // La comida: la población come primero pan (pesants), queso (artesanos), vino, cerveza o aceite (nobleza), y crece más con ellos. Molino y horno siempre; la quesera,
@@ -410,6 +451,16 @@ async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, pla
             if let Some(e) = de_tipo.max_by_key(|e| e.nivel_interno.unwrap_or(1)) {
                 let o = O::MejorarEdificioAhora(pb::OrdenMejorarEdificioAhora { asentamiento_id: id.clone(), cargo: "gobernador".into(), edificio_id: e.id.clone() });
                 ctx.intentar(&format!("mejorar:{}", e.id), o, ESPERA_OBRA_MS).await?;
+            }
+        }
+    }
+    let mut mejoradas: Vec<&str> = Vec::new();
+    for p in &pasos {
+        if let Paso::Mejorar(e, ..) = p {
+            if !mejoradas.contains(&e.as_str()) {
+                mejoradas.push(e);
+                let o = O::MejorarEdificioAhora(pb::OrdenMejorarEdificioAhora { asentamiento_id: id.clone(), cargo: "gobernador".into(), edificio_id: e.clone() });
+                ctx.intentar(&format!("mejorar:{e}"), o, ESPERA_OBRA_MS).await?;
             }
         }
     }
@@ -827,32 +878,258 @@ async fn reponer_carros<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb
     Ok(())
 }
 
-// ───────────────────────────── Residente ─────────────────────────────
+// ───────────────────────────── Tecnologías y tropas ─────────────────────────────
 
-/// Recluta (o repone) una escuadra de la mejor tropa que su plaza sepa hacer: la de escalón más alto con su edificio activo y su tecnología adoptada.
-async fn reclutar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
-    let f = ctx.faccion().unwrap_or_default();
-    let adoptadas: Vec<String> = entidades(ctx.puerto.observar())
-        .find_map(|c| match c {
-            Cuerpo::Tecnologias(t) if t.faccion_id == f => Some(t.adoptadas.clone()),
+/// Un paso hacia un edificio a cierto nivel: levantarlo, mejorar el que hay (su id, su tipo y el nivel al que sube) o lo que aún no deja.
+#[derive(Debug, PartialEq)]
+enum Paso {
+    Levantar(String),
+    Mejorar(String, String, u32),
+    Falta(String),
+}
+
+impl Paso {
+    fn texto(&self) -> String {
+        match self {
+            Paso::Levantar(t) => format!("levantar {t}"),
+            Paso::Mejorar(_, t, n) => format!("subir {t} a nivel {n}"),
+            Paso::Falta(x) => x.clone(),
+        }
+    }
+}
+
+/// Los hitos que no son edificios de la ciudad sino pueblos: la cantera (`marcar_pueblo`) y el corral de la aldea ganadera (`marcar_aldea`).
+const HITOS_DE_PUEBLO: &[&str] = &["cantera", "corral"];
+
+/// ¿Tiene la plaza `tipo` activo con nivel interno `n` o más?
+fn activo_a(plaza: &pb::Asentamiento, tipo: &str, n: u32) -> bool {
+    plaza.edificios.iter().any(|e| e.tipo == tipo && e.estado == EstadoEdificio::EdificioActivo as i32 && e.nivel_interno.unwrap_or(1) >= n)
+}
+
+/// Los pasos para tener `tipo` activo con nivel interno `nivel` en la plaza: levantarlo si no lo tiene o mejorar el más alto, y antes el edificio que pida esa mejora; lo que
+/// aún no deja (el nivel de la plaza, una tecnología), como `Falta`. Con él en obra, ninguno: espera.
+fn pasos_para(d: &Datos, plaza: &pb::Asentamiento, adoptadas: &[String], tipo: &str, nivel: u32, pasos: &mut Vec<Paso>) {
+    let Some(e) = plaza.edificios.iter().filter(|e| e.tipo == tipo).max_by_key(|e| e.nivel_interno.unwrap_or(1)) else {
+        let para = d.nivel_para_construir.get(tipo).copied().unwrap_or(1);
+        pasos.push(match d.tecnologia_de_edificio.get(tipo).filter(|t| !adoptadas.contains(t)) {
+            Some(t) => Paso::Falta(format!("{t} para levantar {tipo}")),
+            None if para > plaza.nivel_actual => Paso::Falta(format!("la plaza a nivel {para} para levantar {tipo}")),
+            None => Paso::Levantar(tipo.into()),
+        });
+        return;
+    };
+    let actual = e.nivel_interno.unwrap_or(1);
+    if actual >= nivel || e.estado != EstadoEdificio::EdificioActivo as i32 {
+        return;
+    }
+    let Some(m) = d.mejoras.get(&(tipo.to_string(), actual + 1)) else {
+        pasos.push(Paso::Falta(format!("{tipo} no pasa del nivel {actual}")));
+        return;
+    };
+    if m.nivel_plaza > plaza.nivel_actual {
+        pasos.push(Paso::Falta(format!("la plaza a nivel {} para subir {tipo} a {}", m.nivel_plaza, actual + 1)));
+        return;
+    }
+    if let Some((otro, n)) = &m.edificio {
+        let antes = pasos.len();
+        pasos_para(d, plaza, adoptadas, otro, *n, pasos);
+        if pasos.len() > antes || !activo_a(plaza, otro, *n) {
+            return;
+        }
+    }
+    pasos.push(Paso::Mejorar(e.id.clone(), tipo.into(), actual + 1));
+}
+
+/// Las tecnologías de la Facción `f` (aparecidas, adoptadas) y el estado del servidor (la Era, sus contadores y las partes pendientes de los logros).
+fn tecnologias<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, f: &str) -> (pb::TecnologiasFaccion, Option<pb::EstadoTecnologia>) {
+    let a = ctx.puerto.observar();
+    let propias = entidades(a).find_map(|c| match c {
+        Cuerpo::Tecnologias(t) if t.faccion_id == f => Some(t.clone()),
+        _ => None,
+    });
+    let estado = entidades(a).find_map(|c| match c {
+        Cuerpo::EstadoTecnologia(e) => Some(e.clone()),
+        _ => None,
+    });
+    (propias.unwrap_or_default(), estado)
+}
+
+fn capital_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, f: &str) -> Option<String> {
+    entidades(ctx.puerto.observar()).find_map(|c| match c {
+        Cuerpo::Faccion(x) if x.id == f => x.capital_id.clone(),
+        _ => None,
+    })
+}
+
+/// La plaza de la Facción que levanta los hitos de sus tecnologías: la de más nivel y, a igualdad, la capital y luego la de id más bajo.
+fn plaza_mayor<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, f: &str) -> Option<String> {
+    let capital = capital_de(ctx, f);
+    entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(p) if p.faccion_id == f => Some(p),
             _ => None,
         })
-        .unwrap_or_default();
-    // Su edificio, activo y al nivel que pide la tropa (`reclutamiento.sin_edificio` si no).
-    let activo = |t: &crate::datos::Tropa| {
-        plaza.edificios.iter().any(|x| x.tipo == t.edificio && x.estado == EstadoEdificio::EdificioActivo as i32 && x.nivel_interno.unwrap_or(1) >= t.nivel_edificio)
+        .max_by_key(|p| (p.nivel_actual, capital.as_deref() == Some(p.id.as_str()), std::cmp::Reverse(p.id.clone())))
+        .map(|p| p.id.clone())
+}
+
+/// Las tecnologías que la Facción persigue, por prioridad ([`b::PRIORIDAD_TECNOLOGIA`]): las de su Era o de antes que aún no le han aparecido, con las partes de su hito
+/// que no cumple. Los edificios cuentan en cualquiera de sus plazas (la cantera y el corral, en sus pueblos); el yacimiento no lo sabe y no lo da por cumplido.
+fn pendientes<'d, C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &'d Datos, f: &str) -> Vec<(&'d Tecnologia, Vec<&'d Hito>)> {
+    let t = ctx.ahora_ms;
+    let (tec, estado) = tecnologias(ctx, f);
+    let era = estado.as_ref().and_then(|e| d.eras.get(&e.era)).copied().unwrap_or(1);
+    let a = ctx.puerto.observar();
+    let ids: Vec<String> = entidades(a)
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(p) if p.faccion_id == f => Some(p.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let pueblos: Vec<(String, Option<String>)> = entidades(a)
+        .filter_map(|c| match c {
+            Cuerpo::Pueblo(p) if ids.contains(&p.asentamiento_madre_id) => Some((p.tipo_extractor.clone(), p.cultivo.clone())),
+            _ => None,
+        })
+        .collect();
+    let plazas: Vec<pb::Asentamiento> = ids.iter().filter_map(|id| plaza(ctx, id)).collect();
+    let capital = capital_de(ctx, f).and_then(|c| plazas.iter().find(|p| p.id == c));
+    let cumple = |h: &Hito| match h {
+        Hito::Edificio(x, _) if x == "cantera" => pueblos.iter().any(|(tipo, _)| tipo == "cantera"),
+        Hito::Edificio(x, _) if x == "corral" => pueblos.iter().any(|(_, c)| c.as_deref() == Some("ganado")),
+        Hito::Edificio(x, n) => plazas.iter().any(|p| activo_a(p, x, *n)),
+        Hito::Tecnologia(x) => tec.adoptadas.contains(x),
+        Hito::EnCapital(r) => capital.is_some_and(|p| p.almacen.get(r).is_some_and(|e| cantidad(e, t) > 0)),
+        Hito::Capital(n, e) => capital.is_some_and(|p| p.nivel_actual >= *n && activo_a(p, e, 1)),
+        Hito::Yacimiento(_) => false,
     };
-    let mut tropas: Vec<_> = d.tropas.iter().filter(|t| activo(t) && t.tecnologia.as_ref().is_none_or(|x| adoptadas.contains(x))).collect();
-    tropas.sort_by_key(|t| (std::cmp::Reverse(t.escalon), t.id.clone()));
-    let Some(t) = tropas.first() else { return Ok(()) };
+    let mut v: Vec<(&Tecnologia, Vec<&Hito>)> = d
+        .tecnologias
+        .iter()
+        .filter(|x| x.era <= era && !tec.aparecidas.contains(&x.id) && !tec.adoptadas.contains(&x.id))
+        .map(|x| (x, x.hito.iter().filter(|h| !cumple(h)).collect()))
+        .collect();
+    v.sort_by_key(|(x, _)| (b::prioridad_tecnologia(&x.id), x.era, x.id.clone()));
+    v
+}
+
+fn texto_de_hito(h: &Hito) -> String {
+    match h {
+        Hito::Edificio(x, 1) => x.clone(),
+        Hito::Edificio(x, n) => format!("{x} a nivel {n}"),
+        Hito::Tecnologia(x) => format!("antes {x}"),
+        Hito::EnCapital(r) => format!("{r} en la capital"),
+        Hito::Capital(n, e) => format!("la capital a nivel {n} con {e}"),
+        Hito::Yacimiento(r) => format!("un yacimiento de {r} en su zona"),
+    }
+}
+
+/// Lo que le falta del logro del servidor a una tecnología: cada parte pendiente, con lo que lleva el mundo y su umbral de ahora (el de una parte por plaza es su cifra por
+/// las plazas vivas del mundo, y así se reconoce entre las pendientes).
+fn texto_del_logro(x: &Tecnologia, estado: Option<&pb::EstadoTecnologia>) -> Option<String> {
+    let e = estado?;
+    let partes: Vec<String> = x
+        .logro
+        .iter()
+        .filter(|(c, cifra, por_plaza)| {
+            let umbral = if *por_plaza { cifra * e.plazas.max(1) as i64 } else { *cifra };
+            e.logros_pendientes.iter().any(|p| p.contador == *c && p.umbral == umbral)
+        })
+        .map(|(c, cifra, por_plaza)| {
+            let umbral = if *por_plaza { cifra * e.plazas.max(1) as i64 } else { *cifra };
+            format!("{c} {} de {umbral}", e.contadores.get(c).copied().unwrap_or(0))
+        })
+        .collect();
+    (!partes.is_empty()).then(|| partes.join(" y "))
+}
+
+/// Las tropas que la Facción sabe hacer (sin tecnología o con la suya adoptada), de la mejor a la peor: escalón, poder e id.
+fn tropas_por_orden<'d>(d: &'d Datos, adoptadas: &[String]) -> Vec<&'d Tropa> {
+    let mut v: Vec<&Tropa> = d.tropas.iter().filter(|x| x.tecnologia.as_ref().is_none_or(|y| adoptadas.contains(y))).collect();
+    v.sort_by_key(|x| (std::cmp::Reverse(x.escalon), std::cmp::Reverse(d.poder.get(&x.id).copied().unwrap_or(0)), x.id.clone()));
+    v
+}
+
+/// Lo que le falta a la plaza para pagar `n` soldados de la tropa: el equipo (por bien) y el oro, en milésimas.
+fn falta_para(x: &Tropa, plaza: &pb::Asentamiento, n: u32, t: i64) -> (Vec<(String, i64)>, i64) {
+    let hay = |r: &str| plaza.almacen.get(r).map_or(0, |e| cantidad(e, t));
+    let n = n as i64 * 1000;
+    let equipo = x.equipo.iter().filter_map(|(r, por)| Some((r.clone(), por * n - hay(r))).filter(|(_, falta)| *falta > 0)).collect();
+    (equipo, (x.oro * n - hay("oro")).max(0))
+}
+
+/// La tropa siguiente de la plaza: la que tiene que llegar a reclutar.
+struct Siguiente<'d> {
+    tropa: &'d Tropa,
+    /// Lo que pide su edificio (levantarlo, subirlo) y lo que no deja aún.
+    pasos: Vec<Paso>,
+    /// El equipo y el oro que faltan para una escuadra entera, en milésimas.
+    equipo: Vec<(String, i64)>,
+    oro: i64,
+}
+
+impl Siguiente<'_> {
+    fn texto(&self) -> String {
+        let mut v: Vec<String> = self.pasos.iter().map(Paso::texto).collect();
+        v.extend(self.equipo.iter().map(|(r, n)| format!("{} de {r}", n / 1000)));
+        if self.oro > 0 {
+            v.push(format!("{} de oro", self.oro / 1000));
+        }
+        v.join(", ")
+    }
+}
+
+/// Entre las tropas que la Facción sabe hacer y son mejores que la mejor que la plaza ya recluta y paga, la más cercana a esa que la plaza puede ir haciendo (sin nada que
+/// aún no deje); si todas esperan algo así, la más cercana.
+fn tropa_siguiente<'d>(d: &'d Datos, plaza: &pb::Asentamiento, adoptadas: &[String], t: i64) -> Option<Siguiente<'d>> {
+    let v = tropas_por_orden(d, adoptadas);
+    let lista = |x: &Tropa| activo_a(plaza, &x.edificio, x.nivel_edificio) && falta_para(x, plaza, x.unidades, t) == (Vec::new(), 0);
+    let tope = v.iter().position(|x| lista(x)).unwrap_or(v.len());
+    let candidatas: Vec<Siguiente> = v[..tope]
+        .iter()
+        .rev()
+        .map(|x| {
+            let mut pasos = Vec::new();
+            pasos_para(d, plaza, adoptadas, &x.edificio, x.nivel_edificio, &mut pasos);
+            let (equipo, oro) = falta_para(x, plaza, x.unidades, t);
+            Siguiente { tropa: x, pasos, equipo, oro }
+        })
+        .collect();
+    let i = candidatas.iter().position(|s| !s.pasos.iter().any(|p| matches!(p, Paso::Falta(_)))).unwrap_or(0);
+    candidatas.into_iter().nth(i)
+}
+
+// ───────────────────────────── Residente ─────────────────────────────
+
+/// Recluta (o repone) una escuadra de la mejor tropa que su plaza sepa hacer y pueda pagar: la de escalón (y poder) más alto con su edificio activo a su nivel, su tecnología
+/// adoptada y en el almacén el equipo y el oro de lo que le falta; si el servidor rechaza una (la población), prueba la siguiente en el turno de después.
+async fn reclutar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    let (tec, _) = tecnologias(ctx, &plaza.faccion_id);
+    let mias: Vec<(String, u32)> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.prestada_por_campamento_id.is_none() && e.cantidad > 0 => Some((e.tropa_id.clone(), e.cantidad)),
+            _ => None,
+        })
+        .collect();
+    let (yo, soldados) = (ctx.yo.to_string(), mias.iter().map(|(_, n)| n).sum::<u32>());
+    ctx.con_pizarra(|p| p.soldados.insert(yo, soldados));
     // Reclutar gasta la población que pide el ascenso (M9): con una escuadra propia ya, no recluta mientras la plaza no tenga los pesants de la subida siguiente.
     let pesants = plaza.poblacion.as_ref().and_then(|p| p.pesants.as_ref()).map_or(0, |r| r.valor_en_t0);
-    let ya_tiene = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.prestada_por_campamento_id.is_none() && e.cantidad > 0));
-    if ya_tiene && d.requisitos.get(&(plaza.nivel_actual + 1)).is_some_and(|r| pesants < r.pesants) {
+    if !mias.is_empty() && d.requisitos.get(&(plaza.nivel_actual + 1)).is_some_and(|r| pesants < r.pesants) {
         return Ok(());
     }
-    let o = O::ReclutarTropa(pb::OrdenReclutarTropa { asentamiento_id: plaza.id.clone(), heroe_id: ctx.yo.into(), tropa_id: t.id.clone(), origen: None });
-    ctx.intentar(&format!("reclutar:{}", t.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
+    for x in tropas_por_orden(d, &tec.adoptadas) {
+        let ya = mias.iter().filter(|(id, _)| *id == x.id).map(|(_, n)| *n).max().unwrap_or(0);
+        let faltan = x.unidades.saturating_sub(ya);
+        let clave = format!("reclutar:{}", x.id);
+        if faltan == 0 || !activo_a(plaza, &x.edificio, x.nivel_edificio) || ctx.esperando(&clave) || falta_para(x, plaza, faltan, t) != (Vec::new(), 0) {
+            continue;
+        }
+        let o = O::ReclutarTropa(pb::OrdenReclutarTropa { asentamiento_id: plaza.id.clone(), heroe_id: ctx.yo.into(), tropa_id: x.id.clone(), origen: None });
+        ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?;
+        break;
+    }
     Ok(())
 }
 
@@ -1078,7 +1355,7 @@ fn aliada<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, otra: &str) -> bo
 /// explorar para su Facción, de campaña contra lo que puede ganar o a vivir a la plaza de su Facción que menos residentes tiene.
 async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
-    apuntar_necesidades(ctx, plaza).await?;
+    apuntar_necesidades(ctx, d, plaza).await?;
     // El General sí sale: es el de más puntos de guerra y lleva las campañas.
     let cargo = [("gobernador", &cargos.gobernador_id), ("tesorero", &cargos.tesorero_id), ("maestro de obras", &cargos.maestro_obras_id), ("sacerdote", &cargos.sacerdote_id)]
         .into_iter()
@@ -1138,7 +1415,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
 /// Lo que su plaza necesita y alguien libre puede hacer, en el tablero de la Facción (lo apunta cualquiera de sus residentes al pensar; si deja de hacer falta, caduca):
 /// llevar materiales a sus obras, limpiar los campamentos de bandidos de alrededor, guarnecer sus pueblos sin guarnición, explorar lo que nunca se vio y, para toda la
 /// Facción, conseguir el estaño.
-async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     use crate::tablero::Necesidad;
     let t = ctx.ahora_ms;
     let hasta = t + b::NECESIDAD_VALE_MS;
@@ -1162,7 +1439,7 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza
         nuevas.push((format!("batida:{}", plaza.id), format!("Explorar alrededor de {}", plaza.id), 4));
     }
     // Lo que le falta de sus metas: el bronce y la comida primero, luego las obras y el lujo. Lo cubre el Tesorero al comprarlo o pedirlo en trueque.
-    for (bien, (meta, por)) in metas(ctx, plaza) {
+    for (bien, (meta, por)) in metas(ctx, d, plaza) {
         let hay = plaza.almacen.get(&bien).map_or(0, |e| cantidad(e, t));
         if hay < meta {
             let prioridad = match b::clase_de_bien(&bien) {
@@ -1172,6 +1449,46 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza
             };
             nuevas.push((format!("comprar:{bien}"), format!("Conseguir {} de {bien} para {por} en {} (hay {})", (meta - hay) / 1000, plaza.id, hay / 1000), prioridad));
         }
+    }
+    // Las tecnologías: lo que les falta del hito o, con él cumplido, del logro del servidor (en la plaza mayor de la Facción); y la tarifa de las que ya puede adoptar (en la capital).
+    let f = plaza.faccion_id.clone();
+    let (tec, estado) = tecnologias(ctx, &f);
+    let (mayor, capital) = (plaza_mayor(ctx, &f).unwrap_or_default(), capital_de(ctx, &f).unwrap_or_default());
+    let mut de_faccion: Vec<(String, String, u8, String)> = Vec::new();
+    for (x, faltan) in pendientes(ctx, d, &f) {
+        let que = if faltan.is_empty() {
+            texto_del_logro(x, estado.as_ref()).map(|l| format!("lo pide el mundo ({l})"))
+        } else {
+            Some(faltan.iter().map(|h| texto_de_hito(h)).collect::<Vec<_>>().join(", "))
+        };
+        if let Some(que) = que {
+            de_faccion.push((format!("tecnologia:{}", x.id), format!("Para {}: {que}", x.nombre), b::prioridad_tecnologia(&x.id), mayor.clone()));
+        }
+    }
+    for id in tec.aparecidas.iter().filter(|x| !tec.adoptadas.contains(x)) {
+        let x = d.tecnologias.iter().find(|x| x.id == *id);
+        let tarifa = x.and_then(|x| d.tarifas.get(&x.era)).map(|v| v.iter().map(|(r, n)| format!("{n} de {r}")).collect::<Vec<_>>().join(" y ")).unwrap_or_default();
+        de_faccion.push((format!("adoptar:{id}"), format!("Adoptar {} en la capital (cuesta {tarifa})", x.map_or(id.as_str(), |x| x.nombre.as_str())), 1, capital.clone()));
+    }
+    // La tropa siguiente de la plaza, sus residentes sin tropa y su guarnición si no llega a la mitad del cupo.
+    if let Some(s) = tropa_siguiente(d, plaza, &tec.adoptadas, t) {
+        let que = s.texto();
+        if !que.is_empty() {
+            nuevas.push((format!("tropa:{}", plaza.id), format!("Para reclutar {} en {}: {que}", s.tropa.id, plaza.id), 3));
+        }
+    }
+    let sin_tropa = ctx.con_pizarra(|p| plaza.casas_compradas.iter().filter(|h| p.soldados.get(*h) == Some(&0)).count());
+    if sin_tropa > 0 {
+        nuevas.push((format!("ejercito:{}", plaza.id), format!("Reclutar en {}: {sin_tropa} residentes sin tropa", plaza.id), 2));
+    }
+    let dentro: u32 = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if plaza.guarnicion_ids.contains(&e.id) => Some(e.cantidad),
+            _ => None,
+        })
+        .sum();
+    if (dentro as f64) < plaza.cupo_guarnicion as f64 * b::GUARNICION_MINIMA {
+        nuevas.push((format!("guarnicion:{}", plaza.id), format!("Guarnecer {}: {dentro} de {} soldados", plaza.id, plaza.cupo_guarnicion), 2));
     }
     let estano = ctx.con_pizarra(|p| p.libro.estano.clone());
     if let Some(e) = estano {
@@ -1187,6 +1504,9 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza
     ctx.con_pizarra(|p| {
         for (clave, texto, prioridad) in nuevas {
             let de = if clave == "estano" { String::new() } else { plaza_id.clone() };
+            p.tablero.apuntar_necesidad(&clave, Necesidad { texto, prioridad, plaza: de, hasta });
+        }
+        for (clave, texto, prioridad, de) in de_faccion {
             p.tablero.apuntar_necesidad(&clave, Necesidad { texto, prioridad, plaza: de, hasta });
         }
     });
@@ -2489,12 +2809,12 @@ async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
     caravanas_comerciales(ctx, plaza).await?;
     pedir_estano(ctx, plaza).await?;
     proponer_trueque(ctx, d, plaza).await?;
-    mercado_y_supervivencia(ctx, plaza).await
+    mercado_y_supervivencia(ctx, d, plaza).await
 }
 
 /// Lo que la plaza quiere guardar de cada bien (milésimas), y por qué: desde el nivel 2, la meta del bronce ([`b::META_BRONCE`]); lo que les falta a sus obras; y de cada
 /// comida que se le gasta, lo de [`b::META_HORAS_DE_COMIDA`]. Nunca más de lo que le cabe. Lo de la meta no se vende y se compra antes que nada.
-pub(crate) fn metas<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &pb::Asentamiento) -> BTreeMap<String, (i64, &'static str)> {
+pub(crate) fn metas<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> BTreeMap<String, (i64, &'static str)> {
     let mut m: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
     if plaza.nivel_actual >= 2 {
         for (bien, n) in b::META_BRONCE {
@@ -2520,6 +2840,33 @@ pub(crate) fn metas<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &pb::Asenta
             let n = gasto * 60 * b::META_HORAS_DE_COMIDA;
             let x = m.entry(r.clone()).or_insert((0, "lo que come su gente"));
             x.0 = x.0.max(n);
+        }
+    }
+    // La capital guarda la tarifa de la tecnología que ya puede adoptar (menos el oro, que no se compra) y algo de lo que un hito pide en ella (el estaño de la aleación).
+    let t = ctx.ahora_ms;
+    let mut subir = |r: &str, n: i64, por: &'static str| {
+        let x = m.entry(r.to_string()).or_insert((0, por));
+        x.0 = x.0.max(n);
+    };
+    let f = &plaza.faccion_id;
+    let (tec, _) = tecnologias(ctx, f);
+    if capital_de(ctx, f).as_deref() == Some(plaza.id.as_str()) {
+        let por_adoptar = tec.aparecidas.iter().filter(|x| !tec.adoptadas.contains(x)).find_map(|id| d.tecnologias.iter().find(|x| x.id == *id));
+        for (r, n) in por_adoptar.and_then(|x| d.tarifas.get(&x.era)).into_iter().flatten().filter(|(r, _)| r != "oro") {
+            subir(r, n * 1000, "adoptar una tecnología");
+        }
+        for (_, faltan) in pendientes(ctx, d, f) {
+            for h in faltan {
+                if let Hito::EnCapital(r) = h {
+                    subir(r, b::RESERVA_DE_HITO * 1000, "el hito de una tecnología");
+                }
+            }
+        }
+    }
+    // El equipo de una escuadra entera de la tropa siguiente, cuando ya tiene su edificio.
+    if let Some(s) = tropa_siguiente(d, plaza, &tec.adoptadas, t).filter(|s| s.pasos.is_empty()) {
+        for (r, falta) in &s.equipo {
+            subir(r, plaza.almacen.get(r).map_or(0, |e| cantidad(e, t)) + falta, "equipar la tropa siguiente");
         }
     }
     for (r, x) in m.iter_mut() {
@@ -2565,7 +2912,7 @@ const MOSTRADOR_VALE_MS: i64 = 12 * 3_600_000;
 async fn proponer_trueque<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
     let unidades = |n: i64| n / 1000 * 1000;
-    let metas = metas(ctx, plaza);
+    let metas = metas(ctx, d, plaza);
     let meta = |r: &str| metas.get(r).map_or(0, |x| x.0);
     // Sobra lo que pasa del excedente sin bajar de su meta; falta lo que no llega a su meta y lo escaso.
     let mut sobra: Vec<(String, i64)> = plaza
@@ -2733,7 +3080,7 @@ async fn caravanas_comerciales<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, pla
 /// Acepta los trueques que le proponen si tiene mercado (sus caravanas llevan su parte) y le sobra lo que tendría que entregar; si no, los rechaza.
 async fn contestar_trueques<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, mercado: bool) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
-    let metas = metas(ctx, plaza);
+    let metas = metas(ctx, d, plaza);
     let valor = |l: &[pb::LineaTrueque]| l.iter().map(|x| d.precio(&x.recurso) * x.cantidad_total as f64).sum::<f64>();
     let duenas: BTreeMap<String, String> = plazas_ajenas(ctx, &plaza.faccion_id).into_iter().map(|(id, f, _)| (id, f)).collect();
     let codicioso = ctx.con_pizarra(|p| p.rey.as_deref().is_some_and(|r| rasgos(r).contains(&Rasgo::Codicioso)));
@@ -2760,7 +3107,7 @@ async fn contestar_trueques<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Da
 
 /// En su mercado: el trueque de supervivencia (lo que baja y no cubre [`HORAS_DE_RESERVA`] se compra a tiempo), y luego vende lo que le sobra y compra lo que le escasea, sin
 /// duplicar órdenes. ponytail: compra en su propio mercado; el trueque con una plaza que lo vende (TypeScript, la pizarra de mostradores) llega con el explorador de plazas.
-async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
     let activas: Vec<String> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
@@ -2776,7 +3123,7 @@ async fn mercado_y_supervivencia<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, p
             _ => None,
         })
         .collect();
-    let metas = metas(ctx, plaza);
+    let metas = metas(ctx, d, plaza);
     let mut recursos: Vec<(&String, &pb::Existencia)> = plaza.almacen.iter().collect();
     recursos.sort_by_key(|(r, _)| (*r).clone());
     for (recurso, e) in recursos {
@@ -2883,5 +3230,142 @@ mod cargos_por_puntos {
         assert_eq!(mejor_para_el_cargo(&p, &r, Some("guerra"), &["h2".into()]).as_deref(), Some("h1"), "sin repetir");
         assert!(!supera(&p, "h2", "h1", Some("guerra")), "45 no pasa de 40 × 1,25");
         assert!(supera(&p, "h2", "h3", Some("guerra")) && !supera(&p, "h3", "h1", Some("guerra")));
+    }
+}
+
+#[cfg(test)]
+mod tecnologias_y_tropas {
+    use super::*;
+    use serde_json::json;
+
+    /// Unos datos de juego con lo justo: la milicia, los honderos y los escaramuzadores; el barracón que sube con la carpintería, la galería y la fundición; la aleación del bronce.
+    fn datos() -> Datos {
+        let tropa = |id: &str, edificio: &str, nivel: u32, escalon: u32, poder: u32, equipo: serde_json::Value| {
+            json!({"id": id, "tecnologia": "hostigamiento_tribal", "edificio": edificio, "nivelRequerido": nivel, "costoEquipo": equipo, "poderBase": poder, "velocidad": 30, "escalon": escalon, "unidadesPorDefecto": 25})
+        };
+        let v = json!({
+            "derivados": {"costo_refundacion": {}, "costo_caravana_fundacion": {}},
+            "reglas": {"territorio": {"separacion_plazas": 1, "exclusion_campamento": 1, "radio_inicial": 1, "techos": [1]}},
+            "documentos": {
+                "Heroe_Y_Tropa": {
+                    "TROPAS_RECLUTABLES": [
+                        tropa("milicia_lanceros", "centroUrbano", 1, 2, 2, json!({"madera": 2})),
+                        tropa("honderos", "galeriaDeTiro", 1, 2, 5, json!({"armaMadera": 1})),
+                        tropa("escaramuzadores_jabalina", "galeriaDeTiro", 2, 3, 8, json!({"armaCobre": 1})),
+                    ],
+                    "RECLUTAMIENTO_ORO_POR_ESCALON": {"2": 2, "3": 4}, "ORO_POR_CABALLO": 5
+                },
+                "Movimiento_Ejercitos": {"MOVIMIENTO": {"radioPuerta": 1, "radioInspeccion": 1}, "LOGISTICA": {"radioEncuentro": 1}},
+                "Generacion_Del_Mundo": {"CAMPAMENTOS_BANDIDOS": {"anillo": {"radioMin": 1, "radioMax": 2}}},
+                "Economia_Construccion": {
+                    "EDIFICIO_CATALOGO": {
+                        "galeriaDeTiro": {"requisitoNivelAsentamientoConstruccion": 2, "niveles": {"1": {}, "2": {"requisitoNivelAsentamiento": 2}, "3": {"requisitoNivelAsentamiento": 3}}},
+                        "barracon": {"requisitoNivelAsentamientoConstruccion": 2, "niveles": {"1": {}, "2": {"requisitoNivelAsentamiento": 2, "requiereEdificio": "carpinteria"}}},
+                        "carpinteria": {"requisitoNivelAsentamientoConstruccion": 2, "niveles": {"1": {}}},
+                        "caballerizas": {"requiereTecnologia": "cria_caballar", "requisitoNivelAsentamientoConstruccion": 2, "niveles": {"1": {}}},
+                        "fundicion": {"requisitoNivelAsentamientoConstruccion": 2, "niveles": {"1": {}, "2": {"requisitoNivelAsentamiento": 2}}}
+                    },
+                    "NIVEL_ASENTAMIENTO": {"requisitos": {}}
+                },
+                "Tecnologia_Aedas": {
+                    "ERAS": {"reinos_palaciales": {"orden": 1}, "crisis_adaptacion": {"orden": 2}},
+                    "TARIFA_ADOPCION": {"reinos_palaciales": {"oro": 100, "madera": 200}},
+                    "TECNOLOGIAS": {
+                        "metalurgia_cobre": {"nombre": "Metalurgia del cobre", "era": "reinos_palaciales", "logro": {"contador": "extraido.cobre", "porPlaza": 1000}, "hito": [{"tipo": "edificio", "edificio": "fundicion"}]},
+                        "aleacion_bronce": {"nombre": "Aleación del bronce", "era": "reinos_palaciales",
+                            "logro": {"contador": "extraido.cobre", "porPlaza": 2000, "ademas": {"contador": "extraido.estano", "porPlaza": 1000}},
+                            "hito": [{"tipo": "edificio", "edificio": "fundicion", "nivelInterno": 2}, {"tipo": "recursoEnCapital", "recurso": "estano"}]},
+                        "carpinteria_militar": {"nombre": "Carpintería militar", "era": "crisis_adaptacion", "logro": {"contador": "conquistas.conMurallaCompleta", "umbral": 1}, "hito": []}
+                    }
+                }
+            }
+        });
+        Datos::desde_json(&v).expect("datos de prueba")
+    }
+
+    fn plaza(nivel: u32, edificios: &[(&str, u32)], almacen: &[(&str, i64)]) -> pb::Asentamiento {
+        pb::Asentamiento {
+            id: "p-1".into(),
+            nivel_actual: nivel,
+            edificios: edificios
+                .iter()
+                .enumerate()
+                .map(|(i, (tipo, n))| pb::Edificio { id: format!("e-{i}"), tipo: tipo.to_string(), nivel_interno: Some(*n), estado: EstadoEdificio::EdificioActivo as i32, ..Default::default() })
+                .collect(),
+            almacen: almacen
+                .iter()
+                .map(|(r, n)| (r.to_string(), pb::Existencia { cantidad: Some(pb::Ritmo { valor_en_t0: n * 1000, ..Default::default() }), capacidad: 1_000_000_000, ..Default::default() }))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn el_catalogo_se_lee_con_su_era_su_hito_su_logro_y_la_tarifa() {
+        let d = datos();
+        let a = d.tecnologias.iter().find(|x| x.id == "aleacion_bronce").unwrap();
+        assert_eq!(a.hito, vec![Hito::Edificio("fundicion".into(), 2), Hito::EnCapital("estano".into())]);
+        assert_eq!(a.logro, vec![("extraido.cobre".into(), 2000, true), ("extraido.estano".into(), 1000, true)]);
+        assert_eq!(d.tecnologias.last().unwrap().id, "carpinteria_militar", "las de la Era II, detrás");
+        assert_eq!(d.tarifas[&1], vec![("madera".to_string(), 200), ("oro".to_string(), 100)]);
+        let h = d.tropas.iter().find(|x| x.id == "honderos").unwrap();
+        assert_eq!((h.oro, h.equipo.clone(), h.unidades), (2, vec![("armaMadera".to_string(), 1)], 25));
+        assert_eq!(d.tropas.iter().find(|x| x.id == "milicia_lanceros").unwrap().oro, 0, "la milicia del Centro Urbano no paga oro");
+    }
+
+    #[test]
+    fn para_un_edificio_a_un_nivel_levanta_o_mejora_y_antes_lo_que_pide_la_mejora() {
+        let d = datos();
+        let pasos = |p: &pb::Asentamiento, tipo: &str, n: u32| {
+            let mut v = Vec::new();
+            pasos_para(&d, p, &[], tipo, n, &mut v);
+            v
+        };
+        let p = plaza(2, &[("fundicion", 1), ("barracon", 1)], &[]);
+        assert_eq!(pasos(&p, "fundicion", 2), vec![Paso::Mejorar("e-0".into(), "fundicion".into(), 2)], "la aleación del bronce pide la fundición a 2");
+        assert_eq!(pasos(&p, "barracon", 2), vec![Paso::Levantar("carpinteria".into())], "el barracón 2 pide antes la carpintería");
+        assert!(pasos(&p, "fundicion", 1).is_empty(), "ya la tiene");
+        assert_eq!(pasos(&p, "caballerizas", 1), vec![Paso::Falta("cria_caballar para levantar caballerizas".into())]);
+        assert_eq!(pasos(&plaza(1, &[], &[]), "galeriaDeTiro", 1), vec![Paso::Falta("la plaza a nivel 2 para levantar galeriaDeTiro".into())]);
+        assert_eq!(pasos(&plaza(2, &[("galeriaDeTiro", 2)], &[]), "galeriaDeTiro", 3), vec![Paso::Falta("la plaza a nivel 3 para subir galeriaDeTiro a 3".into())]);
+        let mut en_obra = plaza(2, &[("fundicion", 1)], &[]);
+        en_obra.edificios[0].estado = EstadoEdificio::EdificioEnConstruccion as i32;
+        assert!(pasos(&en_obra, "fundicion", 2).is_empty(), "en obra, espera");
+    }
+
+    #[test]
+    fn la_tropa_siguiente_es_la_mas_cercana_por_encima_de_la_que_ya_paga() {
+        let d = datos();
+        let sabe = ["hostigamiento_tribal".to_string()];
+        // Con madera para la milicia: la siguiente son los honderos, que piden la galería, sus armas de madera y su oro.
+        let p = plaza(2, &[("centroUrbano", 1)], &[("madera", 100)]);
+        let s = tropa_siguiente(&d, &p, &sabe, 0).unwrap();
+        assert_eq!(s.tropa.id, "honderos");
+        assert_eq!(s.pasos, vec![Paso::Levantar("galeriaDeTiro".into())]);
+        assert_eq!(s.texto(), "levantar galeriaDeTiro, 25 de armaMadera, 50 de oro");
+        // Con la galería y oro, solo le faltan las armas: es lo que el tesorero guarda (y compra).
+        let p = plaza(2, &[("centroUrbano", 1), ("galeriaDeTiro", 1)], &[("madera", 100), ("oro", 500)]);
+        let s = tropa_siguiente(&d, &p, &sabe, 0).unwrap();
+        assert_eq!((s.tropa.id.as_str(), s.pasos.len(), s.equipo.clone()), ("honderos", 0, vec![("armaMadera".to_string(), 25_000)]));
+        // Con todo para los honderos, los escaramuzadores: la galería a nivel 2 (y sus armas de cobre).
+        let p = plaza(2, &[("centroUrbano", 1), ("galeriaDeTiro", 1)], &[("madera", 100), ("oro", 500), ("armaMadera", 30)]);
+        let s = tropa_siguiente(&d, &p, &sabe, 0).unwrap();
+        assert_eq!((s.tropa.id.as_str(), s.pasos), ("escaramuzadores_jabalina", vec![Paso::Mejorar("e-1".into(), "galeriaDeTiro".into(), 2)]));
+        // Sin la tecnología de los honderos, ninguna tropa por encima de la milicia... que tampoco sabe hacer: no hay siguiente.
+        assert!(tropa_siguiente(&d, &plaza(2, &[("centroUrbano", 1)], &[("madera", 100)]), &[], 0).is_none());
+    }
+
+    #[test]
+    fn el_logro_pendiente_se_reconoce_por_su_umbral_de_ahora() {
+        let d = datos();
+        let tec = |id: &str| d.tecnologias.iter().find(|x| x.id == id).unwrap();
+        let pendiente = |c: &str, umbral| pb::LogroPendiente { contador: c.into(), umbral };
+        let mut e = pb::EstadoTecnologia { plazas: 3, ..Default::default() };
+        e.contadores.insert("extraido.cobre".into(), 1200);
+        e.logros_pendientes = vec![pendiente("extraido.cobre", 3000), pendiente("extraido.cobre", 6000), pendiente("extraido.estano", 3000)];
+        assert_eq!(texto_del_logro(tec("metalurgia_cobre"), Some(&e)).as_deref(), Some("extraido.cobre 1200 de 3000"));
+        assert_eq!(texto_del_logro(tec("aleacion_bronce"), Some(&e)).as_deref(), Some("extraido.cobre 1200 de 6000 y extraido.estano 0 de 3000"));
+        e.logros_pendientes.remove(0);
+        assert_eq!(texto_del_logro(tec("metalurgia_cobre"), Some(&e)), None, "cumplido el del cobre, solo le falta el hito");
     }
 }

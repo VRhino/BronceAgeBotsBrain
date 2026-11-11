@@ -146,6 +146,11 @@ impl<C: Cerebro + ?Sized> Contexto<'_, C> {
     }
 
     /// Como [`Puerto::actuar`], pero tras un rechazo no se reintenta la misma `clave` hasta pasados `espera_ms` de mundo (`None`: se dejó sin intentar). El rechazo es información.
+    /// ¿Espera aún la orden `clave` tras un rechazo?
+    pub fn esperando(&self, clave: &str) -> bool {
+        self.esperas.get(clave).is_some_and(|&hasta| hasta > self.ahora_ms)
+    }
+
     pub async fn intentar(&mut self, clave: &str, cuerpo: O, espera_ms: i64) -> Result<Option<ResultadoOrden>, Fallo> {
         if self.esperas.get(clave).is_some_and(|&hasta| hasta > self.ahora_ms) {
             return Ok(None);

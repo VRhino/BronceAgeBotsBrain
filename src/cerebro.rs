@@ -116,6 +116,8 @@ pub struct Pizarra {
     pub(crate) plazas_propias: Option<usize>,
     /// Dónde reside cada bot de la Facción: cada uno apunta la suya al pensar (lo que la Facción ve de una plaza ajena a su interior no lleva quién vive en ella).
     pub(crate) residencias: BTreeMap<String, String>,
+    /// Los soldados propios de cada bot de la Facción: cada uno apunta los suyos al reclutar (las escuadras de un compañero no se ven).
+    pub(crate) soldados: BTreeMap<String, u32>,
     /// Cuándo acabó el último explorador su vuelta al anillo de cada campamento.
     explorado: BTreeMap<String, i64>,
     /// Quién está dentro de qué campamento, listo para salir a cazar, con el poder de su leva y hasta cuándo vale.
@@ -191,6 +193,12 @@ fn logro_de_hecho(h: &pb::EventoDominio) -> Option<(&'static str, &'static str, 
         "pueblo.completado" | "avanzada.completada" => ("obra_terminada", "obras", pt::OBRA_TERMINADA, format!("termina una obra de {donde}")),
         "comercio.trueque_cumplido" => ("trueque_cumplido", "comercio", pt::TRUEQUE_CUMPLIDO, "cumple un trueque".into()),
         "comercio.caravana_en_casa" => ("caravana_en_casa", "comercio", pt::CARAVANA_EN_CASA, "trae una caravana a casa".into()),
+        // Lo oye la capital, sin héroes: el logro es de la Facción.
+        "tecnologia.aparece" => match &h.tipado {
+            Some(pb::evento_dominio::Tipado::TecnologiaAparecida(x)) if x.primera => ("tecnologia_descubierta", "obras", pt::TECNOLOGIA_DESCUBIERTA, format!("descubre {}, la primera del mundo", x.tecnologia_id)),
+            Some(pb::evento_dominio::Tipado::TecnologiaAparecida(x)) => ("tecnologia_aparecida", "obras", pt::TECNOLOGIA_APARECIDA, format!("le aparece {}", x.tecnologia_id)),
+            _ => return None,
+        },
         _ => return None,
     })
 }

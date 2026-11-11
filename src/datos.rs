@@ -19,6 +19,42 @@ pub struct Tropa {
     pub nivel_edificio: u32,
     /// La tecnología que la desbloquea.
     pub tecnologia: Option<String>,
+    /// El equipo por soldado (`costoEquipo`) y el oro por soldado (`RECLUTAMIENTO_ORO_POR_ESCALON` más los caballos; la milicia del Centro Urbano no paga oro), en unidades.
+    pub equipo: Vec<(String, i64)>,
+    pub oro: i64,
+    /// Los soldados de una escuadra entera (`unidadesPorDefecto`).
+    pub unidades: u32,
+}
+
+/// Una condición del hito de una tecnología (`TECNOLOGIAS.<id>.hito`, Tecnologia_Aedas §3.1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hito {
+    /// Un edificio activo en alguna plaza de la Facción, con al menos ese nivel interno.
+    Edificio(String, u32),
+    /// Otra tecnología, adoptada.
+    Tecnologia(String),
+    /// Algo de ese recurso en el almacén de la capital.
+    EnCapital(String),
+    /// La capital a ese nivel y con ese edificio.
+    Capital(u32, String),
+    /// Un yacimiento de ese recurso en la zona de alguna plaza.
+    Yacimiento(String),
+}
+
+/// Una tecnología del catálogo: su Era (`ERAS.<era>.orden`), su hito y los contadores del servidor de su logro.
+pub struct Tecnologia {
+    pub id: String,
+    pub nombre: String,
+    pub era: u32,
+    pub hito: Vec<Hito>,
+    /// Las partes del logro del servidor: el contador, su cifra y si es por plaza viva del mundo (`porPlaza`) o fija (`umbral`).
+    pub logro: Vec<(String, i64, bool)>,
+}
+
+/// Lo que pide mejorar un edificio a un nivel interno (`niveles.<n>`): el nivel de la plaza y, si lo trae, otro edificio a cierto nivel.
+pub struct Mejora {
+    pub nivel_plaza: u32,
+    pub edificio: Option<(String, u32)>,
 }
 
 /// Lo que pide subir a un nivel (`NIVEL_ASENTAMIENTO.requisitos`).
@@ -78,6 +114,14 @@ pub struct Datos {
     /// El precio base de cada bien, en oro por unidad: las materias primas del motor (`PRECIO_BASE`) y, de los manufacturados, lo que cuesta su receta más barata a precio
     /// base, en cadena (como `comercio::precio`). El oro no cotiza.
     pub precios: BTreeMap<String, f64>,
+    /// Las tecnologías, por Era; el orden de cada Era por su id; lo que cuesta adoptar una de cada Era (`TARIFA_ADOPCION`, por orden de Era, en unidades).
+    pub tecnologias: Vec<Tecnologia>,
+    pub eras: HashMap<String, u32>,
+    pub tarifas: HashMap<u32, Vec<(String, i64)>>,
+    /// La tecnología que pide levantar un edificio (`requiereTecnologia`: las Caballerizas piden la cría caballar).
+    pub tecnologia_de_edificio: HashMap<String, String>,
+    /// Lo que pide cada nivel interno de cada edificio.
+    pub mejoras: HashMap<(String, u32), Mejora>,
 }
 
 /// Los precios de los manufacturados a partir de los de `base` y de las `recetas` (`produce`, lo que consume por unidad): la más barata, resuelta en cadena (un lingote de
@@ -118,15 +162,23 @@ impl Datos {
         let velocidad = catalogo.iter().filter_map(|t| Some((t["id"].as_str()?.to_string(), t["velocidad"].as_f64()?))).collect();
         let logistica = &d["Movimiento_Ejercitos"]["LOGISTICA"];
         let marcha_sobre_parada = logistica["factorConsumoEnMarcha"].as_f64().unwrap_or(1.0) / logistica["factorConsumoEstacionado"].as_f64().filter(|f| *f > 0.0).unwrap_or(1.0);
+        let ht = &d["Heroe_Y_Tropa"];
+        let por_caballo = ht["ORO_POR_CABALLO"].as_i64().unwrap_or(0);
         let tropas = catalogo
             .iter()
             .filter_map(|t| {
+                let escalon = t["escalon"].as_u64()? as u32;
+                let edificio: String = t["edificio"].as_str()?.into();
+                let oro = if edificio == "centroUrbano" { 0 } else { ht["RECLUTAMIENTO_ORO_POR_ESCALON"][escalon.to_string()].as_i64().unwrap_or(0) + t["caballos"].as_i64().unwrap_or(0) * por_caballo };
                 Some(Tropa {
                     id: t["id"].as_str()?.into(),
-                    edificio: t["edificio"].as_str()?.into(),
-                    escalon: t["escalon"].as_u64()? as u32,
+                    edificio,
+                    escalon,
                     nivel_edificio: t["nivelRequerido"].as_u64().unwrap_or(1) as u32,
                     tecnologia: t["tecnologia"].as_str().map(String::from),
+                    equipo: t["costoEquipo"].as_object().into_iter().flatten().filter_map(|(r, n)| Some((r.clone(), n.as_i64()?))).collect(),
+                    oro,
+                    unidades: t["unidadesPorDefecto"].as_u64().unwrap_or(0) as u32,
                 })
             })
             .collect();
@@ -165,6 +217,55 @@ impl Datos {
             .filter_map(|r| Some((r["produce"].as_str()?.to_string(), r["consumePorUnidad"].as_object()?.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect())))
             .collect();
         let precios = precios_con_derivados(&base, &recetas);
+        let ta = &d["Tecnologia_Aedas"];
+        let eras: HashMap<String, u32> = ta["ERAS"].as_object().into_iter().flatten().filter_map(|(e, x)| Some((e.clone(), x["orden"].as_u64()? as u32))).collect();
+        let tarifas = ta["TARIFA_ADOPCION"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(e, x)| Some((*eras.get(e)?, x.as_object()?.iter().filter_map(|(r, n)| Some((r.clone(), n.as_i64()?))).collect())))
+            .collect();
+        let mut tecnologias: Vec<Tecnologia> = ta["TECNOLOGIAS"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(id, x)| {
+                let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+                let hito = x["hito"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| {
+                        Some(match h["tipo"].as_str()? {
+                            "edificio" => Hito::Edificio(s(&h["edificio"]), h["nivelInterno"].as_u64().unwrap_or(1) as u32),
+                            "tecnologia" => Hito::Tecnologia(s(&h["id"])),
+                            "recursoEnCapital" => Hito::EnCapital(s(&h["recurso"])),
+                            "capitalEnNivel" => Hito::Capital(h["nivel"].as_u64().unwrap_or(1) as u32, s(&h["conEdificio"])),
+                            "yacimientoEnTerritorio" => Hito::Yacimiento(s(&h["recurso"])),
+                            _ => return None,
+                        })
+                    })
+                    .collect();
+                let l = &x["logro"];
+                let logro = [l, &l["ademas"]]
+                    .into_iter()
+                    .filter_map(|p| Some((p["contador"].as_str()?.to_string(), p["porPlaza"].as_i64().or(p["umbral"].as_i64())?, p["porPlaza"].is_i64())))
+                    .collect();
+                Tecnologia { id: id.clone(), nombre: s(&x["nombre"]), era: eras.get(&s(&x["era"])).copied().unwrap_or(1), hito, logro }
+            })
+            .collect();
+        tecnologias.sort_by_key(|t| (t.era, t.id.clone()));
+        let catalogo_edificios = eco["EDIFICIO_CATALOGO"].as_object().ok_or_else(|| falta("EDIFICIO_CATALOGO"))?;
+        let tecnologia_de_edificio = catalogo_edificios.iter().filter_map(|(t, e)| Some((t.clone(), e["requiereTecnologia"].as_str()?.to_string()))).collect();
+        let mejoras = catalogo_edificios
+            .iter()
+            .flat_map(|(t, e)| {
+                e["niveles"].as_object().into_iter().flatten().filter_map(move |(n, x)| {
+                    let edificio = x["requiereEdificio"].as_str().map(|r| (r.to_string(), x["requiereEdificioNivel"].as_u64().unwrap_or(1) as u32));
+                    Some(((t.clone(), n.parse().ok()?), Mejora { nivel_plaza: x["requisitoNivelAsentamiento"].as_u64().unwrap_or(1) as u32, edificio }))
+                })
+            })
+            .collect();
         let anillo = &d["Generacion_Del_Mundo"]["CAMPAMENTOS_BANDIDOS"]["anillo"];
         let territorio = &v["reglas"]["territorio"];
         Ok(Self {
@@ -194,6 +295,11 @@ impl Datos {
             avanzada_nivel_madre: avanzadas["nivelMadre"]["atalaya"].as_u64().unwrap_or(2) as u32,
             avanzadas_por_nivel: avanzadas["cupoPorNivelDeLaMadre"].as_u64().unwrap_or(1) as usize,
             precios,
+            tecnologias,
+            eras,
+            tarifas,
+            tecnologia_de_edificio,
+            mejoras,
         })
     }
 

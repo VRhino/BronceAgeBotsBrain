@@ -183,6 +183,10 @@ pub mod puntos {
     pub const OBRA_TERMINADA: u64 = 10;
     pub const TRUEQUE_CUMPLIDO: u64 = 5;
     pub const CARAVANA_EN_CASA: u64 = 1;
+    /// Cuando a la Facción le aparece una tecnología.
+    pub const TECNOLOGIA_APARECIDA: u64 = 10;
+    /// Cuando la Facción es la primera del mundo en tener una tecnología.
+    pub const TECNOLOGIA_DESCUBIERTA: u64 = 30;
 }
 /// La clase de cada bien, para el tesorero: lo que se come cada día, la comida de lujo (hace crecer a artesanos y nobleza, y se puede dejar de comer para venderla), el
 /// material de obra, el mineral, los lingotes, las armas y el oro. Lo que no está aquí es materia prima.
@@ -210,3 +214,16 @@ pub const TRUEQUE_VALOR_MINIMO: f64 = 0.9;
 /// La comida de lujo deja de comerse (para venderla) cuando a la plaza le falta oro (por debajo de esta parte de su capacidad) y le sobra de ella (por encima de la otra).
 pub const LUJO_PAUSA_ORO: f64 = 0.2;
 pub const LUJO_PAUSA_SOBRA: f64 = 0.5;
+/// La prioridad de cada tecnología para el tablero de necesidades y para el Gobernador que levanta su hito (1 primero): el bronce antes que nada (sin él no hay nivel 3),
+/// luego lo que abre tropas y la cantería. Las que no están, 3.
+pub const PRIORIDAD_TECNOLOGIA: &[(&str, u8)] = &[
+    ("aleacion_bronce", 1), ("metalurgia_cobre", 1),
+    ("escudos_ligeros", 2), ("armamento_palacial", 2), ("arqueria_palacial", 2), ("cria_caballar", 2), ("canteria", 2),
+];
+pub fn prioridad_tecnologia(id: &str) -> u8 {
+    PRIORIDAD_TECNOLOGIA.iter().find(|(t, _)| *t == id).map_or(3, |(_, p)| *p)
+}
+/// Por debajo de esta parte de su cupo, la guarnición de una plaza es una necesidad.
+pub const GUARNICION_MINIMA: f64 = 0.5;
+/// Lo que guarda la capital de un recurso que pide el hito de una tecnología (el estaño de la aleación), en unidades.
+pub const RESERVA_DE_HITO: i64 = 10;

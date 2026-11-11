@@ -144,8 +144,15 @@ pub const UNION_CONTRA_DOMINIO_POR_HORA: f64 = 0.125;
 /// Lo que vale «estoy dentro del campamento y listo para salir» en la pizarra de un bot sin plaza: lo renueva cada vez que piensa, así que con más se fían de compañeros
 /// que ya se fueron, y los bandidos reaparecen cada 2 h.
 pub const LISTO_MS: i64 = 10 * 60_000;
-/// Al elegir dónde fundar, se prefiere un sitio con un yacimiento de cobre a esta distancia: la zona de una plaza de nivel 2, donde ya puede marcar su mina.
-pub const COBRE_EN_ZONA: i64 = 15_000;
+/// Al elegir dónde fundar, cuentan los yacimientos a esta distancia del sitio: la zona de una plaza de nivel 2, donde ya puede marcar su pueblo.
+pub const NODO_EN_ZONA: i64 = 15_000;
+/// Lo que vale para fundar al lado de cada tipo de yacimiento que la Facción conoce (su base de yacimientos), por lo que necesita para sus metas: el estaño y el cobre del
+/// bronce (sin él no hay nivel 3), la piedra de las obras, el hierro de la Era II y el oro. Cada tipo cuenta una vez por sitio, dividido entre 1 + los pueblos que la
+/// Facción ya saca de él.
+pub const PESO_NODO_PARA_FUNDAR: &[(&str, f64)] = &[("estano", 5.0), ("cobre", 4.0), ("piedra", 2.0), ("hierro", 1.0), ("oro", 1.0)];
+/// Con una escuadra propia ya, un bot no recluta más mientras su plaza no tenga los pesants que pide su subida siguiente (reclutar gasta población: M9). Con `false`,
+/// completa sus tropas aunque retrase el ascenso.
+pub const LEVA_ESPERA_AL_ASCENSO: bool = true;
 /// Lo que dura una necesidad en el tablero de la Facción si ninguna plaza la vuelve a apuntar.
 pub const NECESIDAD_VALE_MS: i64 = 30 * 60_000;
 /// Sin cicatriz de saqueo, una plaza guarnece sus pueblos sin guarnición solo con al menos tantas escuadras libres (deja el resto en casa).

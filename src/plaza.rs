@@ -1101,8 +1101,9 @@ fn tropa_siguiente<'d>(d: &'d Datos, plaza: &pb::Asentamiento, adoptadas: &[Stri
 
 // ───────────────────────────── Residente ─────────────────────────────
 
-/// Recluta (o repone) una escuadra de la mejor tropa que su plaza sepa hacer y pueda pagar: la de escalón (y poder) más alto con su edificio activo a su nivel, su tecnología
-/// adoptada y en el almacén el equipo y el oro de lo que le falta; si el servidor rechaza una (la población), prueba la siguiente en el turno de después.
+/// La meta de cada bot es una escuadra entera de cada tropa que su plaza sabe hacer (las que sobran van a las guarniciones): recluta (o repone), una por turno, la mejor que
+/// le falte y pueda pagar (la de escalón y poder más altos con su edificio activo a su nivel, su tecnología adoptada y en el almacén el equipo y el oro de lo que le falta);
+/// si el servidor rechaza una (la población), prueba la siguiente en el turno de después.
 async fn reclutar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
     let (tec, _) = tecnologias(ctx, &plaza.faccion_id);
@@ -1112,16 +1113,18 @@ async fn reclutar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
             _ => None,
         })
         .collect();
+    let ya = |id: &str| mias.iter().filter(|(x, _)| x == id).map(|(_, n)| *n).max().unwrap_or(0);
+    let tropas = tropas_por_orden(d, &tec.adoptadas);
+    let por_completar = tropas.iter().filter(|x| activo_a(plaza, &x.edificio, x.nivel_edificio) && ya(&x.id) < x.unidades).count();
     let (yo, soldados) = (ctx.yo.to_string(), mias.iter().map(|(_, n)| n).sum::<u32>());
-    ctx.con_pizarra(|p| p.soldados.insert(yo, soldados));
+    ctx.con_pizarra(|p| p.soldados.insert(yo, (soldados, por_completar)));
     // Reclutar gasta la población que pide el ascenso (M9): con una escuadra propia ya, no recluta mientras la plaza no tenga los pesants de la subida siguiente.
     let pesants = plaza.poblacion.as_ref().and_then(|p| p.pesants.as_ref()).map_or(0, |r| r.valor_en_t0);
-    if !mias.is_empty() && d.requisitos.get(&(plaza.nivel_actual + 1)).is_some_and(|r| pesants < r.pesants) {
+    if b::LEVA_ESPERA_AL_ASCENSO && !mias.is_empty() && d.requisitos.get(&(plaza.nivel_actual + 1)).is_some_and(|r| pesants < r.pesants) {
         return Ok(());
     }
-    for x in tropas_por_orden(d, &tec.adoptadas) {
-        let ya = mias.iter().filter(|(id, _)| *id == x.id).map(|(_, n)| *n).max().unwrap_or(0);
-        let faltan = x.unidades.saturating_sub(ya);
+    for x in tropas {
+        let faltan = x.unidades.saturating_sub(ya(&x.id));
         let clave = format!("reclutar:{}", x.id);
         if faltan == 0 || !activo_a(plaza, &x.edificio, x.nivel_edificio) || ctx.esperando(&clave) || falta_para(x, plaza, faltan, t) != (Vec::new(), 0) {
             continue;
@@ -1477,9 +1480,19 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
             nuevas.push((format!("tropa:{}", plaza.id), format!("Para reclutar {} en {}: {que}", s.tropa.id, plaza.id), 3));
         }
     }
-    let sin_tropa = ctx.con_pizarra(|p| plaza.casas_compradas.iter().filter(|h| p.soldados.get(*h) == Some(&0)).count());
+    let (sin_tropa, por_completar) = ctx.con_pizarra(|p| {
+        let de: Vec<(u32, usize)> = plaza.casas_compradas.iter().filter_map(|h| p.soldados.get(h).copied()).collect();
+        (de.iter().filter(|(n, _)| *n == 0).count(), de.iter().map(|(_, k)| k).sum::<usize>())
+    });
+    let mut que: Vec<String> = Vec::new();
     if sin_tropa > 0 {
-        nuevas.push((format!("ejercito:{}", plaza.id), format!("Reclutar en {}: {sin_tropa} residentes sin tropa", plaza.id), 2));
+        que.push(format!("{sin_tropa} residentes sin tropa"));
+    }
+    if por_completar > 0 {
+        que.push(format!("{por_completar} escuadras por completar"));
+    }
+    if !que.is_empty() {
+        nuevas.push((format!("ejercito:{}", plaza.id), format!("Reclutar en {}: {}", plaza.id, que.join(" y ")), if sin_tropa > 0 { 2 } else { 3 }));
     }
     let dentro: u32 = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {

@@ -116,8 +116,9 @@ pub struct Pizarra {
     pub(crate) plazas_propias: Option<usize>,
     /// Dónde reside cada bot de la Facción: cada uno apunta la suya al pensar (lo que la Facción ve de una plaza ajena a su interior no lleva quién vive en ella).
     pub(crate) residencias: BTreeMap<String, String>,
-    /// Los soldados propios de cada bot de la Facción: cada uno apunta los suyos al reclutar (las escuadras de un compañero no se ven).
-    pub(crate) soldados: BTreeMap<String, u32>,
+    /// Los soldados propios de cada bot de la Facción y las escuadras que le faltan (una de cada tropa que su plaza sabe hacer): cada uno apunta lo suyo al reclutar (las
+    /// escuadras de un compañero no se ven).
+    pub(crate) soldados: BTreeMap<String, (u32, usize)>,
     /// Cuándo acabó el último explorador su vuelta al anillo de cada campamento.
     explorado: BTreeMap<String, i64>,
     /// Quién está dentro de qué campamento, listo para salir a cazar, con el poder de su leva y hasta cuándo vale.
@@ -1332,12 +1333,40 @@ pub(crate) async fn sitio_para_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, 
             _ => None,
         })
         .collect();
-    // Mejor un sitio verde (bosque y piedra: sin bosque la plaza no paga el mantenimiento y cae en ruinas) con cobre que su zona alcance a nivel 2 (sin cobre no hay
-    // fundición ni bronce); si no, verde; si no aparece, uno que solo sea fundable.
+    // Mejor un sitio verde (bosque y piedra: sin bosque la plaza no paga el mantenimiento y cae en ruinas) y, de los verdes, el que más vale por los yacimientos que la
+    // Facción conoce en su zona y necesita ([`valor_del_sitio`]); sin ninguno que valga, uno verde con cobre en su zona (sin cobre no hay fundición ni bronce); si no,
+    // verde; si no aparece, uno que solo sea fundable.
     let candidatos: Vec<Punto> = (0..128).map(|_| punto_en_anillo(ctx, centro, radios)).filter(|p| mapa.fundable(p, &plazas, d.separacion_plazas, d.exclusion_campamento, d.bosque_denso)).collect();
-    let verde = |p: &&Punto| mapa.viable(p, d.radio_inicial, d.techo_nivel_1);
-    let con_cobre = |p: &&Punto| mapa.nodos.iter().any(|(_, tipo, q)| tipo == "cobre" && distancia(q, p) <= balance::COBRE_EN_ZONA);
-    Ok(candidatos.iter().find(|p| verde(p) && con_cobre(p)).or(candidatos.iter().find(verde)).or(candidatos.first()).cloned())
+    let verdes: Vec<&Punto> = candidatos.iter().filter(|p| mapa.viable(p, d.radio_inicial, d.techo_nivel_1)).collect();
+    let f = ctx.faccion().unwrap_or_default();
+    let mias: Vec<String> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Asentamiento(a) if a.faccion_id == f => Some(a.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let sacados: Vec<String> = entidades(ctx.puerto.observar())
+        .filter_map(|c| match c {
+            Cuerpo::Pueblo(p) if mias.contains(&p.asentamiento_madre_id) => mapa.nodos.iter().find(|(id, ..)| *id == p.nodo_id).map(|(_, tipo, _)| tipo.clone()),
+            _ => None,
+        })
+        .collect();
+    let conocidos: Vec<(String, Punto)> = ctx.con_pizarra(|p| p.nodos.values().map(|(tipo, x, y, _)| (tipo.clone(), Punto { x: *x, y: *y })).collect());
+    let mejor = verdes.iter().map(|p| (valor_del_sitio(p, &conocidos, &sacados), *p)).filter(|(v, _)| *v > 0.0).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, p)| p);
+    let con_cobre = |p: &&&Punto| mapa.nodos.iter().any(|(_, tipo, q)| tipo == "cobre" && distancia(q, p) <= balance::NODO_EN_ZONA);
+    Ok(mejor.or(verdes.iter().find(con_cobre).copied()).or(verdes.first().copied()).or(candidatos.first()).cloned())
+}
+
+/// Lo que vale fundar en `sitio` por los yacimientos `conocidos` (tipo y dónde) a [`balance::NODO_EN_ZONA`]: cada tipo una vez, con su peso
+/// ([`balance::PESO_NODO_PARA_FUNDAR`]) entre 1 + los pueblos que la Facción ya saca de él (`sacados`, un tipo por pueblo).
+fn valor_del_sitio(sitio: &Punto, conocidos: &[(String, Punto)], sacados: &[String]) -> f64 {
+    let mut tipos: Vec<&str> = conocidos.iter().filter(|(_, q)| distancia(q, sitio) <= balance::NODO_EN_ZONA).map(|(t, _)| t.as_str()).collect();
+    tipos.sort();
+    tipos.dedup();
+    tipos
+        .into_iter()
+        .filter_map(|t| balance::PESO_NODO_PARA_FUNDAR.iter().find(|(x, _)| *x == t).map(|(_, peso)| peso / (1 + sacados.iter().filter(|s| *s == t).count()) as f64))
+        .sum()
 }
 
 /// Entre los sitios para fundar que encuentra y a los que `poder` llega sin que lo pare el peor bandido del camino, el del camino con menos bandidos conocidos a su paso.
@@ -1514,5 +1543,19 @@ mod logros {
         assert_eq!((puntos_de(&vuelta, "h1", None), vuelta.logros.len()), (10, 1));
         let viejo = Bot::cargar(&serde_json::to_value(&p.libro).unwrap());
         assert!(viejo.puntos.is_empty(), "un registro de antes se sigue leyendo");
+    }
+}
+
+#[cfg(test)]
+mod fundar_junto_a_lo_que_hace_falta {
+    use super::*;
+
+    #[test]
+    fn el_sitio_vale_por_los_tipos_que_conoce_en_su_zona_y_menos_los_que_ya_saca() {
+        let p = |x| Punto { x, y: 0 };
+        let conocidos = vec![("estano".to_string(), p(10_000)), ("cobre".to_string(), p(-10_000)), ("cobre".to_string(), p(-12_000)), ("piedra".to_string(), p(40_000))];
+        assert_eq!(valor_del_sitio(&p(0), &conocidos, &[]), 9.0, "estaño 5 y cobre 4 (una vez); la piedra queda fuera de la zona");
+        assert_eq!(valor_del_sitio(&p(0), &conocidos, &["cobre".into()]), 7.0, "con una mina de cobre ya, el cobre vale la mitad");
+        assert_eq!(valor_del_sitio(&p(100_000), &conocidos, &[]), 0.0, "nada que conozca cerca");
     }
 }

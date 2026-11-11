@@ -155,8 +155,6 @@ pub const PESO_NODO_PARA_FUNDAR: &[(&str, f64)] = &[("estano", 5.0), ("cobre", 4
 pub const LEVA_ESPERA_AL_ASCENSO: bool = true;
 /// Lo que dura una necesidad en el tablero de la Facción si ninguna plaza la vuelve a apuntar.
 pub const NECESIDAD_VALE_MS: i64 = 30 * 60_000;
-/// Sin cicatriz de saqueo, una plaza guarnece sus pueblos sin guarnición solo con al menos tantas escuadras libres (deja el resto en casa).
-pub const ESCUADRAS_PARA_GUARNECER: usize = 3;
 /// El rumor de las vetas de estaño de la taberna: lo que cuesta (el motor, `INTEL.rumores.vetasEstano.oro`; si cambia, rechaza con `intel.sin_oro`), el oro que la plaza se guarda
 /// además, y cada cuánto lo vuelve a intentar cada plaza.
 pub const RUMOR_ESTANO_ORO: i64 = 80;
@@ -234,3 +232,6 @@ pub fn prioridad_tecnologia(id: &str) -> u8 {
 pub const GUARNICION_MINIMA: f64 = 0.5;
 /// Lo que guarda la capital de un recurso que pide el hito de una tecnología (el estaño de la aleación), en unidades.
 pub const RESERVA_DE_HITO: i64 = 10;
+/// Un bot sin plaza vuelve a dar la vuelta al anillo de su campamento en busca de bandidos nuevos cuando la última vuelta (de cualquiera) acabó hace más que esto: siempre
+/// hay uno mirando, para fundar cuanto antes.
+pub const EXPLORAR_ANILLO_CADA_MS: i64 = 5 * 60_000;

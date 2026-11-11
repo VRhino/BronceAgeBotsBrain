@@ -122,6 +122,9 @@ pub struct Datos {
     pub tecnologia_de_edificio: HashMap<String, String>,
     /// Lo que pide cada nivel interno de cada edificio.
     pub mejoras: HashMap<(String, u32), Mejora>,
+    /// El Liderazgo de un héroe sin el suyo propio (`LIDERAZGO.base`) y el que compromete una escuadra por el escalón de su tropa (`costePorEscalon`).
+    pub liderazgo: u32,
+    pub coste_liderazgo: HashMap<u32, u32>,
 }
 
 /// Los precios de los manufacturados a partir de los de `base` y de las `recetas` (`produce`, lo que consume por unidad): la más barata, resuelta en cadena (un lingote de
@@ -300,7 +303,14 @@ impl Datos {
             tarifas,
             tecnologia_de_edificio,
             mejoras,
+            liderazgo: ht["LIDERAZGO"]["base"].as_u64().unwrap_or(100) as u32,
+            coste_liderazgo: ht["LIDERAZGO"]["costePorEscalon"].as_object().into_iter().flatten().filter_map(|(e, c)| Some((e.parse().ok()?, c.as_u64()? as u32))).collect(),
         })
+    }
+
+    /// El Liderazgo que compromete una escuadra de la tropa (el de su escalón, sin mirar cuántos soldados le quedan; 0 si no está en el catálogo).
+    pub fn coste_liderazgo_de(&self, tropa: &str) -> u32 {
+        self.tropas.iter().find(|t| t.id == tropa).and_then(|t| self.coste_liderazgo.get(&t.escalon)).copied().unwrap_or(0)
     }
 
     /// El poder de una escuadra: sus soldados por el poder de su tropa.

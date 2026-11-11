@@ -1080,7 +1080,7 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     // Nadie del anillo sabe de una presa que se pueda: si nadie lo ha recorrido hace poco, uno sale sin tropa (no come) a dar la vuelta.
     let yo = ctx.yo.to_string();
     let vuelta = format!("explorar:{casa}");
-    let toca = ctx.con_pizarra(|p| p.tablero.libre(&vuelta, &yo, t) && p.explorado.get(casa).is_none_or(|&en| t - en > VIGENCIA_BANDIDO_MS));
+    let toca = ctx.con_pizarra(|p| p.tablero.libre(&vuelta, &yo, t) && p.explorado.get(casa).is_none_or(|&en| t - en > balance::EXPLORAR_ANILLO_CADA_MS));
     if toca && salir(ctx, casa, false).await? {
         ctx.con_pizarra(|p| p.tablero.tomar(&vuelta, &yo, t, t + balance::TAREA_VALE_MS));
         let inicio = (t / 60_000) as u32 % VUELTA;

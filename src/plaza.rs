@@ -63,7 +63,7 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
         aedas(ctx, &plaza, es_rey || cargos.gobernador_id.as_deref() == Some(ctx.yo)).await?;
     }
     reclutar(ctx, d, &plaza).await?;
-    guarnecer(ctx, &plaza).await?;
+    guarnecer(ctx, d, &plaza).await?;
     salir(ctx, d, &plaza, &cargos).await
 }
 
@@ -1136,33 +1136,31 @@ async fn reclutar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
     Ok(())
 }
 
-/// Guarnece con sus escuadras más fuertes hasta llenar el cupo, pero nunca la última que le queda fuera.
-async fn guarnecer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+/// Lo mejor para él y lo demás a las guarniciones: retira de la guarnición de la plaza las escuadras que entran en lo que lleva al salir ([`para_llevar`]) y guarnece con
+/// las que le sobran, de la más fuerte a la más débil, hasta llenar el cupo. Lo que no cabe, a sus pueblos y avanzadas ([`guarnecer_pueblo`], [`guarnecer_avanzada`]).
+async fn guarnecer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let todas = propias(ctx);
+    let lleva = para_llevar(d, &todas, liderazgo(ctx, d));
+    for e in todas.iter().filter(|e| e.en_guarnicion && lleva.contains(&e.id)) {
+        ctx.intentar(&format!("retirar:{}", e.id), O::RetirarGuarnicion(pb::OrdenRetirarGuarnicion { squad_id: e.id.clone() }), ESPERA_TRAS_RECHAZO_MS).await?;
+    }
     let a = ctx.puerto.observar();
-    let mias: Vec<pb::Escuadron> = entidades(a)
-        .filter_map(|c| match c {
-            Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0 && e.prestada_por_campamento_id.is_none() => Some(e.clone()),
-            _ => None,
-        })
-        .collect();
     let dentro: u32 = entidades(a)
         .filter_map(|c| match c {
             Cuerpo::Escuadron(e) if plaza.guarnicion_ids.contains(&e.id) => Some(e.cantidad),
             _ => None,
         })
         .sum();
-    let mut libres: Vec<&pb::Escuadron> = mias.iter().filter(|e| !e.en_guarnicion).collect();
-    libres.sort_by_key(|e| (std::cmp::Reverse(e.cantidad * (e.nivel + 1)), e.id.clone()));
+    let mut sobran: Vec<&pb::Escuadron> = todas.iter().filter(|e| !e.en_guarnicion && !lleva.contains(&e.id)).collect();
+    sobran.sort_by_key(|e| (std::cmp::Reverse(d.poder_de(e)), e.id.clone()));
     let mut cabe = plaza.cupo_guarnicion.saturating_sub(dentro);
-    let mut quedan = libres.len();
-    for e in libres {
-        if quedan <= 1 || e.cantidad > cabe {
+    for e in sobran {
+        if e.cantidad > cabe {
             continue;
         }
         let r = ctx.intentar(&format!("guarnicion:{}", e.id), O::AsignarGuarnicion(pb::OrdenAsignarGuarnicion { squad_id: e.id.clone() }), ESPERA_TRAS_RECHAZO_MS).await?;
         if r.is_some_and(|r| r.resultado == pb::Resultado::OrdenAceptada as i32) {
             cabe -= e.cantidad;
-            quedan -= 1;
         }
     }
     Ok(())
@@ -1310,14 +1308,55 @@ fn alcanza(v: &pb::Ritmo, t: i64, marcha: f64, velocidad: f64, milesimas: i64) -
     2.0 * (milesimas as f64 / 1000.0 / velocidad) * MARGEN_VIVERES <= minutos
 }
 
-/// Sus escuadras propias fuera de la guarnición y con gente.
-fn libres<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
+/// Sus escuadras propias con gente en el campamento de su plaza, dentro o fuera de la guarnición (no las de un pueblo, una avanzada, una columna o una escolta).
+fn propias<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
+    use pb::contenedor_escuadron::Donde as En;
     entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
-            Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0 && !e.en_guarnicion && e.prestada_por_campamento_id.is_none() => Some(e.clone()),
+            Cuerpo::Escuadron(e)
+                if e.heroe_id == ctx.yo && e.cantidad > 0 && e.prestada_por_campamento_id.is_none() && matches!(e.contenedor.as_ref().and_then(|x| x.donde.as_ref()), None | Some(En::Campamento(_))) =>
+            {
+                Some(e.clone())
+            }
             _ => None,
         })
         .collect()
+}
+
+/// Su Liderazgo: el suyo o, sin él, el de todo héroe.
+fn liderazgo<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos) -> u32 {
+    crate::cerebro::heroe(ctx.puerto.observar(), ctx.yo).map(|h| h.liderazgo_base).filter(|l| *l > 0).unwrap_or(d.liderazgo)
+}
+
+/// Lo que lleva al salir, de sus `escuadras`: las mejores (por poder) que caben en su `liderazgo`, cada una con el coste del escalón de su tropa. Lo demás es para las
+/// guarniciones. ponytail: voraz, no la mejor combinación posible; basta mientras el coste va por escalón y el poder sube con él.
+fn para_llevar(d: &Datos, escuadras: &[pb::Escuadron], liderazgo: u32) -> Vec<String> {
+    let mut v: Vec<&pb::Escuadron> = escuadras.iter().collect();
+    v.sort_by_key(|e| (std::cmp::Reverse(d.poder_de(e)), e.id.clone()));
+    let mut usado = 0;
+    let mut lleva = Vec::new();
+    for e in v {
+        let coste = d.coste_liderazgo_de(&e.tropa_id);
+        if usado + coste <= liderazgo {
+            usado += coste;
+            lleva.push(e.id.clone());
+        }
+    }
+    lleva
+}
+
+/// Las escuadras con las que sale: lo mejor que cabe en su Liderazgo ([`para_llevar`]) de lo que está fuera de la guarnición (lo que esté dentro lo retira [`guarnecer`]).
+fn libres<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos) -> Vec<pb::Escuadron> {
+    let todas = propias(ctx);
+    let lleva = para_llevar(d, &todas, liderazgo(ctx, d));
+    todas.into_iter().filter(|e| !e.en_guarnicion && lleva.contains(&e.id)).collect()
+}
+
+/// Las que le sobran: fuera de la guarnición y de lo que lleva al salir. Son las de las guarniciones (la plaza, sus pueblos, sus avanzadas).
+fn sobrantes<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos) -> Vec<pb::Escuadron> {
+    let todas = propias(ctx);
+    let lleva = para_llevar(d, &todas, liderazgo(ctx, d));
+    todas.into_iter().filter(|e| !e.en_guarnicion && !lleva.contains(&e.id)).collect()
 }
 
 fn aceptada(r: &Option<pb::ResultadoOrden>) -> bool {
@@ -1368,11 +1407,11 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         return Ok(());
     }
     if defender(ctx).await?
-        || unirse_a_la_campana(ctx, plaza).await?
+        || unirse_a_la_campana(ctx, d, plaza).await?
         || llevar_materiales(ctx, plaza).await?
-        || guarnecer_avanzada(ctx, plaza).await?
-        || guarnecer_pueblo(ctx, plaza).await?
-        || escoltar(ctx, plaza).await?
+        || guarnecer_avanzada(ctx, d, plaza).await?
+        || guarnecer_pueblo(ctx, d, plaza).await?
+        || escoltar(ctx, d, plaza).await?
         || cazar_a_la_vista(ctx, d, plaza).await?
         || buscar_estano(ctx, plaza).await?
     {
@@ -1386,20 +1425,20 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
                 || explorar(ctx, plaza).await?
                 || campana(ctx, d, plaza).await?
                 || saquear(ctx, d, plaza).await?
-                || asaltar(ctx, plaza).await?
+                || asaltar(ctx, d, plaza).await?
         }
         Personalidad::Mercantil => {
             cazar(ctx, d, plaza).await?
                 || fundar_desde_casa(ctx, d, plaza).await?
                 || explorar(ctx, plaza).await?
                 || campana(ctx, d, plaza).await?
-                || asaltar(ctx, plaza).await?
+                || asaltar(ctx, d, plaza).await?
                 || saquear(ctx, d, plaza).await?
         }
         Personalidad::Militarista => {
             cazar(ctx, d, plaza).await?
                 || saquear(ctx, d, plaza).await?
-                || asaltar(ctx, plaza).await?
+                || asaltar(ctx, d, plaza).await?
                 || explorar(ctx, plaza).await?
                 || campana(ctx, d, plaza).await?
                 || fundar_desde_casa(ctx, d, plaza).await?
@@ -1408,9 +1447,9 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     if sale {
         return Ok(());
     }
-    repartirse(ctx, plaza).await?;
+    repartirse(ctx, d, plaza).await?;
     if ctx.memoria.salida.is_none() {
-        ctx.memoria.en_casa = Some(por_que_no_sale(ctx, plaza));
+        ctx.memoria.en_casa = Some(por_que_no_sale(ctx, d, plaza));
     }
     Ok(())
 }
@@ -1527,10 +1566,10 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
 }
 
 /// Por qué no sale quien está en casa sin cargo: las esperas de su plaza y de su Facción, si no tiene tropa libre, y lo que la Facción necesita sin que nadie lo cubra.
-fn por_que_no_sale<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, plaza: &pb::Asentamiento) -> String {
+fn por_que_no_sale<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> String {
     let t = ctx.ahora_ms;
     let mut motivos: Vec<String> = Vec::new();
-    if libres(ctx).is_empty() {
+    if libres(ctx, d).is_empty() {
         motivos.push("sin tropa libre".into());
     }
     for (clave, que) in [(format!("caza:{}", plaza.id), "caza"), (format!("batida:{}", plaza.id), "batida"), ("buscador".into(), "búsqueda de estaño"), ("fundar".into(), "fundar")] {
@@ -1559,7 +1598,7 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
     let t = ctx.ahora_ms;
     let paga = d.costo_caravana_fundacion.iter().all(|(r, n)| plaza.almacen.get(r).is_some_and(|e| cantidad(e, t) >= *n));
     let ya = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Caravana(x) if x.tipo == pb::TipoCaravana::CaravanaDeFundacion as i32 && x.faccion_id.as_deref() == Some(plaza.faccion_id.as_str())));
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     if plaza.nivel_actual < 2 || plaza.casas_compradas.len() < Personalidad::de(&plaza.faccion_id).residentes_para_expandir() || !paga || ya || escuadras.is_empty() {
         return Ok(false);
     }
@@ -1656,10 +1695,11 @@ async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, 
     Ok(aceptada(&ctx.intentar(&format!("defender:{batalla}"), o, ESPERA_TRAS_RECHAZO_MS).await?))
 }
 
-/// Guarnecer avanzadas (§15): con dos escuadras libres o más, lleva la más débil a una avanzada activa de su plaza que no tenga ninguna de jugador.
-async fn guarnecer_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
-    let mut escuadras = libres(ctx);
-    if escuadras.len() < 2 {
+/// Guarnecer avanzadas (§15): con una escuadra que le sobra (fuera de lo que lleva al salir), lleva la más débil a una avanzada activa de su plaza que no tenga ninguna de
+/// jugador.
+async fn guarnecer_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+    let mut escuadras = sobrantes(ctx, d);
+    if escuadras.is_empty() {
         return Ok(false);
     }
     let avanzada = entidades(ctx.puerto.observar()).find_map(|c| match c {
@@ -1695,13 +1735,10 @@ async fn guarnecer_avanzada<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza:
     Ok(true)
 }
 
-/// Cicatriz de un saqueo: lleva una escuadra a un pueblo propio sin guarnición, mientras la Facción lo recuerde.
-async fn guarnecer_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
-    let t = ctx.ahora_ms;
-    let mut escuadras = libres(ctx);
-    // Tras un saqueo (cicatriz), con dos escuadras libres; sin él, como necesidad de la plaza, solo si le sobran (`ESCUADRAS_PARA_GUARNECER`).
-    let cicatriz = ctx.con_pizarra(|p| p.libro.pueblos_hasta > t);
-    if escuadras.len() < if cicatriz { 2 } else { b::ESCUADRAS_PARA_GUARNECER } {
+/// Lleva una escuadra que le sobra (fuera de lo que lleva al salir), la más débil, a un pueblo propio sin guarnición.
+async fn guarnecer_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+    let mut escuadras = sobrantes(ctx, d);
+    if escuadras.is_empty() {
         return Ok(false);
     }
     let pueblo = entidades(ctx.puerto.observar()).find_map(|c| match c {
@@ -1736,9 +1773,9 @@ async fn guarnecer_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &
 }
 
 /// Cicatriz de un asalto: cede una escuadra de escolta a una caravana comercial de su plaza, mientras la Facción lo recuerde.
-async fn escoltar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+async fn escoltar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     if escuadras.len() < 2 || ctx.con_pizarra(|p| p.libro.escoltas_hasta <= t) {
         return Ok(false);
     }
@@ -1761,7 +1798,7 @@ fn poder_estimado(e: &pb::Ejercito, d: &Datos) -> u32 {
 async fn cazar_a_la_vista<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let mia = plaza.faccion_id.clone();
     let (t, centro) = (ctx.ahora_ms, plaza.posicion.clone().unwrap_or_default());
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum::<u32>() + d.poder_por_heroe;
     if escuadras.is_empty() {
         return Ok(false);
@@ -1825,7 +1862,7 @@ async fn atacar_en_camino<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
 
 /// Asalto a caravanas (§15, guerra logística): el militarista sale con su columna personal (un ejército solo persigue a otro ejército) tras una caravana ajena sin
 /// escolta a la vista, de una Facción que no es aliada. Declara la guerra al atacarla.
-async fn asaltar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+async fn asaltar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let mia = plaza.faccion_id.clone();
     let centro = plaza.posicion.clone().unwrap_or_default();
     let presa = entidades(ctx.puerto.observar())
@@ -1836,7 +1873,7 @@ async fn asaltar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asent
             _ => None,
         })
         .find(|(id, f)| !aliada(ctx, &mia, f) && politica::acosable(ctx, f) && !vetado(ctx, &format!("asaltar:{id}")) && ctx.con_pizarra(|p| p.tablero.libre(&format!("asaltar:{id}"), ctx.yo, ctx.ahora_ms)));
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     let Some((caravana, _)) = presa else { return Ok(false) };
     if escuadras.is_empty() {
         return Ok(false);
@@ -1878,7 +1915,7 @@ async fn saquear<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         }
     }
     let Some((_, pueblo)) = objetivo else { return Ok(false) };
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     if escuadras.is_empty() {
         return Ok(false);
     }
@@ -1926,7 +1963,7 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     let bandidos = cerca.into_iter().filter(|b| !vetado(ctx, &format!("bandido:{}", b.id)) && ctx.con_pizarra(|p| p.tablero.libre(&format!("cazar:{}", b.id), &yo, t))).min_by_key(|b| (b.poder, b.id.clone()));
     let Some(b) = bandidos else { return Ok(false) };
     let clave = format!("bandido:{}", b.id);
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum();
     let solo = poder > b.poder;
     // Como en una campaña: supone que los compañeros traen lo mismo que él.
@@ -2166,12 +2203,12 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     let personalidad = Personalidad::de(&plaza.faccion_id);
     if std::env::var("BOTS_DEPURA").is_ok() {
         let todas = entidades(ctx.puerto.observar()).filter(|c| matches!(c, Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0)).count();
-        eprintln!("DEPURA entra {} {:?} nivel {} casas {} ya {ya} libres {} mias {todas} ajenas {}", plaza.id, personalidad, plaza.nivel_actual, plaza.casas_compradas.len(), libres(ctx).len(), plazas_ajenas(ctx, &plaza.faccion_id).len());
+        eprintln!("DEPURA entra {} {:?} nivel {} casas {} ya {ya} libres {} mias {todas} ajenas {}", plaza.id, personalidad, plaza.nivel_actual, plaza.casas_compradas.len(), libres(ctx, d).len(), plazas_ajenas(ctx, &plaza.faccion_id).len());
     }
     if plaza.nivel_actual < personalidad.nivel_para_campana() || plaza.casas_compradas.len() < 2 || ya || ctx.con_pizarra(|p| p.libro.cautela_hasta > t) {
         return Ok(false);
     }
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum();
     if escuadras.is_empty() {
         return Ok(false);
@@ -2251,12 +2288,12 @@ fn margen_contra<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, f: &str) -
 }
 
 /// Si un compañero acaba de salir de campaña desde casa, se le une con lo que tiene libre, sin vaciar la casa (se queda al menos uno).
-async fn unirse_a_la_campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+async fn unirse_a_la_campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
     let Some((ejercito, objetivo)) = ctx.con_pizarra(|p| p.tablero.a_unirse(&plaza.id, &yo, t)) else {
         return Ok(false);
     };
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     if escuadras.is_empty() || plaza.presentes_ids.len() <= 1 {
         return Ok(false);
     }
@@ -2270,7 +2307,7 @@ async fn unirse_a_la_campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza
 }
 
 /// Reparto de la defensa (§16): si su plaza tiene 2 residentes o más que la de su Facción que menos tiene, se muda a ella.
-async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     // Quién vive dónde lo dice la pizarra: la plaza ajena a su interior llega sin sus residentes.
     let plazas: Vec<String> = entidades(ctx.puerto.observar())
         .filter_map(|c| match c {
@@ -2281,7 +2318,7 @@ async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::As
     let cuenta = ctx.con_pizarra(|p| plazas.iter().map(|id| (p.residencias.values().filter(|r| *r == id).count(), id.clone())).collect::<Vec<_>>());
     let aqui = cuenta.iter().find(|(_, id)| *id == plaza.id).map_or(0, |(n, _)| *n);
     let menos = cuenta.into_iter().filter(|(_, id)| *id != plaza.id).min();
-    let Some((_, destino)) = menos.filter(|(n, _)| aqui >= n + 2) else { return rotar_guarnicion(ctx, plaza).await };
+    let Some((_, destino)) = menos.filter(|(n, _)| aqui >= n + 2) else { return rotar_guarnicion(ctx, d, plaza).await };
     let yo = ctx.yo.to_string();
     let salida = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.id.clone(), heroe_id: yo.clone(), escuadron_ids: vec![], carga: None });
     if !aceptada(&ctx.intentar(&format!("mudarse:{destino}"), salida, ESPERA_TRAS_RECHAZO_MS).await?) {
@@ -2294,7 +2331,7 @@ async fn repartirse<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::As
 
 /// Rotación de guarnición (§15): con la guarnición de su plaza llena y dos escuadras libres o más, se muda con ellas a la plaza de su Facción que no tiene guarnición, y
 /// al llegar entra como ejército (`guarnecer`): así refuerza la plaza que lo necesita sin esperar a una conquista.
-async fn rotar_guarnicion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+async fn rotar_guarnicion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let a = ctx.puerto.observar();
     let dentro: u32 = entidades(a)
         .filter_map(|c| match c {
@@ -2302,7 +2339,7 @@ async fn rotar_guarnicion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &
             _ => None,
         })
         .sum();
-    let escuadras = libres(ctx);
+    let escuadras = libres(ctx, d);
     if escuadras.len() < 2 || dentro < plaza.cupo_guarnicion {
         return Ok(());
     }
@@ -3266,7 +3303,8 @@ mod tecnologias_y_tropas {
                         tropa("honderos", "galeriaDeTiro", 1, 2, 5, json!({"armaMadera": 1})),
                         tropa("escaramuzadores_jabalina", "galeriaDeTiro", 2, 3, 8, json!({"armaCobre": 1})),
                     ],
-                    "RECLUTAMIENTO_ORO_POR_ESCALON": {"2": 2, "3": 4}, "ORO_POR_CABALLO": 5
+                    "RECLUTAMIENTO_ORO_POR_ESCALON": {"2": 2, "3": 4}, "ORO_POR_CABALLO": 5,
+                    "LIDERAZGO": {"base": 100, "costePorEscalon": {"2": 14, "3": 22}}
                 },
                 "Movimiento_Ejercitos": {"MOVIMIENTO": {"radioPuerta": 1, "radioInspeccion": 1}, "LOGISTICA": {"radioEncuentro": 1}},
                 "Generacion_Del_Mundo": {"CAMPAMENTOS_BANDIDOS": {"anillo": {"radioMin": 1, "radioMax": 2}}},
@@ -3366,6 +3404,18 @@ mod tecnologias_y_tropas {
         assert_eq!((s.tropa.id.as_str(), s.pasos), ("escaramuzadores_jabalina", vec![Paso::Mejorar("e-1".into(), "galeriaDeTiro".into(), 2)]));
         // Sin la tecnología de los honderos, ninguna tropa por encima de la milicia... que tampoco sabe hacer: no hay siguiente.
         assert!(tropa_siguiente(&d, &plaza(2, &[("centroUrbano", 1)], &[("madera", 100)]), &[], 0).is_none());
+    }
+
+    #[test]
+    fn sale_con_lo_mejor_que_cabe_en_su_liderazgo_y_lo_demas_es_para_guarniciones() {
+        let d = datos();
+        let e = |id: &str, tropa: &str, cantidad| pb::Escuadron { id: id.into(), tropa_id: tropa.into(), cantidad, ..Default::default() };
+        // Poder: escaramuzadores 25 × 8 = 200, honderos 25 × 5 = 125, milicia 25 × 2 = 50; Liderazgo: 22, 14 y 14.
+        let todas = [e("m", "milicia_lanceros", 25), e("h", "honderos", 25), e("x", "escaramuzadores_jabalina", 25)];
+        assert_eq!(para_llevar(&d, &todas, 100), vec!["x", "h", "m"], "con 100 caben todas");
+        assert_eq!(para_llevar(&d, &todas, 40), vec!["x", "h"], "con 40, la milicia se queda para la guarnición");
+        assert_eq!(para_llevar(&d, &todas, 30), vec!["x"], "los honderos ya no caben con los escaramuzadores");
+        assert_eq!(d.liderazgo, 100);
     }
 
     #[test]

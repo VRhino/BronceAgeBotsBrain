@@ -130,6 +130,67 @@ pub struct Pizarra {
     pub(crate) cuentas: BTreeMap<String, u64>,
     /// Los hechos que ya despertaron a alguien: los oyen varios bots de la Facción y basta con una vez.
     oidos: std::collections::VecDeque<u64>,
+    /// Los bots de la Facción (cada uno se apunta al pensar): un hecho solo da puntos a los suyos.
+    pub(crate) miembros: std::collections::BTreeSet<String>,
+    /// Los últimos logros de la Facción, para el panel ([`balance::LOGROS_GUARDADOS`]).
+    pub(crate) logros: std::collections::VecDeque<Logro>,
+    /// Los puntos de cada bot por clase de logro (guerra, obras, exploracion, comercio). No se olvidan; van al registro.
+    pub(crate) puntos: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+/// Algo que la Facción consiguió: cuándo, qué, quién lo logró y quiénes estuvieron, y lo que vale.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Logro {
+    pub en: i64,
+    pub tipo: String,
+    pub texto: String,
+    pub clase: String,
+    pub puntos: u64,
+    pub logrador: Option<String>,
+    pub participantes: Vec<String>,
+    pub plaza: Option<String>,
+}
+
+/// Apunta un logro y reparte sus puntos: enteros a quien lo logró, [`balance::PARTE_DE_PARTICIPANTE`] a cada uno de los demás.
+pub(crate) fn apuntar_logro(p: &mut Pizarra, l: Logro) {
+    let parte = (l.puntos as f64 * balance::PARTE_DE_PARTICIPANTE).round() as u64;
+    if let Some(h) = &l.logrador {
+        *p.puntos.entry(h.clone()).or_default().entry(l.clase.clone()).or_default() += l.puntos;
+    }
+    for h in &l.participantes {
+        *p.puntos.entry(h.clone()).or_default().entry(l.clase.clone()).or_default() += parte;
+    }
+    *p.cuentas.entry("logro".into()).or_default() += 1;
+    p.logros.push_back(l);
+    while p.logros.len() > balance::LOGROS_GUARDADOS {
+        p.logros.pop_front();
+    }
+}
+
+/// Los puntos de un bot: los de una clase, o el total con `None`.
+pub(crate) fn puntos_de(p: &Pizarra, heroe: &str, clase: Option<&str>) -> u64 {
+    p.puntos.get(heroe).map_or(0, |c| match clase {
+        Some(k) => c.get(k).copied().unwrap_or(0),
+        None => c.values().sum(),
+    })
+}
+
+/// El logro que da un hecho del motor, si es de los que cuentan: tipo, clase, puntos y la frase.
+fn logro_de_hecho(h: &pb::EventoDominio) -> Option<(&'static str, &'static str, u64, String)> {
+    use balance::puntos as pt;
+    let donde = h.asentamiento_id.clone().unwrap_or_default();
+    Some(match h.codigo.as_str() {
+        "combate.campamento_destruido" => ("campamento_destruido", "guerra", pt::CAMPAMENTO_DESTRUIDO, "destruye un campamento de bandidos".into()),
+        "asentamiento.conquistada" => ("plaza_conquistada", "guerra", pt::PLAZA_CONQUISTADA, format!("conquista {donde}")),
+        "combate.asedio_resistido" => ("asedio_resistido", "guerra", pt::ASEDIO_RESISTIDO, format!("resiste el asedio de {donde}")),
+        "combate.pueblo_saqueado" => ("pueblo_saqueado", "guerra", pt::PUEBLO_SAQUEADO, "saquea un pueblo".into()),
+        "fundacion.asentamiento_fundado" => ("plaza_fundada", "exploracion", pt::PLAZA_FUNDADA, format!("funda {donde}")),
+        "pueblo.materiales_entregados" | "avanzada.materiales_entregados" => ("materiales_entregados", "obras", pt::MATERIALES_ENTREGADOS, "lleva materiales a una obra".into()),
+        "pueblo.completado" | "avanzada.completada" => ("obra_terminada", "obras", pt::OBRA_TERMINADA, format!("termina una obra de {donde}")),
+        "comercio.trueque_cumplido" => ("trueque_cumplido", "comercio", pt::TRUEQUE_CUMPLIDO, "cumple un trueque".into()),
+        "comercio.caravana_en_casa" => ("caravana_en_casa", "comercio", pt::CARAVANA_EN_CASA, "trae una caravana a casa".into()),
+        _ => return None,
+    })
 }
 
 /// El cerebro de los bots.
@@ -145,11 +206,20 @@ impl Cerebro for Bot {
     }
 
     fn guardar(p: &Pizarra) -> serde_json::Value {
-        serde_json::to_value(&p.libro).unwrap_or_default()
+        json!({ "libro": p.libro, "puntos": p.puntos, "logros": p.logros })
     }
 
     fn cargar(g: &serde_json::Value) -> Pizarra {
-        Pizarra { libro: serde_json::from_value(g.clone()).unwrap_or_default(), ..Default::default() }
+        // Un registro de antes guardaba solo el libro.
+        if g.get("libro").is_none() {
+            return Pizarra { libro: serde_json::from_value(g.clone()).unwrap_or_default(), ..Default::default() };
+        }
+        Pizarra {
+            libro: serde_json::from_value(g["libro"].clone()).unwrap_or_default(),
+            puntos: serde_json::from_value(g["puntos"].clone()).unwrap_or_default(),
+            logros: serde_json::from_value(g["logros"].clone()).unwrap_or_default(),
+            ..Default::default()
+        }
     }
 
     fn publico(p: &Pizarra, t: i64) -> serde_json::Value {
@@ -167,6 +237,18 @@ impl Cerebro for Bot {
         p.oidos.push_back(huella);
         if p.oidos.len() > 256 {
             p.oidos.pop_front();
+        }
+        // Un logro de la Facción: quien lo nombra el hecho primero, y los demás de los suyos que nombra, estuvieron. Sin héroes nombrados, cuenta si es en una plaza suya.
+        if let Some((tipo, clase, puntos, texto)) = logro_de_hecho(h) {
+            let suyos: Vec<String> = h.heroes_ids.iter().filter(|x| p.miembros.contains(*x)).cloned().collect();
+            let en_casa = h.asentamiento_id.as_ref().is_some_and(|a| p.residencias.values().any(|r| r == a));
+            if !suyos.is_empty() || (h.heroes_ids.is_empty() && en_casa) {
+                let (logrador, participantes) = match suyos.split_first() {
+                    Some((l, resto)) => (Some(l.clone()), resto.to_vec()),
+                    None => (None, Vec::new()),
+                };
+                apuntar_logro(p, Logro { en: h.en_ms, tipo: tipo.into(), texto, clase: clase.into(), puntos, logrador, participantes, plaza: h.asentamiento_id.clone() });
+            }
         }
         let despiertan: Vec<String> = match h.codigo.as_str() {
             "batalla.abierta" => h.asentamiento_id.as_ref().map(|x| p.residencias.iter().filter(|(_, r)| *r == x).map(|(h, _)| h.clone()).collect()).unwrap_or_default(),
@@ -223,6 +305,8 @@ pub(crate) fn resumen_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
         "rejilla": {"vistas": p.rejilla.len(), "apartadas": tareas.iter().filter(|(k, _)| k.starts_with("casilla:")).count()},
         "necesidades": p.tablero.necesidades(t).into_iter().map(|(k, n, quien)| json!({"clave": k, "texto": n.texto, "prioridad": n.prioridad, "plazaId": n.plaza, "hasta": n.hasta, "cubiertaPor": quien})).collect::<Vec<_>>(),
         "cooperacion": p.cuentas,
+        "puntos": puntos_para_el_panel(p),
+        "logros": p.logros.iter().rev().take(20).collect::<Vec<_>>(),
         "relaciones": p.libro.paginas.keys().map(|f| (f.clone(), json!({"puntaje": p.libro.relacion(f, t, v), "estado": p.libro.estado(f, t, v)}))).collect::<serde_json::Map<_, _>>(),
         "rey": p.rey,
         "estanoVisto": p.libro.estano_visto.len(),
@@ -263,7 +347,23 @@ pub(crate) fn detalle_de_pizarra(p: &Pizarra, t: i64) -> serde_json::Value {
             "confianzaHasta": pagina.confianza_hasta,
         }))).collect::<serde_json::Map<_, _>>(),
         "vidaMediaMs": v,
+        "logros": p.logros.iter().rev().collect::<Vec<_>>(),
+        "puntos": puntos_para_el_panel(p),
     })
+}
+
+/// Los puntos de cada bot de la Facción para el panel: por clase y el total.
+fn puntos_para_el_panel(p: &Pizarra) -> serde_json::Value {
+    serde_json::Value::Object(
+        p.puntos
+            .iter()
+            .map(|(h, c)| {
+                let mut v = json!(c);
+                v["total"] = json!(c.values().sum::<u64>());
+                (h.clone(), v)
+            })
+            .collect(),
+    )
 }
 
 /// Un evento de su Facción para el panel: lo cuenta en su pizarra y lo manda en vivo.
@@ -296,8 +396,11 @@ impl<C: Cerebro<Memoria = Memoria, Pizarra = Pizarra>> Tipos for C {}
 pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> {
     let Some(h) = heroe(ctx.puerto.observar(), ctx.yo) else { return Ok(()) };
     let d = datos::de(ctx.puerto).await?;
-    let t = ctx.ahora_ms;
-    ctx.con_pizarra(|p| p.tablero.limpiar(t));
+    let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
+    ctx.con_pizarra(|p| {
+        p.tablero.limpiar(t);
+        p.miembros.insert(yo);
+    });
     politica::apuntar(ctx);
     politica::repasar(ctx);
     misiones(ctx, &h).await?;
@@ -609,7 +712,17 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
     let explorado = |q: &Punto| niebla.as_ref().is_some_and(|n| explorado_en(n, q));
     let vistos: Vec<(String, (i64, i64))> = mapa.nodos.iter().filter(|(_, tipo, q)| tipo == "estano" && (distancia(q, &p) <= mira || explorado(q))).map(|(id, _, q)| (id.clone(), (q.x, q.y))).collect();
     if !vistos.is_empty() {
-        ctx.con_pizarra(|pz| pz.libro.estano_visto.extend(vistos));
+        let yo = ctx.yo.to_string();
+        let a_ojo: Vec<String> = mapa.nodos.iter().filter(|(_, tipo, q)| tipo == "estano" && distancia(q, &p) <= mira).map(|(id, _, _)| id.clone()).collect();
+        ctx.con_pizarra(|pz| {
+            // El primero que ve con sus ojos un yacimiento que la Facción no conocía lo descubre.
+            let nuevos: Vec<&String> = a_ojo.iter().filter(|n| !pz.libro.estano_visto.contains_key(*n)).collect();
+            for nodo in nuevos {
+                let texto = format!("descubre el estaño de {nodo}");
+                apuntar_logro(pz, Logro { en: t, tipo: "estano_descubierto".into(), texto, clase: "exploracion".into(), puntos: balance::puntos::ESTANO_DESCUBIERTO, logrador: Some(yo.clone()), participantes: Vec::new(), plaza: None });
+            }
+            pz.libro.estano_visto.extend(vistos);
+        });
     }
     let r = pb::Rectangulo { min: Some(Punto { x: p.x - mira, y: p.y - mira }), max: Some(Punto { x: p.x + mira, y: p.y + mira }) };
     match ctx.puerto.mirar(r).await {
@@ -1334,5 +1447,26 @@ mod panel {
         let d = detalle_de_pizarra(&p, 10);
         assert_eq!(d["tablero"].as_array().map(Vec::len), Some(2));
         assert!(d["libro"].is_object() && d["rejilla"]["casillas"].is_array());
+    }
+}
+
+#[cfg(test)]
+mod logros {
+    use super::*;
+
+    #[test]
+    fn un_hecho_da_puntos_a_los_suyos_y_el_registro_los_guarda() {
+        let mut p = Pizarra::default();
+        p.miembros.extend(["h1".to_string(), "h2".to_string()]);
+        let h = pb::EventoDominio { codigo: "combate.campamento_destruido".into(), en_ms: 5, heroes_ids: vec!["h1".into(), "h2".into(), "ajeno".into()], ..Default::default() };
+        Bot::oir(&h, &mut p);
+        Bot::oir(&h, &mut p);
+        assert_eq!((puntos_de(&p, "h1", Some("guerra")), puntos_de(&p, "h2", None), puntos_de(&p, "ajeno", None)), (10, 5, 0), "una vez, entero al que lo logra y la mitad a los demás");
+        let l = &p.logros[0];
+        assert_eq!((l.logrador.as_deref(), l.participantes.clone()), (Some("h1"), vec!["h2".to_string()]));
+        let vuelta = Bot::cargar(&Bot::guardar(&p));
+        assert_eq!((puntos_de(&vuelta, "h1", None), vuelta.logros.len()), (10, 1));
+        let viejo = Bot::cargar(&serde_json::to_value(&p.libro).unwrap());
+        assert!(viejo.puntos.is_empty(), "un registro de antes se sigue leyendo");
     }
 }

@@ -174,12 +174,22 @@ async fn rey<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> 
     if !es_rey {
         return Ok(());
     }
-    let sin_gobernador: Vec<(String, String)> = entidades(a)
+    // El Gobernador de cada plaza es el residente con más puntos en total; al que ya lo es solo se le quita si otro le supera con margen (una vez al día por plaza).
+    let plazas: Vec<(String, Option<String>, Vec<String>)> = entidades(a)
         .filter_map(|c| match c {
-            Cuerpo::Asentamiento(p) if p.faccion_id == f && p.cargos.as_ref().is_none_or(|x| x.gobernador_id.is_none()) => {
-                p.casas_compradas.iter().min().map(|h| (p.id.clone(), h.clone()))
-            }
+            Cuerpo::Asentamiento(p) if p.faccion_id == f => Some((p.id.clone(), p.cargos.as_ref().and_then(|x| x.gobernador_id.clone()), p.casas_compradas.clone())),
             _ => None,
+        })
+        .collect();
+    let sin_gobernador: Vec<(String, String)> = plazas
+        .into_iter()
+        .filter_map(|(plaza, titular, residentes)| {
+            let mejor = ctx.con_pizarra(|p| mejor_para_el_cargo(p, &residentes, None, &[]))?;
+            match titular {
+                None => Some((plaza, mejor)),
+                Some(t) if t != mejor && !vetado(ctx, &format!("cargos:{plaza}:gobernador")) && ctx.con_pizarra(|p| supera(p, &mejor, &t, None)) => Some((plaza, mejor)),
+                _ => None,
+            }
         })
         .collect();
     let por_adoptar: Vec<String> = entidades(a)
@@ -190,8 +200,7 @@ async fn rey<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), Fallo> 
         .next()
         .unwrap_or_default();
     for (plaza, heroe) in sin_gobernador {
-        let o = O::AsignarCargoLocal(pb::OrdenAsignarCargoLocal { asentamiento_id: plaza.clone(), cargo: "gobernador".into(), heroe_id: heroe });
-        ctx.intentar(&format!("gobernador:{plaza}"), o, ESPERA_OBRA_MS).await?;
+        nombrar(ctx, &plaza, "gobernador", &heroe).await?;
     }
     // ponytail: adopta en cuanto el servidor le deja pagar; guardar el doble de la tarifa como margen (TypeScript) cuando la tecnología tenga su tanda.
     for t in por_adoptar {
@@ -320,21 +329,56 @@ fn tiene(plaza: &pb::Asentamiento, tipo: &str) -> usize {
     plaza.edificios.iter().filter(|e| e.tipo == tipo).count()
 }
 
-async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
-    let id = plaza.id.clone();
-    if cargos.tesorero_id.is_none() {
-        let o = O::AsignarCargoLocal(pb::OrdenAsignarCargoLocal { asentamiento_id: id.clone(), cargo: "tesorero".into(), heroe_id: ctx.yo.into() });
-        ctx.intentar(&format!("tesorero:{id}"), o, ESPERA_OBRA_MS).await?;
+/// El residente con más puntos de `clase` (o en total, con `None`), sin los de `fuera`; a igualdad, el de más puntos en total y luego el de id más bajo.
+fn mejor_para_el_cargo(p: &crate::cerebro::Pizarra, residentes: &[String], clase: Option<&str>, fuera: &[String]) -> Option<String> {
+    use crate::cerebro::puntos_de;
+    residentes.iter().filter(|h| !fuera.contains(h)).max_by_key(|h| (puntos_de(p, h, clase), puntos_de(p, h, None), std::cmp::Reverse((*h).clone()))).cloned()
+}
+
+/// ¿Le quita `aspirante` el cargo a `titular`? Si tiene más puntos que él por [`b::MARGEN_PARA_EL_CARGO`].
+fn supera(p: &crate::cerebro::Pizarra, aspirante: &str, titular: &str, clase: Option<&str>) -> bool {
+    let (a, t) = (crate::cerebro::puntos_de(p, aspirante, clase), crate::cerebro::puntos_de(p, titular, clase));
+    a > 0 && a as f64 > t as f64 * b::MARGEN_PARA_EL_CARGO
+}
+
+/// Da un cargo de la plaza (el motor se lo quita al que lo tuviera) y lo cuenta al panel. Una vez cada [`b::REVISION_CARGOS_MS`] por plaza y cargo.
+async fn nombrar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &str, cargo: &str, heroe: &str) -> Result<(), Fallo> {
+    let clave = format!("cargos:{plaza}:{cargo}");
+    let o = O::AsignarCargoLocal(pb::OrdenAsignarCargoLocal { asentamiento_id: plaza.into(), cargo: cargo.into(), heroe_id: heroe.into() });
+    let ok = aceptada(&ctx.intentar(&clave, o, ESPERA_OBRA_MS).await?);
+    if ok {
+        vetar(ctx, &clave, b::REVISION_CARGOS_MS);
+        crate::cerebro::evento(ctx, "cargo", format!("nombra a {heroe} {cargo} de {plaza} por sus puntos"), serde_json::json!({"plaza": plaza, "cargo": cargo, "heroeId": heroe}));
     }
-    // Un Maestro de Obras, el que sale a colocar las avanzadas: el residente de id más bajo que no es él (según la pizarra).
-    if cargos.maestro_obras_id.is_none() {
-        let (yo, casa) = (ctx.yo.to_string(), id.clone());
-        let candidato = ctx.con_pizarra(|p| p.residencias.iter().filter(|(h, r)| **r == casa && **h != yo).map(|(h, _)| h.clone()).min());
-        if let Some(h) = candidato {
-            let o = O::AsignarCargoLocal(pb::OrdenAsignarCargoLocal { asentamiento_id: id.clone(), cargo: "maestroObras".into(), heroe_id: h });
-            ctx.intentar(&format!("maestro:{id}"), o, ESPERA_OBRA_MS).await?;
+    Ok(())
+}
+
+/// Los cargos de la plaza por puntos (decisión de Víctor, 2026-11-11): el General, el residente con más puntos de guerra; el Maestro de Obras, el de obras; el Tesorero, el de
+/// comercio. Sin él mismo, que es Gobernador, y sin repetir a nadie; si no queda nadie para el Tesorero, lo es él. Al titular solo se le quita si otro le supera con margen.
+async fn repartir_cargos<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
+    let (yo, casa) = (ctx.yo.to_string(), plaza.id.clone());
+    let residentes: Vec<String> = ctx.con_pizarra(|p| p.residencias.iter().filter(|(_, r)| **r == casa).map(|(h, _)| h.clone()).collect());
+    let mut fuera = vec![yo.clone()];
+    for (cargo, clase, titular) in [("general", "guerra", &cargos.general_id), ("maestroObras", "obras", &cargos.maestro_obras_id), ("tesorero", "comercio", &cargos.tesorero_id)] {
+        let mejor = ctx.con_pizarra(|p| mejor_para_el_cargo(p, &residentes, Some(clase), &fuera)).or_else(|| (cargo == "tesorero").then(|| yo.clone()));
+        let Some(mejor) = mejor else { continue };
+        let nombra = match titular {
+            None => true,
+            Some(t) => *t != mejor && !vetado(ctx, &format!("cargos:{casa}:{cargo}")) && ctx.con_pizarra(|p| supera(p, &mejor, t, Some(clase))),
+        };
+        if nombra {
+            nombrar(ctx, &casa, cargo, &mejor).await?;
+            fuera.push(mejor);
+        } else if let Some(t) = titular {
+            fuera.push(t.clone());
         }
     }
+    Ok(())
+}
+
+async fn gobernador<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
+    let id = plaza.id.clone();
+    repartir_cargos(ctx, plaza, cargos).await?;
     let nivel = plaza.nivel_actual;
     // Lo que pide la subida siguiente (los que faltan de su lista, o los distintos que falten hasta su mínimo), el mercado y los edificios militares, la taberna y el palacio; solo
     // lo que el nivel de la plaza ya deja construir. La Granja no: la ciudad solo tiene la que trae la fundación, y el trigo de más sale de las aldeas.
@@ -1021,7 +1065,8 @@ fn aliada<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, otra: &str) -> bo
 async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento, cargos: &pb::Cargos) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
     apuntar_necesidades(ctx, plaza).await?;
-    let cargo = [("gobernador", &cargos.gobernador_id), ("tesorero", &cargos.tesorero_id), ("general", &cargos.general_id), ("maestro de obras", &cargos.maestro_obras_id), ("sacerdote", &cargos.sacerdote_id)]
+    // El General sí sale: es el de más puntos de guerra y lleva las campañas.
+    let cargo = [("gobernador", &cargos.gobernador_id), ("tesorero", &cargos.tesorero_id), ("maestro de obras", &cargos.maestro_obras_id), ("sacerdote", &cargos.sacerdote_id)]
         .into_iter()
         .find(|(_, c)| c.as_deref() == Some(yo.as_str()));
     if let Some((cargo, _)) = cargo {
@@ -2710,5 +2755,22 @@ mod zona {
         a.zona = vec![p(-10_000, -10_000), p(5_000, -10_000), p(5_000, 10_000), p(-10_000, 10_000)];
         assert!(en_zona(&a, &p(4_000, 0)), "dentro del polígono");
         assert!(!en_zona(&a, &p(9_000, 0)), "fuera del polígono, aunque dentro del radio");
+    }
+}
+
+#[cfg(test)]
+mod cargos_por_puntos {
+    use super::*;
+
+    #[test]
+    fn el_cargo_es_del_que_mas_puntos_tiene_y_solo_cambia_con_margen() {
+        let mut p = crate::cerebro::Pizarra::default();
+        p.puntos.insert("h1".into(), [("guerra".to_string(), 40u64)].into());
+        p.puntos.insert("h2".into(), [("guerra".to_string(), 45u64), ("obras".to_string(), 30)].into());
+        let r = vec!["h1".to_string(), "h2".to_string(), "h3".to_string()];
+        assert_eq!(mejor_para_el_cargo(&p, &r, Some("guerra"), &[]).as_deref(), Some("h2"));
+        assert_eq!(mejor_para_el_cargo(&p, &r, Some("guerra"), &["h2".into()]).as_deref(), Some("h1"), "sin repetir");
+        assert!(!supera(&p, "h2", "h1", Some("guerra")), "45 no pasa de 40 × 1,25");
+        assert!(supera(&p, "h2", "h3", Some("guerra")) && !supera(&p, "h3", "h1", Some("guerra")));
     }
 }

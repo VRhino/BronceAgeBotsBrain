@@ -157,3 +157,25 @@ pub const RUMOR_ESTANO_RESERVA: i64 = 100;
 pub const ENTRE_RUMORES_MS: i64 = 7 * 24 * 3_600_000;
 /// Hasta qué nivel sube sus pueblos (aldeas, Cantera y minas; el motor, 2026-11-10): nunca por encima del de la plaza madre.
 pub const NIVEL_MAXIMO_PUEBLO: u32 = 3;
+/// Los logros de una Facción de bots y sus puntos (por clase: guerra, obras, exploración, comercio). Quien lo logra se lleva los puntos enteros; cada uno de los demás que
+/// estuvieron, esta parte. Los puntos no se olvidan (decisión de Víctor, 2026-11-11).
+pub const PARTE_DE_PARTICIPANTE: f64 = 0.5;
+/// Cuántos logros guarda la pizarra para el panel (los puntos cuentan todos).
+pub const LOGROS_GUARDADOS: usize = 500;
+/// Los cargos van por puntos: cada cuánto se revisan en cada plaza, y cuánto más tiene que tener el aspirante que el titular para quitarle el cargo.
+pub const REVISION_CARGOS_MS: i64 = 24 * 3_600_000;
+pub const MARGEN_PARA_EL_CARGO: f64 = 1.25;
+
+/// Los puntos de cada logro.
+pub mod puntos {
+    pub const CAMPAMENTO_DESTRUIDO: u64 = 10;
+    pub const PLAZA_CONQUISTADA: u64 = 50;
+    pub const ASEDIO_RESISTIDO: u64 = 30;
+    pub const PUEBLO_SAQUEADO: u64 = 5;
+    pub const PLAZA_FUNDADA: u64 = 40;
+    pub const ESTANO_DESCUBIERTO: u64 = 20;
+    pub const MATERIALES_ENTREGADOS: u64 = 5;
+    pub const OBRA_TERMINADA: u64 = 10;
+    pub const TRUEQUE_CUMPLIDO: u64 = 5;
+    pub const CARAVANA_EN_CASA: u64 = 1;
+}

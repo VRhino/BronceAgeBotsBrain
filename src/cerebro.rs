@@ -823,13 +823,6 @@ async fn mirar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::
             _ => None,
         })
         .collect();
-    if let Some(casa) = h.residencia_id.as_deref().filter(|r| r.starts_with("camp-")) {
-        let vistos = vistos.clone();
-        con_campamento(ctx, casa, |pz| {
-            pz.bandidos.retain(|_, (_, _, visto)| t - *visto <= balance::RECUERDO_BANDIDO_MS);
-            pz.bandidos.extend(vistos);
-        });
-    }
     ctx.con_pizarra(|pz| {
         pz.bandidos.retain(|_, (_, _, visto)| t - *visto <= balance::RECUERDO_BANDIDO_MS);
         pz.bandidos.extend(vistos);
@@ -1015,11 +1008,10 @@ async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &st
 /// Dentro de su campamento: la leva, y salir a cazar lo que puede vencer o, sin presa conocida, a explorar el anillo.
 async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<(), Fallo> {
     ctx.memoria.en_casa = None;
-    // Dentro no lleva nada en curso: lo que tuviera en el tablero de su Facción y en el del campamento se suelta ya.
+    // Dentro no lleva nada en curso: lo que tuviera en el tablero se suelta ya.
     {
         let yo = ctx.yo.to_string();
         ctx.con_pizarra(|p| p.tablero.soltar_todas(&yo));
-        con_campamento(ctx, casa, |p| p.tablero.soltar_todas(&yo));
     }
     let a = ctx.puerto.observar();
     let leva: Vec<u32> = tropa_en_campamento(a, ctx.yo).iter().filter(|e| e.prestada_por_campamento_id.is_some()).map(|e| e.cantidad).collect();
@@ -1040,10 +1032,10 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     let caravana = caravana_propia(a, ctx.yo);
     if let Some(caravana) = &caravana {
         // Solo sale si el grupo puede con lo que hay en el anillo; si no, sigue cazando para que haya menos bandidos y más gente lista.
-        // Quien sale del campamento juzga por lo que sabe ahora el campamento; la memoria larga es para los caminos.
-        let peor = con_campamento(ctx, casa, |p| p.bandidos.values().filter(|(pos, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS && distancia(pos, &puerta) <= d.anillo.1).map(|(_, x, _)| *x).max().unwrap_or(0));
         let fuerza = ctx.con_pizarra(|p| {
             let juntos = poder + p.listos.iter().filter(|(h, (k, _, hasta))| k == casa && *hasta > t && **h != yo).map(|(_, (_, x, _))| *x).sum::<u32>();
+            // Quien sale del campamento juzga por lo que ve ahora; la memoria larga es para los caminos.
+            let peor = p.bandidos.values().filter(|(pos, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS && distancia(pos, &puerta) <= d.anillo.1).map(|(_, x, _)| *x).max().unwrap_or(0);
             juntos as f64 >= peor as f64 * balance::MARGEN_PARA_FUNDAR
         });
         if fuerza && poder > 0 {
@@ -1075,11 +1067,9 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         p.listos.iter().filter(|(_, (k, _, _))| k == casa).map(|(h, (_, poder, _))| (h.clone(), *poder)).collect()
     });
     let juntos: u32 = grupo.iter().map(|(_, p)| p).sum();
-    // La presa: el bandido del anillo que sabe el campamento más cercano que pueden vencer los que están listos, que no lleve ya otro (de cualquier Facción) y que su
-    // Facción no haya vetado.
-    let vetos = ctx.con_pizarra(|p| p.vetos.clone());
-    let presa = con_campamento(ctx, casa, |p| {
-        let tablero = &p.tablero;
+    // La presa: el bandido apuntado del anillo más cercano que pueden vencer los que están listos y que no tenga ya otro de la Facción.
+    let presa = ctx.con_pizarra(|p| {
+        let (tablero, vetos) = (&p.tablero, &p.vetos);
         p.bandidos
             .iter()
             .filter(|(id, (pos, poder_b, visto))| {
@@ -1095,17 +1085,17 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     if let Some((bandidos, sitio, poder_b)) = presa {
         if poder_b < poder {
             // Solo puede: la reserva antes de salir (los compañeros piensan a la vez: con la reserva después, salían varios a por la misma) y sale derecho a ella.
-            reservar(ctx, casa, &bandidos);
+            reservar(ctx, &bandidos);
             if salir(ctx, casa, true).await? {
                 ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(sitio) })).await?;
                 ctx.memoria.plan = Some(Plan::Cazar { bandidos });
             } else {
-                soltar_caza(ctx, casa, &bandidos);
+                ctx.con_pizarra(|p| p.tablero.soltar(&format!("cazar:{bandidos}"), &yo));
             }
         } else if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar"), None).await? {
             // Lleva al grupo el de menor id: sale, espera en la puerta y los demás se le unen al pensar.
             if let Some(col) = columna(ctx.puerto.observar(), &yo) {
-                reservar(ctx, casa, &bandidos);
+                reservar(ctx, &bandidos);
                 reunir(ctx, &format!("cazar:{bandidos}"), casa, &col.id, &bandidos, ESPERA_GRUPO_MS);
                 ctx.memoria.plan = Some(Plan::Esperar { bandidos, cuantos: grupo.len(), desde: t });
             }
@@ -1116,16 +1106,16 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     // vuelta antes de salir: los compañeros piensan a la vez y, con la tarea tomada después, salían todos.
     let yo = ctx.yo.to_string();
     let vuelta = format!("explorar:{casa}");
-    let toca = con_campamento(ctx, casa, |p| p.explorado.get(casa).is_none_or(|&en| t - en > balance::EXPLORAR_ANILLO_CADA_MS) && p.tablero.tomar(&vuelta, &yo, t, t + balance::TAREA_VALE_MS));
+    let toca = ctx.con_pizarra(|p| p.explorado.get(casa).is_none_or(|&en| t - en > balance::EXPLORAR_ANILLO_CADA_MS) && p.tablero.tomar(&vuelta, &yo, t, t + balance::TAREA_VALE_MS));
     if toca {
         if salir(ctx, casa, false).await? {
             let inicio = (t / 60_000) as u32 % VUELTA;
             ctx.memoria.plan = Some(Plan::Explorar { inicio, paso: inicio });
             return Ok(());
         }
-        con_campamento(ctx, casa, |p| p.tablero.soltar(&vuelta, &yo));
+        ctx.con_pizarra(|p| p.tablero.soltar(&vuelta, &yo));
     }
-    let conocidos = con_campamento(ctx, casa, |p| p.bandidos.values().filter(|(q, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS && distancia(q, &puerta) <= d.anillo.1).count());
+    let conocidos = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, visto)| t - *visto <= VIGENCIA_BANDIDO_MS && distancia(q, &puerta) <= d.anillo.1).count());
     ctx.memoria.en_casa = Some(if conocidos == 0 {
         "En el campamento: no conoce bandidos en el anillo y otro lo recorre o lo recorrió hace poco".into()
     } else {
@@ -1176,7 +1166,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
     match ctx.memoria.plan.take() {
         Some(Plan::Esperar { bandidos, cuantos, desde }) => {
             // Sale cuando lo que lleva de verdad puede con ella; si no se junta bastante a tiempo, se deshace y vuelve a entrar.
-            let presa = con_campamento(ctx, casa, |p| p.bandidos.get(&bandidos).cloned());
+            let presa = ctx.con_pizarra(|p| p.bandidos.get(&bandidos).cloned());
             let clave = format!("cazar:{bandidos}");
             let decision = match &presa {
                 Some((_, poder_b, _)) => decidir_grupo(ctx, d, &clave, casa, &bandidos, desde, balance::ESPERA_GRUPO_TOPE_MS, ESPERA_GRUPO_MS, cuantos, |poder| poder > *poder_b),
@@ -1192,9 +1182,9 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
                     let t = ctx.ahora_ms;
                     ctx.con_pizarra(|p| {
                         p.tablero.cerrar_reunion(casa, &yo);
+                        p.tablero.soltar(&clave, &yo);
                         p.vetos.insert(format!("bandido:{bandidos}"), t + balance::VETO_TRAS_DESHACER_MS);
                     });
-                    soltar_caza(ctx, casa, &bandidos);
                     volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?
                 }
             }
@@ -1203,7 +1193,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         Some(Plan::Explorar { inicio, paso }) if paso >= inicio + VUELTA => {
             // Vuelta acabada: el anillo queda explorado para la pizarra, y a casa.
             let t = ctx.ahora_ms;
-            con_campamento(ctx, casa, |p| p.explorado.insert(casa.into(), t));
+            ctx.con_pizarra(|p| p.explorado.insert(casa.into(), t));
             volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?;
         }
         Some(Plan::Explorar { inicio, paso }) => {
@@ -1216,12 +1206,12 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
             ctx.memoria.plan = Some(Plan::Explorar { inicio, paso: paso + 1 });
         }
         Some(Plan::Cazar { bandidos }) => {
-            let sitio = con_campamento(ctx, casa, |p| p.bandidos.get(&bandidos).map(|b| b.0.clone()));
+            let sitio = ctx.con_pizarra(|p| p.bandidos.get(&bandidos).map(|b| b.0.clone()));
             // En el sitio y sin campamento a la vista: ya no existe.
             let lo_ve = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::CampamentoBandidos(b) if b.id == bandidos));
             let sitio = sitio.filter(|s| lo_ve || distancia(s, &aqui) > d.radio_encuentro);
             if sitio.is_none() {
-                olvidar_bandidos(ctx, casa, &bandidos);
+                ctx.con_pizarra(|p| p.bandidos.remove(&bandidos));
             }
             match sitio {
                 Some(s) if parada && distancia(&s, &aqui) <= d.radio_encuentro => {
@@ -1229,22 +1219,22 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
                     let r = ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: ctx.yo.into(), objetivo, declara_guerra: None })).await?;
                     // Atacado, o ya no existe (lo destruyó otro): fuera de la pizarra, o todos volverían a por él una y otra vez.
                     if r.resultado == Resultado::OrdenAceptada as i32 || r.rechazo.as_ref().is_some_and(|x| x.codigo == "bandidos.desconocido") {
-                        olvidar_bandidos(ctx, casa, &bandidos);
+                        ctx.con_pizarra(|p| p.bandidos.remove(&bandidos));
                     }
-                    soltar_caza(ctx, casa, &bandidos);
+                    ctx.con_pizarra(|p| p.tablero.soltar(&format!("cazar:{bandidos}"), &yo));
                     ctx.memoria.plan = Some(Plan::Volver);
                     ctx.puerto.actuar(marchar(puerta)).await?;
                 }
                 // De camino: sigue (su columna ya va) y la sigue teniendo; si el bandido ya no está apuntado, vuelve.
                 Some(_) if !parada || poder_en_columna(d, ctx.puerto.observar(), ctx.yo, &col.id) > 0 => {
-                    reservar(ctx, casa, &bandidos);
+                    reservar(ctx, &bandidos);
                     if parada {
                         ctx.puerto.actuar(marchar(sitio.unwrap())).await?;
                     }
                     ctx.memoria.plan = Some(Plan::Cazar { bandidos });
                 }
                 _ => {
-                    soltar_caza(ctx, casa, &bandidos);
+                    ctx.con_pizarra(|p| p.tablero.soltar(&format!("cazar:{bandidos}"), &yo));
                     ctx.memoria.plan = Some(Plan::Volver);
                     ctx.puerto.actuar(marchar(puerta)).await?;
                 }
@@ -1281,35 +1271,16 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
     Ok(())
 }
 
-/// El tablón del campamento de mercenarios `casa`, que comparten los bots sin plaza de todas las Facciones que viven en él: los bandidos vistos en su anillo, cuándo se dio
-/// la última vuelta, quién la da y qué campamentos de bandidos lleva ya alguien. Así hay una vuelta y una caza por campamento de bandidos, no una por Facción.
-fn con_campamento<C: Tipos + ?Sized, R>(ctx: &Contexto<'_, C>, casa: &str, f: impl FnOnce(&mut Pizarra) -> R) -> R {
-    ctx.con_pizarra_en(&format!("campamento:{casa}"), f)
-}
-
-/// Dice en el tablón de su campamento que esa presa es suya.
-fn reservar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, casa: &str, bandidos: &str) {
+/// Dice a su Facción que esa presa es suya.
+fn reservar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, bandidos: &str) {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
-    con_campamento(ctx, casa, |p| p.tablero.tomar(&format!("cazar:{bandidos}"), &yo, t, t + balance::CAZA_RESERVADA_MS));
-}
-
-/// Suelta la presa, en su Facción (la reunión del grupo) y en el tablón de su campamento.
-fn soltar_caza<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, casa: &str, bandidos: &str) {
-    let (yo, clave) = (ctx.yo.to_string(), format!("cazar:{bandidos}"));
-    ctx.con_pizarra(|p| p.tablero.soltar(&clave, &yo));
-    con_campamento(ctx, casa, |p| p.tablero.soltar(&clave, &yo));
-}
-
-/// Un campamento de bandidos que ya no está: fuera de su Facción y del tablón de su campamento.
-fn olvidar_bandidos<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, casa: &str, bandidos: &str) {
-    ctx.con_pizarra(|p| p.bandidos.remove(bandidos));
-    con_campamento(ctx, casa, |p| p.bandidos.remove(bandidos));
+    ctx.con_pizarra(|p| p.tablero.tomar(&format!("cazar:{bandidos}"), &yo, t, t + balance::CAZA_RESERVADA_MS));
 }
 
 /// A casa: en la puerta, entra y vacía el carro en su almacén personal; si no, marcha a ella.
 async fn volver<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str, col: &pb::Ejercito, puerta: &Punto, aqui: &Punto, parada: bool) -> Result<(), Fallo> {
     let yo = ctx.yo.to_string();
-    con_campamento(ctx, casa, |p| p.tablero.soltar(&format!("explorar:{casa}"), &yo));
+    ctx.con_pizarra(|p| p.tablero.soltar(&format!("explorar:{casa}"), &yo));
     if distancia(puerta, aqui) > d.radio_puerta {
         ctx.memoria.plan = Some(Plan::Volver);
         if parada {

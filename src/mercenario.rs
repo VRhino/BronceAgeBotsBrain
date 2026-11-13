@@ -110,6 +110,11 @@ fn tropa<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
         .collect()
 }
 
+/// De su tropa, lo que cabe en su Liderazgo.
+fn cabe<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos) -> Vec<String> {
+    crate::plaza::lo_que_cabe(ctx.puerto.observar(), ctx.yo, d, &tropa(ctx))
+}
+
 fn ids(escuadras: Vec<pb::Escuadron>) -> Vec<String> {
     escuadras.into_iter().map(|e| e.id).collect()
 }
@@ -301,7 +306,8 @@ async fn preparar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str) -> R
 }
 
 async fn salir_del_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str) -> Result<bool, Fallo> {
-    let escuadron_ids = ids(tropa(ctx));
+    let d = datos::de(ctx.puerto).await?;
+    let escuadron_ids = cabe(ctx, &d);
     // Sale en columna personal: solo así se une luego a un ejército en el campo.
     let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: casa.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union: None, objetivo: None, caravana_fundacion_id: None });
     Ok(ctx.intentar("salir", o, 10 * 60_000).await?.is_some_and(|r| r.resultado == Resultado::OrdenAceptada as i32))
@@ -319,7 +325,8 @@ async fn a_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, h: &pb::Heroe) ->
             // De visita sale con lo que entró; solo quien reside aquí elige su tropa.
             let heroe_id = ctx.yo.to_string();
             let o = if h.residencia_id.as_ref() == Some(&p) {
-                O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: p, heroe_id, escuadron_ids: ids(tropa(ctx)), carga: None })
+                let d = datos::de(ctx.puerto).await?;
+                O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: p, heroe_id, escuadron_ids: cabe(ctx, &d), carga: None })
             } else {
                 O::SalirDeAsentamiento(pb::OrdenSalirDeAsentamiento { asentamiento_id: p, heroe_id })
             };
@@ -446,7 +453,7 @@ async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         }
     }
     if let ("unirse", Objetivo::ConvocatoriaId(c)) = (orden.tipo.as_str(), &objetivo) {
-        let escuadron_ids = ids(tropa(ctx));
+        let escuadron_ids = cabe(ctx, d);
         let o = O::UnirseAConvocatoria(pb::OrdenUnirseAConvocatoria { heroe_id: yo, convocatoria_id: c.clone(), escuadron_ids, carga: None });
         ctx.intentar(&format!("convocatoria:{c}"), o, REINTENTO_MS).await?;
         return Ok(());

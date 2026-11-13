@@ -994,7 +994,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, c
 
 /// Como [`salir`], con la política de unión de su columna (`aceptar`: los compañeros se le unen en la puerta) y la Caravana de Fundación que espera dentro y se lleva.
 async fn salir_con<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, campamento: &str, con_tropa: bool, politica: Option<&str>, caravana: Option<&str>) -> Result<bool, Fallo> {
-    let escuadron_ids = if con_tropa { tropa_en_campamento(ctx.puerto.observar(), ctx.yo).into_iter().map(|e| e.id).collect() } else { vec![] };
+    let escuadron_ids = if con_tropa { crate::plaza::lo_que_cabe(ctx.puerto.observar(), ctx.yo, &*datos::de(ctx.puerto).await?, &tropa_en_campamento(ctx.puerto.observar(), ctx.yo)) } else { vec![] };
     let politica_de_union = politica.map(String::from);
     let o = O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: campamento.into(), heroe_id: ctx.yo.into(), escuadron_ids, carga: None, politica_de_union, objetivo: None, caravana_fundacion_id: caravana.map(String::from) });
     let sale = aceptada(&ctx.intentar(&format!("salir:{campamento}"), o, 10 * 60_000).await?);

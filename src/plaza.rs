@@ -1323,6 +1323,12 @@ fn liderazgo<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos) -> u32 {
     crate::cerebro::heroe(ctx.puerto.observar(), ctx.yo).map(|h| h.liderazgo_base).filter(|l| *l > 0).unwrap_or(d.liderazgo)
 }
 
+/// Lo que cabe en su Liderazgo de `escuadras` ([`para_llevar`]): para quien sale de un campamento o de visita, sin guarniciones que llenar.
+pub(crate) fn lo_que_cabe(a: &contrato::almacen::Almacen, yo: &str, d: &Datos, escuadras: &[pb::Escuadron]) -> Vec<String> {
+    let liderazgo = crate::cerebro::heroe(a, yo).map(|h| h.liderazgo_base).filter(|l| *l > 0).unwrap_or(d.liderazgo);
+    para_llevar(d, escuadras, liderazgo)
+}
+
 /// Lo que lleva al salir, de sus `escuadras`: las mejores (por poder) que caben en su `liderazgo`, cada una con el coste del escalón de su tropa. Lo demás es para las
 /// guarniciones. ponytail: voraz, no la mejor combinación posible; basta mientras el coste va por escalón y el poder sube con él.
 fn para_llevar(d: &Datos, escuadras: &[pb::Escuadron], liderazgo: u32) -> Vec<String> {

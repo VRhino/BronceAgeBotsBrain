@@ -257,7 +257,13 @@ async fn guarda_la_plaza_y_va_donde_le_mandan() {
         }
     }
     let plaza = plaza.expect("fundó");
-    // Quien funda sigue fuera con su columna y su carro.
+    // Quien funda entra a residir en la plaza y su columna se deshace dentro (el carro se queda con él): sale con su tropa y su carro.
+    let escuadron_ids = rey.observar().ambitos.values().flat_map(|a| a.entidades.values()).filter_map(|c| match c {
+        Cuerpo::Escuadron(e) if e.heroe_id == yo => Some(e.id.clone()),
+        _ => None,
+    });
+    let salir = O::SalirAlMundo(pb::OrdenSalirAlMundo { asentamiento_id: plaza.clone(), heroe_id: yo.clone(), escuadron_ids: escuadron_ids.collect::<std::collections::BTreeSet<_>>().into_iter().collect(), carga: None });
+    aceptada(rey.actuar(salir).await.unwrap());
     aceptada(rey.actuar(marchar(&yo, &casa)).await.unwrap());
     let objetivo = Some(pb::ObjetivoMercenario { tipo: Some(Objetivo::AsentamientoId(plaza.clone())) });
     let mut firmado = false;

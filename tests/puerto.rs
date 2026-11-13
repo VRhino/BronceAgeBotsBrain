@@ -23,7 +23,7 @@ async fn un_bot_juega_por_el_contrato_y_reanuda_tras_un_corte() {
 
     // Nace en un campamento, como cualquier jugador.
     let camp = bot.bienvenida.campamentos_para_elegir.first().expect("un campamento para nacer").clone();
-    let r = bot.actuar(O::CrearHeroe(pb::OrdenCrearHeroe { display_name: "Bot 1".into(), campamento_id: camp.campamento_id, ..Default::default() })).await.expect("crear_heroe");
+    let r = bot.actuar(O::CrearHeroe(pb::OrdenCrearHeroe { display_name: "Bot 1".into(), campamento_id: camp.campamento_id, class_definition_id: "dagas".into(), ..Default::default() })).await.expect("crear_heroe");
     assert_eq!(r.resultado, Resultado::OrdenAceptada as i32, "{r:?}");
     let heroe = r.creadas.iter().find(|c| c.entidad == TipoEntidad::Heroe as i32).expect("nació un héroe").id.clone();
     assert!(bot.observar().ambitos.contains_key(&format!("HEROE:{heroe}")), "la respuesta causal ya trae su ámbito");

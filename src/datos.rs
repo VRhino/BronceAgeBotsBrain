@@ -125,6 +125,8 @@ pub struct Datos {
     /// El Liderazgo de un héroe sin el suyo propio (`LIDERAZGO.base`) y el que compromete una escuadra por el escalón de su tropa (`costePorEscalon`).
     pub liderazgo: u32,
     pub coste_liderazgo: HashMap<u32, u32>,
+    /// Las clases del héroe (`CLASES_HEROE` de Objetos_Del_Heroe), en el orden de los datos: `crear_heroe` pide una.
+    pub clases: Vec<String>,
 }
 
 /// Los precios de los manufacturados a partir de los de `base` y de las `recetas` (`produce`, lo que consume por unidad): la más barata, resuelta en cadena (un lingote de
@@ -305,6 +307,7 @@ impl Datos {
             mejoras,
             liderazgo: ht["LIDERAZGO"]["base"].as_u64().unwrap_or(100) as u32,
             coste_liderazgo: ht["LIDERAZGO"]["costePorEscalon"].as_object().into_iter().flatten().filter_map(|(e, c)| Some((e.parse().ok()?, c.as_u64()? as u32))).collect(),
+            clases: d["Objetos_Del_Heroe"]["CLASES_HEROE"]["clases"].as_array().into_iter().flatten().filter_map(|c| Some(c["id"].as_str()?.to_string())).collect(),
         })
     }
 
@@ -314,6 +317,11 @@ impl Datos {
     }
 
     /// El poder de una escuadra: sus soldados por el poder de su tropa.
+    /// La clase del `n`-ésimo héroe: se reparten por turno (vacía si los datos no traen clases; el servidor la rechaza).
+    pub fn clase(&self, n: usize) -> String {
+        self.clases.get(n % self.clases.len().max(1)).cloned().unwrap_or_default()
+    }
+
     pub fn poder_de(&self, e: &contrato::v1::Escuadron) -> u32 {
         e.cantidad * self.poder.get(&e.tropa_id).copied().unwrap_or(0)
     }

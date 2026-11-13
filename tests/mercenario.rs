@@ -134,7 +134,7 @@ impl Prueba {
         acceso::registrar(&self.dir, &c, "").await.expect("alta");
         let mut rey = Puerto::entrar_como(&self.dir, c, TipoCliente::ClienteUnity).await.expect("entrar");
         let casa = rey.bienvenida.campamentos_para_elegir.iter().find(|k| k.campamento_id == self.campamento).and_then(|k| k.posicion.clone()).expect("su campamento");
-        let r = aceptada(rey.actuar(O::CrearHeroe(pb::OrdenCrearHeroe { display_name: "Rey".into(), campamento_id: self.campamento.clone(), ..Default::default() })).await.unwrap());
+        let r = aceptada(rey.actuar(O::CrearHeroe(pb::OrdenCrearHeroe { display_name: "Rey".into(), campamento_id: self.campamento.clone(), class_definition_id: "dagas".into(), ..Default::default() })).await.unwrap());
         let yo = r.creadas.iter().find(|c| c.entidad == TipoEntidad::Heroe as i32).unwrap().id.clone();
         aceptada(rey.actuar(O::CrearFaccion(pb::OrdenCrearFaccion { nombre: "Humanos".into(), sigilo: None })).await.unwrap());
         comun::dar_almacen(&self.dir, &yo, "oro", 5_000_000.0).await;

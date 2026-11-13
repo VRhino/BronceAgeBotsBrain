@@ -520,12 +520,13 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
             let mut p = Puerto::entrar(&cfg.servidor, cuenta.clone()).await?;
             let elegido = campamento.clone().or_else(|| cfg.lugares.elegir(&p.bienvenida.campamentos_para_elegir));
             let elegido = elegido.ok_or_else(|| Fallo::Registro("no hay campamentos donde nacer".into()))?;
+            let clase = crate::datos::de(&p).await?.clase(n);
             // El nombre es único en todo el servidor: si otro (un jugador, la otra población) ya lo lleva, prueba con un apellido de número.
             let mut r = None;
             for intento in 0..5 {
                 let base = crate::libro::nombre(l.grupo, n);
                 let display_name = if intento == 0 { base } else { format!("{base} {}", n * 10 + intento) };
-                let x = p.actuar(O::CrearHeroe(OrdenCrearHeroe { display_name, campamento_id: elegido.clone(), ..Default::default() })).await?;
+                let x = p.actuar(O::CrearHeroe(OrdenCrearHeroe { display_name, campamento_id: elegido.clone(), class_definition_id: clase.clone(), ..Default::default() })).await?;
                 let repetido = x.rechazo.as_ref().is_some_and(|e| e.codigo == "heroe.nombre_en_uso");
                 r = Some(x);
                 if !repetido {

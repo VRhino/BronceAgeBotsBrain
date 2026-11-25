@@ -1,4 +1,4 @@
-//! El proceso de bots contra un servidor. Por entorno: `BOTS_SERVIDOR` (127.0.0.1:7878), `CODIGO_REGISTRO_BOTS`, `BOTS_REGISTRO` (bots-registro.json), `BOTS_TOTAL` (30),
+//! El proceso de bots contra un servidor. Por entorno: `BOTS_SERVIDOR` (127.0.0.1:7878; con `https://…` entra cifrado a uno publicado, y `BOTS_RAIZ_TLS` añade raíces de un PEM), `CODIGO_REGISTRO_BOTS`, `BOTS_REGISTRO` (bots-registro.json), `BOTS_TOTAL` (30),
 //! `BOTS_DIAS_LLEGADA` (3), `BOTS_SEMILLA` (1), `BOTS_CADA_MS` (300000, de mundo), `BOTS_HORARIO` (`por-semilla` o `siempre`), `BOTS_CAMPAMENTOS` (`camp-3,camp-7`; sin ella, todos) y
 //! `BOTS_POR_CAMPAMENTO` (0). Ctrl+C los desconecta y para.
 //!
@@ -23,7 +23,7 @@ async fn main() -> Result<(), String> {
     let poblacion = if mercenarios { Poblacion::Mercenarios } else { Poblacion::Libres };
     let cfg = Config {
         // El panel del motor la pasa como URL (`http://localhost:7878`), como al TypeScript.
-        servidor: var("BOTS_SERVIDOR", "127.0.0.1:7878").trim_start_matches("http://").trim_start_matches("ws://").trim_end_matches('/').into(),
+        servidor: bronce_age_bots_brain::acceso::normalizar(&var("BOTS_SERVIDOR", "127.0.0.1:7878")),
         codigo_bots: var("CODIGO_REGISTRO_BOTS", ""),
         registro: var("BOTS_REGISTRO", if mercenarios { "mercs-registro.json" } else { "bots-registro.json" }).into(),
         total: num("BOTS_TOTAL", if mercenarios { "0" } else { "30" })? as u32,
@@ -36,7 +36,7 @@ async fn main() -> Result<(), String> {
     let token = var("BOTS_TOKEN", "");
     if !token.is_empty() {
         let por_defecto = serde_json::json!({
-            "servidor": format!("http://{}", cfg.servidor), "total": cfg.total, "diasLlegada": cfg.dias_llegada, "semilla": cfg.semilla,
+            "servidor": if cfg.servidor.starts_with("https://") { cfg.servidor.clone() } else { format!("http://{}", cfg.servidor) }, "total": cfg.total, "diasLlegada": cfg.dias_llegada, "semilla": cfg.semilla,
             "cadaMs": cfg.cada_ms, "horario": if cfg.siempre { "siempre" } else { "por-semilla" },
             "campamentos": cfg.lugares.campamentos, "porCampamento": cfg.lugares.por_campamento,
         });

@@ -1796,7 +1796,7 @@ async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, 
         _ => None,
     });
     let Some(batalla) = batalla else { return Ok(false) };
-    let o = O::UnirseABatalla(pb::OrdenUnirseABatalla { heroe_id: ctx.yo.into(), battle_id: batalla.clone(), lado: Some("defensor".into()) });
+    let o = O::UnirseABatalla(pb::OrdenUnirseABatalla { heroe_id: ctx.yo.into(), battle_id: batalla.clone(), lado: Some("defensor".into()), escuadron_ids: vec![] });
     Ok(aceptada(&ctx.intentar(&format!("defender:{batalla}"), o, ESPERA_TRAS_RECHAZO_MS).await?))
 }
 

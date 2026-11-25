@@ -18,7 +18,7 @@ use contrato::v1::{
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::{net::TcpStream, time::timeout};
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message, Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::{acceso, Credenciales, Fallo};
 
@@ -349,7 +349,7 @@ impl Puerto {
 
     async fn conectar(&mut self) -> Result<(), Fallo> {
         self.ws = None;
-        let (ws, _) = connect_async(format!("ws://{}/", self.dir)).await.map_err(|e| Fallo::Red(e.to_string()))?;
+        let (ws, _) = connect_async_tls_with_config(acceso::url_ws(&self.dir), None, false, Some(Connector::Rustls(acceso::tls()))).await.map_err(|e| Fallo::Red(e.to_string()))?;
         self.ws = Some(ws);
         self.ultima = 0;
         let mut hola = self.almacen.hola(&self.token, self.tipo);

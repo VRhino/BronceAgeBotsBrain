@@ -280,6 +280,10 @@ impl Servicio {
     pub async fn retomar(self: &Arc<Self>) {
         let Ok(t) = std::fs::read_to_string(self.ruta_en_marcha()) else { return };
         match serde_json::from_str::<ConfigBots>(&t) {
+            Ok(c) if c.partida.trim().is_empty() => {
+                let _ = std::fs::remove_file(self.ruta_en_marcha());
+                self.registrar("info", "lo que estaba en marcha no dice de qué partida era: no se retoma".into());
+            }
             // Una partida borrada no se retoma: sus cuentas ya no existen.
             Ok(c) if !self.ruta_registro(&c.partida).exists() => {
                 let _ = std::fs::remove_file(self.ruta_en_marcha());
@@ -298,12 +302,13 @@ impl Servicio {
     /// el servidor del juego esté levantado.
     fn lanzar(self: Arc<Self>, i: &mut Interno, c: ConfigBots, esperar: bool) {
         let codigo = c.codigo_registro_bots.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| self.ajustes.codigo_bots.clone());
-        let servidor: String = c.servidor.trim_start_matches("http://").trim_start_matches("ws://").trim_end_matches('/').trim_end_matches("/v1").into();
+        let servidor: String = crate::acceso::normalizar(&c.servidor);
         let registro = self.ruta_registro(&c.partida);
         let control = Arc::new(Control::default());
         (i.fase, i.error, i.config, i.control) = ("arrancando", None, Some(c.clone()), control.clone());
         let yo = self;
         tokio::spawn(async move {
+            let mut intentos = 0u32;
             let r = loop {
                 let cfg = Config {
                     servidor: servidor.clone(),
@@ -322,7 +327,12 @@ impl Servicio {
                     Poblacion::Mercenarios => Proceso::arrancar_con(cfg, Mercenario, control.clone()).await,
                 };
                 match r {
-                    Err(Fallo::Red(_)) if esperar => {
+                    Err(Fallo::Red(e)) if esperar => {
+                        // Uno por minuto en el log: sin él, «Arrancando…» no dice qué espera.
+                        if intentos % 12 == 0 {
+                            yo.registrar("info", format!("esperando al servidor del juego: {e}"));
+                        }
+                        intentos += 1;
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         // Lo pararon desde el panel mientras esperaba.
                         if yo.interno.lock().await.fase != "arrancando" {
@@ -344,6 +354,13 @@ impl Servicio {
                     (i.fase, i.iniciado_en, i.proceso) = ("corriendo", Some(ahora()), Some(p));
                     drop(i);
                     yo.registrar("info", "bots en marcha".into());
+                }
+                // Retomando un registro que el servidor ya no conoce (la partida se rehízo): no se vuelve a retomar; el registro queda en disco, huérfano, para borrarlo desde el panel.
+                Err(Fallo::Registro(e)) if esperar => {
+                    let _ = std::fs::remove_file(yo.ruta_en_marcha());
+                    (i.fase, i.error, i.config) = ("inactivo", None, None);
+                    drop(i);
+                    yo.registrar("error", format!("no se retoma: {e}"));
                 }
                 Err(f) => {
                     (i.fase, i.error) = ("error", Some(format!("{f:?}")));
@@ -368,6 +385,33 @@ impl Servicio {
         }
     }
 
+    /// Los registros de bots de esta población que hay en disco: los de `BOTS_REGISTROS` (`<prefijo>-<partida>.json`) y los de dentro de la carpeta de cada partida.
+    /// El panel marca huérfanos los que no son de la partida que sirve el motor y los borra con `reiniciarRegistro`.
+    fn registros_en_disco(&self) -> Vec<Value> {
+        let prefijo = self.ajustes.poblacion.prefijo();
+        let modificado = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+        let mut v = Vec::new();
+        for e in std::fs::read_dir(&self.ajustes.registros).into_iter().flatten().flatten() {
+            let p = e.path();
+            let partida = if p.is_dir() {
+                let r = p.join(format!("{prefijo}.json"));
+                if !r.exists() {
+                    continue;
+                }
+                std::fs::read_to_string(p.join("partida.id")).map(|s| s.trim().to_string()).unwrap_or_else(|_| e.file_name().to_string_lossy().into())
+            } else {
+                let n = e.file_name().to_string_lossy().to_string();
+                match n.strip_prefix(&format!("{prefijo}-")).and_then(|n| n.strip_suffix(".json")) {
+                    Some(partida) => partida.to_string(),
+                    None => continue,
+                }
+            };
+            let ruta = self.ruta_registro(&partida);
+            v.push(json!({"partida": partida, "ruta": ruta.display().to_string(), "modificadoEn": modificado(&ruta)}));
+        }
+        v
+    }
+
     async fn comando(self: Arc<Self>, v: &Value) -> Result<Value, String> {
         let mut i = self.interno.lock().await;
         let heroe = || v["heroeId"].as_str().map(String::from).ok_or("falta heroeId");
@@ -379,6 +423,9 @@ impl Servicio {
                     return Err(format!("ya está {}", i.fase));
                 }
                 let c: ConfigBots = serde_json::from_value(v["config"].clone()).map_err(|e| format!("config: {e}"))?;
+                if c.partida.trim().is_empty() {
+                    return Err("falta la partida (gameId)".into());
+                }
                 if accion == "conectar" && !self.ruta_registro(&c.partida).exists() {
                     return Err(format!("no hay bots registrados en la partida {}: usa iniciar", c.partida));
                 }
@@ -546,6 +593,7 @@ impl Servicio {
             "salud": {"peticionesMin": peticiones, "erroresMin": errores, "latenciaP50": p50, "latenciaP95": p95, "socketsAbiertos": conectados, "sesionesRenovadas": 0},
             "bots": bots,
             "pizarras": pizarras,
+            "registrosEnDisco": self.registros_en_disco(),
             "codigoEnEntorno": !self.ajustes.codigo_bots.is_empty(),
             "poblacion": self.ajustes.poblacion.prefijo(),
             "porDefecto": self.ajustes.por_defecto,

@@ -8,7 +8,9 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{acceso, Fallo, Puerto};
+use contrato::v1::{self as pb, Punto};
+
+use crate::{acceso, cerebro::distancia, Fallo, Puerto};
 
 pub struct Tropa {
     pub id: String,
@@ -68,6 +70,49 @@ pub struct Requisito {
     pub con_nivel: Vec<(String, u32)>,
 }
 
+/// Lo que mide cada lugar del mapa (`TAMANOS_MAPA.radio`, en milésimas). Desde el 2026-11-23 el motor lo mide desde su borde: marchar a un lugar acaba en su
+/// contorno, su puerta está a `radio_puerta` o menos de ese borde y se le ataca a `radio_encuentro` o menos.
+#[derive(Debug, Clone, Default)]
+pub struct Tamanos {
+    pub campamento: i64,
+    pub bandidos: i64,
+    /// Por nivel, del 1 al 5.
+    plaza_sin_muralla: Vec<i64>,
+    plaza_con_muralla: Vec<i64>,
+    pueblo: i64,
+    /// Por nivel, del 1 al 3.
+    aldea: Vec<i64>,
+    /// Por etapa: atalaya, fuerte, ciudadela.
+    avanzada: Vec<i64>,
+}
+
+fn del_nivel(lista: &[i64], nivel: u32) -> i64 {
+    lista.get((nivel.max(1) as usize).min(lista.len()).saturating_sub(1)).copied().unwrap_or(0)
+}
+
+impl Tamanos {
+    pub fn plaza(&self, nivel: u32, muralla: bool) -> i64 {
+        del_nivel(if muralla { &self.plaza_con_muralla } else { &self.plaza_sin_muralla }, nivel)
+    }
+
+    pub fn pueblo(&self, p: &pb::Pueblo) -> i64 {
+        if p.nodo_id.is_empty() { del_nivel(&self.aldea, p.nivel_aldea.unwrap_or(1)) } else { self.pueblo }
+    }
+
+    pub fn avanzada(&self, etapa: u32) -> i64 {
+        del_nivel(&self.avanzada, etapa)
+    }
+
+    /// Lo que mide la obra de un pueblo, una aldea o una avanzada nuevos (la de una mejora o una reparación mide lo que ya está en pie).
+    pub fn obra_nueva(&self, o: &pb::ObraDeMapa) -> i64 {
+        match pb::TipoObra::try_from(o.tipo).unwrap_or_default() {
+            pb::TipoObra::ObraPueblo => self.pueblo,
+            pb::TipoObra::ObraAldea | pb::TipoObra::ObraMejoraAldea => del_nivel(&self.aldea, 1),
+            _ => del_nivel(&self.avanzada, 1),
+        }
+    }
+}
+
 pub struct Datos {
     /// El coste de la Caravana de Fundación desde un campamento, y desde una plaza, por recurso.
     pub costo_refundacion: Vec<(String, i64)>,
@@ -83,6 +128,8 @@ pub struct Datos {
     /// Lo que consume una columna en marcha frente a parada (`factorConsumoEnMarcha / factorConsumoEstacionado`): los víveres que se ven bajar a la puerta, por esto, en marcha.
     pub marcha_sobre_parada: f64,
     pub radio_puerta: i64,
+    /// Lo que mide cada lugar del mapa.
+    pub tamanos: Tamanos,
     pub radio_encuentro: i64,
     /// Desde dónde se inspecciona.
     pub radio_inspeccion: i64,
@@ -149,6 +196,16 @@ pub fn precios_con_derivados(base: &BTreeMap<String, f64>, recetas: &[(String, V
 }
 
 impl Datos {
+    /// ¿Está `aqui` a la puerta del lugar de centro `centro` y radio `radio` ([`Tamanos`])?
+    pub fn a_la_puerta(&self, centro: &Punto, radio: i64, aqui: &Punto) -> bool {
+        distancia(centro, aqui) <= radio + self.radio_puerta
+    }
+
+    /// ¿Lo alcanza desde `aqui` para atacarlo?
+    pub fn al_alcance(&self, centro: &Punto, radio: i64, aqui: &Punto) -> bool {
+        distancia(centro, aqui) <= radio + self.radio_encuentro
+    }
+
     /// El precio base de `bien`, en oro por unidad (0 si no cotiza).
     pub fn precio(&self, bien: &str) -> f64 {
         self.precios.get(bien).copied().unwrap_or(0.0)
@@ -282,6 +339,19 @@ impl Datos {
             velocidad,
             marcha_sobre_parada,
             radio_puerta: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioPuerta"], "radioPuerta")?,
+            tamanos: {
+                let r = &eco["TAMANOS_MAPA"]["radio"];
+                let lista = |v: &Value, claves: &[&str]| claves.iter().map(|k| mil(&v[*k], "TAMANOS_MAPA")).collect::<Result<Vec<_>, _>>();
+                Tamanos {
+                    campamento: mil(&r["campamentoMercenarios"], "campamentoMercenarios")?,
+                    bandidos: mil(&r["campamentoBandidos"], "campamentoBandidos")?,
+                    plaza_sin_muralla: lista(&r["plaza"]["sinMuralla"], &["1", "2", "3", "4", "5"])?,
+                    plaza_con_muralla: lista(&r["plaza"]["conMuralla"], &["1", "2", "3", "4", "5"])?,
+                    pueblo: mil(&r["pueblo"], "pueblo")?,
+                    aldea: lista(&r["aldea"], &["1", "2", "3"])?,
+                    avanzada: lista(&r["avanzada"], &["atalaya", "fuerte", "ciudadela"])?,
+                }
+            },
             radio_encuentro: mil(&d["Movimiento_Ejercitos"]["LOGISTICA"]["radioEncuentro"], "radioEncuentro")?,
             radio_inspeccion: mil(&d["Movimiento_Ejercitos"]["MOVIMIENTO"]["radioInspeccion"], "radioInspeccion")?,
             anillo: (mil(&anillo["radioMin"], "anillo")?, mil(&anillo["radioMax"], "anillo")?),
@@ -359,5 +429,18 @@ mod precios {
         let p = precios_con_derivados(&base, &recetas);
         assert_eq!((p["lingoteCobre"], p["lingoteEstano"], p["armaMadera"]), (6.0, 30.0, 2.0));
         assert!((p["lingoteBronce"] - 21.6).abs() < 1e-9, "como el motor: 1,6 × 6 + 0,4 × 30");
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn la_plaza_mide_lo_de_su_nivel_y_su_muralla() {
+        let t = Tamanos { plaza_sin_muralla: vec![1380, 1760, 4210, 5130, 5680], plaza_con_muralla: vec![1380, 1980, 4650, 5710, 6270], ..Default::default() };
+        assert_eq!(t.plaza(3, false), 4210);
+        assert_eq!(t.plaza(3, true), 4650);
+        assert_eq!((t.plaza(0, false), t.plaza(9, true)), (1380, 6270), "fuera de la tabla, la del extremo");
     }
 }

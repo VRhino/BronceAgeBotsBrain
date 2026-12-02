@@ -30,6 +30,9 @@ struct Visto {
     de_ronda: bool,
     dentro_de: Option<String>,
     columna: Option<(String, Punto)>,
+    /// Sus escuadras, fuera de guarnición, y las que lleva su columna.
+    escuadras: Vec<String>,
+    en_columna: Vec<String>,
     fallos: Vec<String>,
 }
 
@@ -53,7 +56,12 @@ impl Cerebro for Mira {
             })
         });
         let tablon = a.ambitos.values().flat_map(|a| a.entidades.values()).any(|c| matches!(c, Cuerpo::CampamentoMercenarios(k) if k.tablon.iter().any(|o| o.heroe_id == ctx.yo)));
-        let col = bronce_age_bots_brain::cerebro::columna(a, ctx.yo).map(|e| (e.id.clone(), bronce_age_bots_brain::cerebro::posicion(&e, ctx.ahora_ms)));
+        let columna = bronce_age_bots_brain::cerebro::columna(a, ctx.yo);
+        let col = columna.as_ref().map(|e| (e.id.clone(), bronce_age_bots_brain::cerebro::posicion(e, ctx.ahora_ms)));
+        let escuadras = a.ambitos.values().flat_map(|a| a.entidades.values()).filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.cantidad > 0 && !e.en_guarnicion => Some(e.id.clone()),
+            _ => None,
+        });
         let mut v = self.0.lock().unwrap();
         let e = v.entry(ctx.yo.to_string()).or_default();
         e.en_el_tablon = tablon;
@@ -66,6 +74,8 @@ impl Cerebro for Mira {
         });
         e.de_ronda |= !e.contratado && col.is_some();
         e.columna = col;
+        e.escuadras = escuadras.collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        e.en_columna = columna.map(|c| c.escuadron_ids).unwrap_or_default();
         if let Err(f) = &r {
             e.fallos.push(format!("{f:?}"));
         }
@@ -226,6 +236,56 @@ async fn se_une_al_ejercito_que_acompana() {
     p.contratar(&mut rey, "acompanar", Objetivo::EjercitoId(col.clone())).await;
     comun::acelerar(&p.dir, 60).await;
     p.hasta("está en su columna", 120, |v| v.columna.as_ref().is_some_and(|c| c.0 == col)).await;
+    p.acabar().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn en_el_sequito_se_une_a_la_columna_de_su_comandante() {
+    let Some(p) = Prueba::nueva().await else { return };
+    let (mut rey, yo, col, _) = p.rey().await;
+    p.contratar(&mut rey, "servicio_personal", Objetivo::HeroeId(yo)).await;
+    comun::acelerar(&p.dir, 60).await;
+    p.hasta("está en la columna de su comandante", 120, |v| v.columna.as_ref().is_some_and(|c| c.0 == col)).await;
+    p.acabar().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sale_con_el_loadout_que_le_fija_su_comandante() {
+    let Some(p) = Prueba::nueva().await else { return };
+    let (mut rey, yo, col, _) = p.rey().await;
+    let suyas = rey.observar().ambitos.values().flat_map(|a| a.entidades.values()).filter_map(|c| match c {
+        Cuerpo::Ejercito(e) if e.id == col => Some(e.escuadron_ids.clone()),
+        _ => None,
+    });
+    let suyas = suyas.into_iter().next().expect("la tropa del rey");
+    // Juntos en el campamento: el rey vuelve a entrar y el mercenario recibe una escuadra más.
+    aceptada(rey.actuar(O::EntrarEnCampamento(pb::OrdenEntrarEnCampamento { campamento_id: p.campamento.clone(), heroe_id: yo.clone() })).await.unwrap());
+    let antes = p.visto().escuadras.len();
+    let campos = vec![("heroe_id", valor(Kind::StringValue(p.merc.clone()))), ("tropa_id", valor(Kind::StringValue("milicia_lanceros".into()))), ("cantidad", valor(Kind::NumberValue(1.0)))];
+    administrar(&p.dir, "dar_escuadra", campos).await;
+    p.hasta("tiene una escuadra más", 60, |v| v.escuadras.len() > antes.max(1)).await;
+    p.contratar(&mut rey, "servicio_personal", Objetivo::HeroeId(yo.clone())).await;
+    let loadout = vec![p.visto().escuadras.last().unwrap().clone()];
+    // Si estaba de ronda, vuelve a su campamento: hasta entonces no están juntos.
+    comun::acelerar(&p.dir, 60).await;
+    let mut fijado = false;
+    for _ in 0..1200 {
+        rey.atender(Duration::from_millis(100)).await.unwrap();
+        let o = O::FijarLoadoutDeMercenario(pb::OrdenFijarLoadoutDeMercenario { mercenario_id: p.merc.clone(), squad_ids: loadout.clone() });
+        if rey.actuar(o).await.unwrap().resultado == Resultado::OrdenAceptada as i32 {
+            fijado = true;
+            break;
+        }
+    }
+    assert!(fijado, "no llegó a fijarle el loadout");
+    let politica_de_union = Some("aceptar".to_string());
+    aceptada(rey.actuar(O::SalirDelCampamento(pb::OrdenSalirDelCampamento { campamento_id: p.campamento.clone(), heroe_id: yo.clone(), escuadron_ids: suyas, politica_de_union, ..Default::default() })).await.unwrap());
+    let col = bronce_age_bots_brain::cerebro::columna(rey.observar(), &yo).expect("su columna nueva").id;
+    p.hasta("va con su comandante y solo con su loadout", 120, |v| {
+        let mias: Vec<&String> = v.en_columna.iter().filter(|e| v.escuadras.contains(e)).collect();
+        v.columna.as_ref().is_some_and(|c| c.0 == col) && mias == loadout.iter().collect::<Vec<_>>()
+    })
+    .await;
     p.acabar().await;
 }
 

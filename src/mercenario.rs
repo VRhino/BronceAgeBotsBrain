@@ -38,6 +38,8 @@ pub struct Memoria {
     presa: Option<String>,
     /// Los soldados que llegó a tener cada escuadra suya: con menos, la repone.
     tropa: BTreeMap<String, u32>,
+    /// En el Séquito: si su comandante estaba dentro del sitio donde está él, para salir tras él en cuanto se vaya.
+    con_su_comandante: bool,
     /// La etapa en que está, para el panel.
     etapa: &'static str,
 }
@@ -110,9 +112,15 @@ fn tropa<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>) -> Vec<pb::Escuadron> {
         .collect()
 }
 
-/// De su tropa, lo que cabe en su Liderazgo.
+/// De su tropa, lo que cabe en su Liderazgo; con el loadout que le fija su comandante (Séquito, `Mercenarios_Por_Contrato.md` §3.7), lo de ese loadout.
 fn cabe<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos) -> Vec<String> {
-    crate::plaza::lo_que_cabe(ctx.puerto.observar(), ctx.yo, d, &tropa(ctx))
+    let tropa = tropa(ctx);
+    let h = heroe(ctx.puerto.observar(), ctx.yo);
+    let fijado = h.as_ref().and_then(|h| h.contrato.as_ref()?.loadout_fijado_id.as_ref().and_then(|id| h.loadouts.iter().find(|l| l.id == *id)));
+    match fijado {
+        Some(l) => l.squad_ids.iter().filter(|s| tropa.iter().any(|e| e.id == **s)).cloned().collect(),
+        None => crate::plaza::lo_que_cabe(ctx.puerto.observar(), ctx.yo, d, &tropa),
+    }
 }
 
 fn ids(escuadras: Vec<pb::Escuadron>) -> Vec<String> {
@@ -271,7 +279,7 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, presa: S
         ctx.memoria.presa = None;
         return Ok(());
     };
-    if ir(ctx, d, &sitio).await? {
+    if ir(ctx, d, &sitio, d.tamanos.bandidos).await? {
         ctx.memoria.presa = None;
         atacar(ctx, objetivo).await?;
     }
@@ -284,7 +292,7 @@ async fn volver<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &
     let Some(puerta) = ctx.memoria.base.clone() else { return Ok(()) };
     let yo = ctx.yo.to_string();
     let Some(col) = columna(ctx.puerto.observar(), &yo) else { return Ok(()) };
-    if distancia(&posicion(&col, ctx.ahora_ms), &puerta) > d.radio_puerta {
+    if !d.a_la_puerta(&puerta, d.tamanos.campamento, &posicion(&col, ctx.ahora_ms)) {
         if col.estado == EstadoColumna::ColumnaEstacionada as i32 {
             marchar(ctx, puerta).await?;
         }
@@ -366,10 +374,10 @@ async fn marchar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, destino: Punto) -
     Ok(())
 }
 
-/// Va a `destino`. ¿Ha llegado?
-async fn ir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, destino: &Punto) -> Result<bool, Fallo> {
+/// Va a `destino`, un lugar de radio `radio` ([`crate::datos::Tamanos`]; 0 si es un punto). ¿Ha llegado?
+async fn ir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, destino: &Punto, radio: i64) -> Result<bool, Fallo> {
     let Some(col) = columna(ctx.puerto.observar(), ctx.yo) else { return Ok(false) };
-    if distancia(&posicion(&col, ctx.ahora_ms), destino) <= d.radio_encuentro {
+    if d.al_alcance(destino, radio, &posicion(&col, ctx.ahora_ms)) {
         return Ok(true);
     }
     if col.estado == EstadoColumna::ColumnaEstacionada as i32 {
@@ -432,6 +440,45 @@ async fn perseguir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, objetivo: &Obje
     Ok(())
 }
 
+/// ¿Está su comandante dentro de la plaza o el campamento donde está él? Quién está dentro solo se ve desde dentro.
+fn con_su_comandante(a: &Almacen, h: &pb::Heroe, comandante: &str) -> bool {
+    let dentro = |presentes: &[String]| presentes.iter().any(|p| p == comandante);
+    entidades(a).any(|c| match (donde(h), c) {
+        (Some(Donde::CampamentoId(k)), Cuerpo::CampamentoMercenarios(x)) => x.id == *k && dentro(&x.presentes_ids),
+        (Some(Donde::AsentamientoId(k)), Cuerpo::Asentamiento(x)) => x.id == *k && dentro(&x.presentes_ids),
+        _ => false,
+    })
+}
+
+/// Su comandante le quiere en su columna (Séquito, `Mercenarios_Por_Contrato.md` §3.4). Desde dentro de un sitio no se ve el mapa, solo quién está dentro: con él dentro, se
+/// queda; si acaba de irse, sale tras él, y si no, se asoma de vez en cuando. Fuera, va hasta su columna y se une; sin verla, vuelve a su campamento.
+async fn seguir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe, comandante: &str) -> Result<(), Fallo> {
+    let yo = ctx.yo.to_string();
+    let suya = columna(ctx.puerto.observar(), comandante);
+    if suya.as_ref().is_some_and(|c| c.participantes.iter().any(|p| p.heroe_id == yo)) {
+        return Ok(());
+    }
+    ctx.memoria.etapa = "Esperar a su comandante";
+    if matches!(donde(h), Some(Donde::CampamentoId(_) | Donde::AsentamientoId(_) | Donde::PuebloId(_))) {
+        let estaba = std::mem::replace(&mut ctx.memoria.con_su_comandante, con_su_comandante(ctx.puerto.observar(), h, comandante));
+        if ctx.memoria.con_su_comandante || (!estaba && ctx.en_espera("asomarse")) {
+            return Ok(());
+        }
+        ctx.esperar("asomarse", b::ASOMARSE_MS);
+        return a_campo(ctx, h).await.map(|_| ());
+    }
+    let Some(suya) = suya else {
+        return match h.residencia_id.clone().filter(|r| r.starts_with("camp-")) {
+            Some(casa) => volver(ctx, d, &casa).await,
+            None => Ok(()),
+        };
+    };
+    if ir(ctx, d, &posicion(&suya, ctx.ahora_ms), 0).await? {
+        ctx.intentar(&format!("unirse:{}", suya.id), O::UnirseEnCampo(pb::OrdenUnirseEnCampo { ejercito_id: suya.id.clone(), heroe_id: yo }), REINTENTO_MS).await?;
+    }
+    Ok(())
+}
+
 /// Cumple la orden vigente.
 async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe, orden: pb::OrdenMercenario) -> Result<(), Fallo> {
     (ctx.memoria.presa, ctx.memoria.ronda) = (None, None);
@@ -451,6 +498,9 @@ async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         if matches!((&objetivo, donde(h)), (Objetivo::AsentamientoId(p), Some(Donde::AsentamientoId(x))) if x == p) {
             return Ok(());
         }
+    }
+    if let ("unirse", Objetivo::HeroeId(comandante)) = (orden.tipo.as_str(), &objetivo) {
+        return seguir(ctx, d, h, comandante).await;
     }
     if let ("unirse", Objetivo::ConvocatoriaId(c)) = (orden.tipo.as_str(), &objetivo) {
         let escuadron_ids = cabe(ctx, d);
@@ -475,9 +525,13 @@ async fn trabajar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
     };
     ctx.memoria.busqueda = 0;
     let en_movimiento = matches!(objetivo, Objetivo::EjercitoId(_) | Objetivo::CaravanaId(_));
-    let llego = columna(ctx.puerto.observar(), &yo).is_some_and(|c| distancia(&posicion(&c, ctx.ahora_ms), &sitio) <= d.radio_encuentro);
+    let radio = match &objetivo {
+        Objetivo::AsentamientoId(x) | Objetivo::PuebloId(x) | Objetivo::AvanzadaId(x) | Objetivo::CampamentoId(x) => crate::cerebro::huella(ctx.puerto.observar(), d, x),
+        _ => 0,
+    };
+    let llego = columna(ctx.puerto.observar(), &yo).is_some_and(|c| d.al_alcance(&sitio, radio, &posicion(&c, ctx.ahora_ms)));
     if !llego {
-        return if orden.tipo == "atacar" && en_movimiento { perseguir(ctx, &objetivo).await } else { ir(ctx, d, &sitio).await.map(|_| ()) };
+        return if orden.tipo == "atacar" && en_movimiento { perseguir(ctx, &objetivo).await } else { ir(ctx, d, &sitio, radio).await.map(|_| ()) };
     }
     match (orden.tipo.as_str(), objetivo) {
         ("guardar", Objetivo::AsentamientoId(p)) => {

@@ -80,19 +80,20 @@ fn plaza<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, id: &str) -> Option<pb::Asent
 /// Fuera de casa: marcha a ella y, en la puerta, entra.
 async fn volver_a_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<(), Fallo> {
     let (Some(col), Some(p)) = (columna(ctx.puerto.observar(), ctx.yo), plaza(ctx, casa).and_then(|p| p.posicion)) else { return Ok(()) };
+    let a_la_puerta = d.a_la_puerta(&p, crate::cerebro::huella(ctx.puerto.observar(), d, casa), &posicion(&col, ctx.ahora_ms));
     if col.estado != EstadoColumna::ColumnaEstacionada as i32 {
         return Ok(());
     }
     let yo = ctx.yo.to_string();
     if col.lider_id != yo {
         // En la columna de otro: de vuelta en la puerta, se separa y entra.
-        if distancia(&posicion(&col, ctx.ahora_ms), &p) <= d.radio_puerta {
+        if a_la_puerta {
             ctx.puerto.actuar(O::SepararseDelEjercito(pb::OrdenSepararseDelEjercito { heroe_id: yo.clone() })).await?;
             ctx.puerto.actuar(O::EntrarEnAsentamiento(pb::OrdenEntrarEnAsentamiento { asentamiento_id: casa.into(), heroe_id: yo })).await?;
         }
         return Ok(());
     }
-    if distancia(&posicion(&col, ctx.ahora_ms), &p) <= d.radio_puerta {
+    if a_la_puerta {
         // Solo se entra con `entrar`; un ejército entra con `guarnecer`.
         let o = if col.tipo == pb::TipoColumna::ColumnaEjercito as i32 {
             O::Guarnecer(pb::OrdenGuarnecer { asentamiento_id: casa.into(), heroe_id: yo })
@@ -2554,7 +2555,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                     ctx.memoria.salida = Some(Salida::Cazar { bandidos });
                     return Ok(true);
                 }
-                Some(s) if distancia(&s, &aqui) <= d.radio_encuentro => {
+                Some(s) if d.al_alcance(&s, d.tamanos.bandidos, &aqui) => {
                     let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::CampamentoId(bandidos.clone())) });
                     ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: yo.clone(), objetivo, declara_guerra: None })).await?;
                 }
@@ -2686,7 +2687,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 Cuerpo::Avanzada(a) if a.id == avanzada => a.posicion.clone(),
                 _ => None,
             });
-            if sitio.is_some_and(|s| distancia(&s, &aqui) <= d.radio_puerta) {
+            if sitio.is_some_and(|s| d.a_la_puerta(&s, crate::cerebro::huella(ctx.puerto.observar(), d, &avanzada), &aqui)) {
                 let o = O::GuarnecerAvanzada(pb::OrdenGuarnecerAvanzada { heroe_id: yo.clone(), avanzada_id: avanzada.clone(), escuadron_ids: vec![escuadra] });
                 if ctx.puerto.actuar(o).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
                     vetar(ctx, &format!("guarnecer:{avanzada}"), 24 * 3_600_000);
@@ -2723,7 +2724,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 Cuerpo::Obra(o) if o.id == obra => o.posicion.clone(),
                 _ => None,
             });
-            if sitio.is_some_and(|s| distancia(&s, &aqui) <= d.radio_puerta) {
+            if sitio.is_some_and(|s| d.a_la_puerta(&s, crate::cerebro::huella(ctx.puerto.observar(), d, &obra), &aqui)) {
                 ctx.puerto.actuar(O::EntregarEnObra(pb::OrdenEntregarEnObra { heroe_id: yo.clone(), obra_id: obra.clone(), materiales: None })).await?;
             }
             Ok(false)
@@ -2736,7 +2737,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                     Ok(true)
                 }
                 // Solo un ejército saquea (`combate.solo_un_ejercito`): una columna personal vuelve a casa.
-                Some(s) if distancia(&s, &aqui) <= d.radio_encuentro && col.tipo == pb::TipoColumna::ColumnaEjercito as i32 => {
+                Some(s) if d.al_alcance(&s, crate::cerebro::huella(ctx.puerto.observar(), d, &pueblo), &aqui) && col.tipo == pb::TipoColumna::ColumnaEjercito as i32 => {
                     // Un mismo pueblo no se saquea sin pausa: se vuelve cuando tenga algo que llevarse.
                     vetar(ctx, &format!("saquear:{pueblo}"), b::ENTRE_SAQUEOS_MS);
                     let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::PuebloId(pueblo.clone())) });
@@ -2800,7 +2801,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
         Salida::Campana { plaza, lidera, marcha, inicio } => {
             if !lidera {
                 // Va donde va quien la lleva: de vuelta en casa se separa (`volver_a_casa`).
-                let lejos = plaza_de(ctx, casa).is_none_or(|p| distancia(&p, &aqui) > d.radio_puerta);
+                let lejos = plaza_de(ctx, casa).is_none_or(|p| !d.a_la_puerta(&p, crate::cerebro::huella(ctx.puerto.observar(), d, casa), &aqui));
                 if lejos || !parada {
                     ctx.memoria.salida = Some(Salida::Campana { plaza, lidera, marcha, inicio });
                 }
@@ -2854,7 +2855,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                     }
                     Ok(false)
                 }
-                Some((_, p)) if distancia(&p, &aqui) <= d.radio_encuentro => {
+                Some((_, p)) if d.al_alcance(&p, crate::cerebro::huella(ctx.puerto.observar(), d, &plaza), &aqui) => {
                     let objetivo = Some(pb::orden_atacar::Objetivo { tipo: Some(pb::orden_atacar::objetivo::Tipo::AsentamientoId(plaza.clone())) });
                     let r = ctx.puerto.actuar(O::Atacar(pb::OrdenAtacar { heroe_id: yo, objetivo, declara_guerra: Some(true) })).await?;
                     // Protegida (recién fundada o conquistada): nadie de la Facción vuelve a por ella en un día.
@@ -3441,7 +3442,8 @@ mod tecnologias_y_tropas {
                         "caballerizas": {"requiereTecnologia": "cria_caballar", "requisitoNivelAsentamientoConstruccion": 2, "niveles": {"1": {}}},
                         "fundicion": {"requisitoNivelAsentamientoConstruccion": 2, "niveles": {"1": {}, "2": {"requisitoNivelAsentamiento": 2}}}
                     },
-                    "NIVEL_ASENTAMIENTO": {"requisitos": {}}
+                    "NIVEL_ASENTAMIENTO": {"requisitos": {}},
+                    "TAMANOS_MAPA": {"radio": {"campamentoMercenarios": 1, "campamentoBandidos": 1, "pueblo": 1, "plaza": {"sinMuralla": {"1": 1, "2": 1, "3": 1, "4": 1, "5": 1}, "conMuralla": {"1": 1, "2": 1, "3": 1, "4": 1, "5": 1}}, "aldea": {"1": 1, "2": 1, "3": 1}, "avanzada": {"atalaya": 1, "fuerte": 1, "ciudadela": 1}}}
                 },
                 "Tecnologia_Aedas": {
                     "ERAS": {"reinos_palaciales": {"orden": 1}, "crisis_adaptacion": {"orden": 2}},

@@ -235,3 +235,6 @@ pub const RESERVA_DE_HITO: i64 = 10;
 /// Un bot sin plaza vuelve a dar la vuelta al anillo de su campamento en busca de bandidos nuevos cuando la última vuelta (de cualquiera) acabó hace más que esto: siempre
 /// hay uno mirando, para fundar cuanto antes.
 pub const EXPLORAR_ANILLO_CADA_MS: i64 = 5 * 60_000;
+
+/// Cada cuánto se asoma a buscar a su comandante el mercenario del Séquito que espera dentro de un sitio sin él (desde dentro no se ve el mapa).
+pub const ASOMARSE_MS: i64 = 3_600_000;

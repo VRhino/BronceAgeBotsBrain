@@ -134,8 +134,8 @@ pub const UNION_CONTRA_DOMINIO_POR_HORA: f64 = 0.125;
 /// Lo que vale «estoy dentro del campamento y listo para salir» en la pizarra de un bot sin plaza: lo renueva cada vez que piensa, así que con más se fían de compañeros
 /// que ya se fueron, y los bandidos reaparecen cada 2 h.
 pub const LISTO_MS: i64 = 10 * 60_000;
-/// Lo que sigue abierta la llamada a defender una batalla de la Facción si nadie oye que se cerró: los libres acuden mientras tanto. ponytail: una hora fija (el hecho no
-/// trae cuándo expira la batalla); a calibrar con el batch.
+/// Lo que sigue abierta la llamada a defender una batalla de la Facción si nadie oye que se cerró: los libres acuden mientras tanto. shortcut: una hora fija (el hecho no
+/// trae cuándo expira la batalla); calibrarla con el batch o leer la expiración si el contrato la manda.
 pub const LLAMADA_DEFENSA_MS: i64 = 3_600_000;
 /// Al elegir dónde fundar, cuentan los yacimientos a esta distancia del sitio: la zona de una plaza de nivel 2, donde ya puede marcar su pueblo.
 pub const NODO_EN_ZONA: i64 = 15_000;

@@ -1798,7 +1798,7 @@ pub(crate) async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Re
 }
 
 /// La llamada de su Facción a defender algo suyo atacado lejos de su plaza (una caravana, un pueblo, una avanzada, otra plaza): sale con lo que tiene libre y marcha
-/// allí; al llegar, [`defender`] le une a la batalla. ponytail: no mira si los víveres le llegan; acude a lo de su Facción, que suele estar cerca.
+/// allí; al llegar, [`defender`] le une a la batalla. shortcut: no mira si los víveres le llegan (acude a lo de su Facción, que suele estar cerca); con `le_llega` si alguno se queda sin trigo por el camino.
 async fn acudir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let Some((batalla, punto)) = crate::cerebro::llamada(ctx, Some(&plaza.id)) else { return Ok(false) };
     let escuadras = libres(ctx, d);
@@ -2324,7 +2324,7 @@ fn siguiente_a_explorar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, mia: &str, des
 }
 
 /// Campaña contra una plaza rival inspeccionada hace poco que puede ganar con margen (§16): ni aliada, ni la última de su Facción, ni protegida. Sale como líder con lo que
-/// tiene libre; los demás que estén en casa se le unen en la puerta. Una campaña por plaza, y la casa nunca se vacía.
+/// tiene libre; los demás que estén en casa se le unen en la puerta y sale cuando la fuerza real de la columna puede ([`decidir_grupo`]). Una campaña por plaza, y la casa nunca se vacía.
 /// Toda agresión declara la guerra (Diplomacia): el bot la acepta cuando se cumplen estas reglas (decisión pendiente del autor, recomendada así).
 async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
@@ -2338,14 +2338,9 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         return Ok(false);
     }
     let escuadras = libres(ctx, d);
-    let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum();
     if escuadras.is_empty() {
         return Ok(false);
     }
-    // El grupo que saldrá: él y los compañeros que están en casa (se le unen en la puerta), hasta 4; cada héroe suma su `poderPorHeroe`.
-    // ponytail: supone que los compañeros traen lo mismo que él; antes se multiplicaba la defensa por los héroes de dentro y nunca salía ninguna campaña.
-    let grupo = plaza.presentes_ids.len().clamp(1, 4) as u32;
-    let poder_grupo = (poder + d.poder_por_heroe) * grupo;
     let mia = plaza.faccion_id.clone();
     let casa = plaza.posicion.clone().unwrap_or_default();
     let ajenas = plazas_ajenas(ctx, &mia);
@@ -2355,7 +2350,7 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
         for (id, f, _) in &ajenas {
             if let Some((defensa, heroes, visto)) = ctx.con_pizarra(|p| p.defensas.get(id).copied()) {
                 eprintln!(
-                    "DEPURA campana {} {:?} poder_grupo {poder_grupo} defensa {defensa} heroes {heroes} edad_min {} plazas_de {} aliada {} protegida {} vetado {}",
+                    "DEPURA campana {} {:?} defensa {defensa} heroes {heroes} edad_min {} plazas_de {} aliada {} protegida {} vetado {}",
                     plaza.id, personalidad, (t - visto) / 60_000, plazas_de(f), aliada(ctx, &mia, f), protegida(id), vetado(ctx, &format!("atacar:{id}"))
                 );
             }
@@ -2373,10 +2368,8 @@ async fn campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
                 && politica::acosable(ctx, f)
                 && ctx.con_pizarra(|p| p.tablero.libre(&format!("campana:{id}"), ctx.yo, t))
         })
-        .filter(|(id, f, _)| {
-            let margen = margen_contra(ctx, &mia, f);
-            ctx.con_pizarra(|p| p.defensas.get(id).is_some_and(|&(defensa, heroes, visto)| t - visto <= VIGENCIA_INSPECCION_MS && poder_grupo as f64 > (defensa + heroes as u32 * d.poder_por_heroe) as f64 * margen))
-        })
+        // Sin estimar la fuerza del grupo: la real de la columna decide en la puerta (`seguir_salida`); si no basta a tiempo, se deshace y la plaza queda vetada.
+        .filter(|(id, _, _)| ctx.con_pizarra(|p| p.defensas.get(id).is_some_and(|&(_, _, visto)| t - visto <= VIGENCIA_INSPECCION_MS)))
         .min_by_key(|(id, f, p)| (!politica::es_objetivo(ctx, id, f), distancia(p, &casa), id.clone()))
         .map(|(id, _, _)| id.clone());
     let Some(objetivo) = objetivo else { return Ok(false) };

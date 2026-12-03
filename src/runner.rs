@@ -548,7 +548,6 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
                     TipoPerfil::Solitario => Perfil::Solitario,
                     TipoPerfil::Tardio => Perfil::Tardio,
                     TipoPerfil::Refuerzo(f) => Perfil::Refuerzo { faccion: f.clone() },
-                    TipoPerfil::Mercenario => Perfil::Mercenario,
                 };
                 let b = BotRegistrado { cuenta: cuenta.clone(), heroe_id, perfil, retirado: false };
                 registro.bots.push(b.clone());

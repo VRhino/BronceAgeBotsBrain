@@ -17,8 +17,6 @@ pub enum Perfil {
     Tardio,
     /// Llega porque un bot de `faccion` fundó una plaza (§16: cada fundación de un bot trae 5 héroes nuevos) y pide entrar en ella.
     Refuerzo { faccion: String },
-    /// De la población de mercenarios (`mercenario.rs`), que tiene su propio plan de llegadas.
-    Mercenario,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,7 +25,6 @@ pub enum TipoPerfil {
     Solitario,
     Tardio,
     Refuerzo(String),
-    Mercenario,
 }
 
 /// Una llegada: a los `en_ms` de mundo desde que el proceso empezó en la partida, los `cuantos` del grupo `grupo`.

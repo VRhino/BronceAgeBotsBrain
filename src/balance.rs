@@ -111,24 +111,14 @@ pub const ESTANO_A_MANO: i64 = 70_000;
 pub const ESTANO_PASO: i64 = 70_000;
 /// Hasta qué distancia de casa se va a por el estaño fundando: si el camino no es seguro, espera antes que gastar el cupo de plazas en otra parte. Más lejos no llegaría con ese cupo.
 pub const ESTANO_ALCANCE: i64 = 280_000;
-/// Cuántos tramos hace una búsqueda: la del buscador de estaño (cada tramo, una casilla de la rejilla) y la del mercenario que no ve a su objetivo (en espiral: a qué
-/// distancia va el primero y cuánto se aleja en cada uno).
+/// Cuántos tramos hace la búsqueda del buscador de estaño (cada tramo, una casilla de la rejilla) y cuánto tarda otro en relevarlo si se pierde o vuelve sin nada.
 pub const TRAMOS_DE_BUSQUEDA: u32 = 14;
-pub const BUSQUEDA_RADIO_INICIAL: i64 = 40_000;
-pub const BUSQUEDA_RADIO_POR_TRAMO: i64 = 20_000;
-/// Cuánto gira en cada tramo, en grados, y cuánto tarda otro en relevarlo si se pierde o vuelve sin nada.
-pub const BUSQUEDA_GIRO: u32 = 60;
 pub const ENTRE_BUSQUEDAS_MS: i64 = 12 * 3_600_000;
 /// El buscador de estaño de una Facción estable busca por anillos alrededor de su plaza: hasta `ESTANO_ANILLO`; cuando ya vio todo ahí, hasta el doble, y así hasta
 /// `ESTANO_ANILLOS` anillos. El estaño no se mueve: una casilla ya vista no se vuelve a buscar. Una Facción joven no sale de su región.
 pub const ESTANO_ANILLO: i64 = 200_000;
 pub const ESTANO_ANILLOS: i64 = 10;
 
-/// La ronda del mercenario sin contrato: hasta dónde caza, en milésimas, cuánto más fuerte ha de ser que el campamento y cada cuánto sale.
-pub const RADIO_DE_RONDA: i64 = 25_000;
-pub const MARGEN_DE_RONDA: f64 = 1.2;
-pub const ENTRE_RONDAS_MS: i64 = 12 * 3_600_000;
-pub const TRAMOS_DE_RONDA: u32 = 4;
 /// Hasta dónde se considera de una plaza lo que tiene alrededor, en milésimas: la zona máxima de nivel 3.
 pub const ZONA_DE_UNA_PLAZA: i64 = 20_000;
 
@@ -239,5 +229,3 @@ pub const RESERVA_DE_HITO: i64 = 10;
 /// hay uno mirando, para fundar cuanto antes.
 pub const EXPLORAR_ANILLO_CADA_MS: i64 = 5 * 60_000;
 
-/// Cada cuánto se asoma a buscar a su comandante el mercenario del Séquito que espera dentro de un sitio sin él (desde dentro no se ve el mapa).
-pub const ASOMARSE_MS: i64 = 3_600_000;

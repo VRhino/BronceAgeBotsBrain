@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use bronce_age_bots_brain::control::{Ajustes, Poblacion, Servicio};
+use bronce_age_bots_brain::control::{Ajustes, Servicio};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
@@ -49,7 +49,7 @@ async fn el_panel_arranca_pausa_y_para_los_bots() {
     let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
     let registros = tempfile::tempdir().unwrap();
     let puerto = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let s = Servicio::new(Ajustes { token: "secreto".into(), poblacion: Poblacion::Libres, codigo_bots: "bots".into(), registros: registros.path().into(), cada_ms: 500, por_defecto: json!({}) });
+    let s = Servicio::new(Ajustes { token: "secreto".into(), codigo_bots: "bots".into(), registros: registros.path().into(), cada_ms: 500, por_defecto: json!({}) });
     tokio::spawn(s.escuchar(Box::leak(puerto.to_string().into_boxed_str())));
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -106,41 +106,14 @@ host: x
 }
 
 /// Un servicio escuchando y autenticado.
-async fn panel(registros: &std::path::Path, poblacion: Poblacion) -> Ws {
+async fn panel(registros: &std::path::Path) -> Ws {
     let puerto = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let s = Servicio::new(Ajustes { token: "secreto".into(), poblacion, codigo_bots: "bots".into(), registros: registros.into(), cada_ms: 500, por_defecto: json!({}) });
+    let s = Servicio::new(Ajustes { token: "secreto".into(), codigo_bots: "bots".into(), registros: registros.into(), cada_ms: 500, por_defecto: json!({}) });
     tokio::spawn(s.escuchar(Box::leak(puerto.to_string().into_boxed_str())));
     tokio::time::sleep(Duration::from_millis(200)).await;
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{puerto}/control")).await.unwrap();
     assert_eq!(mandar(&mut ws, json!({"id": 1, "accion": "autenticar", "token": "secreto"})).await["ok"], true);
     ws
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn los_mercenarios_se_arrancan_y_se_paran_sin_tocar_a_los_libres() {
-    let datos = tempfile::tempdir().unwrap();
-    let Some((_servidor, dir)) = comun::servidor(datos.path()).await else { return };
-    let registros = tempfile::tempdir().unwrap();
-    let mut libres = panel(registros.path(), Poblacion::Libres).await;
-    let mut mercs = panel(registros.path(), Poblacion::Mercenarios).await;
-    let config = json!({"servidor": format!("http://{dir}"), "partida": "prueba", "total": 1, "diasLlegada": 1.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "por-semilla"});
-
-    assert_eq!(mandar(&mut libres, json!({"id": 2, "accion": "iniciar", "config": config})).await["ok"], true);
-    estado(&mut libres, "el libre en marcha", |e| e["fase"] == "corriendo" && e["bots"].as_array().is_some_and(|b| b.len() == 1)).await;
-    assert_eq!(mandar(&mut mercs, json!({"id": 2, "accion": "iniciar", "config": config})).await["ok"], true);
-    let e = estado(&mut mercs, "el mercenario en marcha", |e| e["fase"] == "corriendo" && e["bots"].as_array().is_some_and(|b| b.len() == 1 && b[0]["conectado"] == true)).await;
-    assert_eq!(e["poblacion"], "mercs");
-    assert_eq!(e["llegadas"]["plan"][0]["perfil"], "mercenario");
-    assert!(registros.path().join("bots-prueba.json").exists() && registros.path().join("mercs-prueba.json").exists());
-
-    assert_eq!(mandar(&mut mercs, json!({"id": 3, "accion": "forzarLlegada"})).await["ok"], true);
-    estado(&mut mercs, "llega otro mercenario", |e| e["bots"].as_array().is_some_and(|b| b.len() == 2)).await;
-    estado(&mut libres, "los libres no se enteran", |e| e["bots"].as_array().is_some_and(|b| b.len() == 1)).await;
-
-    assert_eq!(mandar(&mut mercs, json!({"id": 4, "accion": "parar"})).await["ok"], true);
-    estado(&mut mercs, "mercenarios parados", |e| e["fase"] == "inactivo").await;
-    estado(&mut libres, "los libres siguen", |e| e["fase"] == "corriendo").await;
-    assert_eq!(mandar(&mut libres, json!({"id": 3, "accion": "parar"})).await["ok"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -152,12 +125,12 @@ async fn el_registro_vive_en_la_carpeta_de_su_partida() {
     // El admin manda el id de la partida; la carpeta lleva su nombre y el id dentro.
     std::fs::create_dir(registros.path().join("otra")).unwrap();
     std::fs::write(registros.path().join("otra").join("partida.id"), "p-1234\n").unwrap();
-    let mut ws = panel(registros.path(), Poblacion::Mercenarios).await;
+    let mut ws = panel(registros.path()).await;
     let config = json!({"servidor": format!("http://{dir}"), "partida": "tercios", "total": 1, "diasLlegada": 1.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "siempre"});
     assert_eq!(mandar(&mut ws, json!({"id": 2, "accion": "iniciar", "config": config})).await["ok"], true);
     estado(&mut ws, "en marcha", |e| e["fase"] == "corriendo").await;
-    assert!(registros.path().join("tercios").join("mercs.json").exists());
-    let mut libres = panel(registros.path(), Poblacion::Libres).await;
+    assert!(registros.path().join("tercios").join("bots.json").exists());
+    let mut libres = panel(registros.path()).await;
     let por_id = json!({"servidor": format!("http://{dir}"), "partida": "p-1234", "total": 1, "diasLlegada": 1.0 / 86_400.0, "semilla": 3, "cadaMs": 1000, "horario": "siempre"});
     assert_eq!(mandar(&mut libres, json!({"id": 2, "accion": "iniciar", "config": por_id})).await["ok"], true);
     estado(&mut libres, "en marcha por id", |e| e["fase"] == "corriendo").await;
@@ -167,9 +140,9 @@ async fn el_registro_vive_en_la_carpeta_de_su_partida() {
     estado(&mut ws, "parado", |e| e["fase"] == "inactivo").await;
 
     // Borrada la partida, un servicio nuevo no la retoma.
-    std::fs::write(registros.path().join("servicio-mercs.json"), config.to_string()).unwrap();
+    std::fs::write(registros.path().join("servicio-bots.json"), config.to_string()).unwrap();
     std::fs::remove_dir_all(registros.path().join("tercios")).unwrap();
-    let s = Servicio::new(Ajustes { token: "secreto".into(), poblacion: Poblacion::Mercenarios, codigo_bots: "bots".into(), registros: registros.path().into(), cada_ms: 500, por_defecto: json!({}) });
+    let s = Servicio::new(Ajustes { token: "secreto".into(), codigo_bots: "bots".into(), registros: registros.path().into(), cada_ms: 500, por_defecto: json!({}) });
     s.retomar().await;
-    assert!(!registros.path().join("servicio-mercs.json").exists());
+    assert!(!registros.path().join("servicio-bots.json").exists());
 }

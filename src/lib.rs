@@ -10,7 +10,6 @@ pub mod datos;
 pub mod libro;
 pub mod llegadas;
 pub mod mapa;
-pub mod mercenario;
 pub mod plaza;
 pub mod politica;
 pub mod puerto;

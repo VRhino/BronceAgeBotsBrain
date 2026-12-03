@@ -19,40 +19,15 @@ use tokio_tungstenite::tungstenite::{
 
 use crate::{
     cerebro::Bot,
-    llegadas::{Llegada, TipoPerfil},
-    mercenario::Mercenario,
+    llegadas::TipoPerfil,
     puerto,
     runner::{Cerebro, Config, Control, Lugares, Modo},
     Fallo, Proceso,
 };
 
-/// Qué bots lleva este servicio. Cada población es un proceso aparte, con su puerto, su registro y su plan de llegadas: unos se arrancan y se paran sin tocar a los otros.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Poblacion {
-    Libres,
-    Mercenarios,
-}
-
-impl Poblacion {
-    fn prefijo(self) -> &'static str {
-        match self {
-            Self::Libres => "bots",
-            Self::Mercenarios => "mercs",
-        }
-    }
-
-    fn plan(self, semilla: u64, total: u32, dias: f64) -> Vec<Llegada> {
-        match self {
-            Self::Libres => Bot::plan(semilla, total, dias),
-            Self::Mercenarios => Mercenario::plan(semilla, total, dias),
-        }
-    }
-}
-
 /// Lo que el servicio sabe de su entorno.
 pub struct Ajustes {
     pub token: String,
-    pub poblacion: Poblacion,
     /// `CODIGO_REGISTRO_BOTS` del entorno; si está, el panel no lo manda.
     pub codigo_bots: String,
     /// Dónde guarda los registros de cada partida.
@@ -295,7 +270,7 @@ impl Servicio {
 
     /// Lo que dice que el servicio estaba en marcha: apagar el proceso no cuenta como parar (12_NPC §14).
     fn ruta_en_marcha(&self) -> PathBuf {
-        self.ajustes.registros.join(format!("servicio-{}.json", self.ajustes.poblacion.prefijo()))
+        self.ajustes.registros.join("servicio-bots.json")
     }
 
     /// Si se apagó con los bots en marcha, los retoma con su registro.
@@ -340,15 +315,10 @@ impl Servicio {
                     dias_llegada: c.dias_llegada,
                     semilla: c.semilla,
                     cada_ms: yo.ajustes.cada_ms,
-                    // Quien paga a un mercenario espera respuesta a cualquier hora.
-                    siempre: c.horario == "siempre" || yo.ajustes.poblacion == Poblacion::Mercenarios,
+                    siempre: c.horario == "siempre",
                     lugares: Lugares { campamentos: c.campamentos.clone(), por_campamento: c.por_campamento },
                 };
-                let r = match yo.ajustes.poblacion {
-                    Poblacion::Libres => Proceso::arrancar_con(cfg, Bot, control.clone()).await,
-                    Poblacion::Mercenarios => Proceso::arrancar_con(cfg, Mercenario, control.clone()).await,
-                };
-                match r {
+                match Proceso::arrancar_con(cfg, Bot, control.clone()).await {
                     Err(Fallo::Red(e)) if esperar => {
                         // Uno por minuto en el log: sin él, «Arrancando…» no dice qué espera.
                         if intentos % 12 == 0 {
@@ -397,33 +367,31 @@ impl Servicio {
     /// es ese id (el admin manda el id de la partida, no el nombre de su carpeta). Así, borrar la partida lo borra. Si no hay ninguna, en `BOTS_REGISTROS` mismo.
     fn ruta_registro(&self, partida: &str) -> PathBuf {
         let limpia: String = partida.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let prefijo = self.ajustes.poblacion.prefijo();
         let r = &self.ajustes.registros;
         let suya = |d: &PathBuf| d.file_name().is_some_and(|n| n == limpia.as_str()) || std::fs::read_to_string(d.join("partida.id")).is_ok_and(|id| id.trim() == partida);
         let carpeta = std::fs::read_dir(r).into_iter().flatten().flatten().map(|e| e.path()).find(|d| d.is_dir() && suya(d));
         match carpeta {
-            Some(c) => c.join(format!("{prefijo}.json")),
-            None => r.join(format!("{prefijo}-{limpia}.json")),
+            Some(c) => c.join("bots.json"),
+            None => r.join(format!("bots-{limpia}.json")),
         }
     }
 
-    /// Los registros de bots de esta población que hay en disco: los de `BOTS_REGISTROS` (`<prefijo>-<partida>.json`) y los de dentro de la carpeta de cada partida.
+    /// Los registros de bots que hay en disco: los de `BOTS_REGISTROS` (`bots-<partida>.json`) y los de dentro de la carpeta de cada partida.
     /// El panel marca huérfanos los que no son de la partida que sirve el motor y los borra con `reiniciarRegistro`.
     fn registros_en_disco(&self) -> Vec<Value> {
-        let prefijo = self.ajustes.poblacion.prefijo();
         let modificado = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
         let mut v = Vec::new();
         for e in std::fs::read_dir(&self.ajustes.registros).into_iter().flatten().flatten() {
             let p = e.path();
             let partida = if p.is_dir() {
-                let r = p.join(format!("{prefijo}.json"));
+                let r = p.join("bots.json");
                 if !r.exists() {
                     continue;
                 }
                 std::fs::read_to_string(p.join("partida.id")).map(|s| s.trim().to_string()).unwrap_or_else(|_| e.file_name().to_string_lossy().into())
             } else {
                 let n = e.file_name().to_string_lossy().to_string();
-                match n.strip_prefix(&format!("{prefijo}-")).and_then(|n| n.strip_suffix(".json")) {
+                match n.strip_prefix("bots-").and_then(|n| n.strip_suffix(".json")) {
                     Some(partida) => partida.to_string(),
                     None => continue,
                 }
@@ -498,11 +466,10 @@ impl Servicio {
             }
             "forzarLlegada" => {
                 en_marcha(&i)?;
-                let perfil = match (self.ajustes.poblacion, v["perfil"].as_str()) {
-                    (Poblacion::Mercenarios, _) => TipoPerfil::Mercenario,
-                    (_, Some("amigos")) => TipoPerfil::Amigos,
-                    (_, Some("solitario")) => TipoPerfil::Solitario,
-                    (_, Some("tardio")) => TipoPerfil::Tardio,
+                let perfil = match v["perfil"].as_str() {
+                    Some("amigos") => TipoPerfil::Amigos,
+                    Some("solitario") => TipoPerfil::Solitario,
+                    Some("tardio") => TipoPerfil::Tardio,
                     _ => return Err("perfil: amigos, solitario o tardio".into()),
                 };
                 i.control.forzadas.lock().unwrap().push(perfil);
@@ -569,9 +536,7 @@ impl Servicio {
         let conectados = bots.iter().filter(|b| b["conectado"] == true).count();
         let (hechas, extras) = *i.control.llegadas.lock().unwrap();
         let plan: Vec<Value> = i.config.as_ref().map_or_else(Vec::new, |c| {
-            self.ajustes
-                .poblacion
-                .plan(c.semilla, c.total, c.dias_llegada)
+            Bot::plan(c.semilla, c.total, c.dias_llegada)
                 .iter()
                 .enumerate()
                 .map(|(n, l)| {
@@ -580,7 +545,6 @@ impl Servicio {
                         TipoPerfil::Solitario => "solitario",
                         TipoPerfil::Tardio => "tardio",
                         TipoPerfil::Refuerzo(_) => "refuerzo",
-                        TipoPerfil::Mercenario => "mercenario",
                     };
                     // Aquí no hay ticks: `tick` es el instante de mundo (ms) desde el arranque.
                     json!({"grupo": l.grupo, "perfil": perfil, "cuantos": l.cuantos, "tick": l.en_ms, "hecha": n < hechas})
@@ -618,7 +582,6 @@ impl Servicio {
             "pizarras": pizarras,
             "registrosEnDisco": self.registros_en_disco(),
             "codigoEnEntorno": !self.ajustes.codigo_bots.is_empty(),
-            "poblacion": self.ajustes.poblacion.prefijo(),
             "porDefecto": self.ajustes.por_defecto,
         })
     }

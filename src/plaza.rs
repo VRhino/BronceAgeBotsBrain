@@ -1190,8 +1190,10 @@ pub(crate) enum Salida {
     Campana { plaza: String, lidera: bool, marcha: bool, inicio: i64 },
     /// Lleva la Caravana de Fundación de su plaza a `sitio`; `intentos`, los sitios donde `fundar` ya dijo que no.
     Fundar { sitio: Punto, intentos: u32 },
-    /// Con la Caravana de Fundación, espera en la puerta desde `inicio` a que se le unan bastantes para pasar el camino hasta `sitio`.
-    FundarEnGrupo { sitio: Punto, caravana: String, inicio: i64 },
+    /// Con la Caravana de Fundación, espera en la puerta desde `inicio` a que se le unan los `cuantos` libres que estaban en casa y basten para pasar el camino hasta `sitio`.
+    FundarEnGrupo { sitio: Punto, caravana: String, inicio: i64, cuantos: usize },
+    /// Acude a la llamada de su Facción: marcha a `punto` para unirse a la defensa en `batalla`.
+    Defender { batalla: String, punto: Punto },
     /// Lleva materiales a una obra de mapa de su plaza.
     Entregar { obra: String },
     /// Va a saquear un pueblo ajeno.
@@ -1240,6 +1242,7 @@ impl Salida {
             Self::Asaltar { caravana } => json!({ "tipo": format!("Asaltar {caravana}") }),
             Self::GuarnecerPueblo { pueblo, .. } => json!({ "tipo": format!("Guarnecer {pueblo}") }),
             Self::Perseguir { ejercito } => json!({ "tipo": format!("Perseguir {ejercito}") }),
+            Self::Defender { batalla, .. } => json!({ "tipo": format!("Acudir a defender en {batalla}") }),
         }
     }
 }
@@ -1408,7 +1411,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         ctx.memoria.en_casa = Some(format!("En casa: es {cargo} de la plaza y no sale"));
         return Ok(());
     }
-    if defender(ctx).await? || unirse_a_la_campana(ctx, d, plaza).await? {
+    if defender(ctx).await? || acudir(ctx, d, plaza).await? || unirse_a_la_campana(ctx, d, plaza).await? {
         return Ok(());
     }
     // Primero lo que pide el tablero, por prioridad (a igual prioridad, las necesidades antes que las metas); después, lo de siempre y lo que su personalidad mira antes
@@ -1699,7 +1702,7 @@ fn por_que_no_sale<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, plaza: &
 }
 
 /// Desde su plaza de nivel 2 con lo que cuesta y residentes de sobra, lanza la Caravana de Fundación, sale con su tropa como ejército (una columna personal no lleva
-/// caravanas), la engancha y la lleva a un sitio verde del anillo de la plaza. Una por Facción.
+/// caravanas), la engancha, espera en la puerta a los libres que están en casa y la lleva con ellos a un sitio verde del anillo de la plaza. Una por Facción.
 async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
     let paga = d.costo_caravana_fundacion.iter().all(|(r, n)| plaza.almacen.get(r).is_some_and(|e| cantidad(e, t) >= *n));
@@ -1725,12 +1728,15 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         }
         None => None,
     };
-    // Como desde el campamento: sin fuerza para lo que hay en el camino no sale, y el estaño a su alcance espera si el paso no es seguro. La fuerza es la del grupo que
-    // saldría con él: los compañeros que están en casa se le unen en la puerta, como en una campaña (si no hay otra saliendo).
-    let solo = escuadras.iter().map(|e| d.poder_de(e)).sum::<u32>() + d.poder_por_heroe;
+    // Sale siempre en grupo, con todos los libres (sin cargo) que están en casa, que se le unen en la puerta como en una campaña: sin compañeros, o con otro grupo
+    // reuniéndose en la puerta, no. Si el camino es seguro lo dice la fuerza real de la columna al salir ([`Salida::FundarEnGrupo`]).
     let ocupada = ctx.con_pizarra(|p| p.tablero.reunida_en(&plaza.id, t).is_some());
-    let poder = if ocupada { solo } else { solo * plaza.presentes_ids.len().clamp(1, 4) as u32 };
-    let al_alcance = hacia_el_estano.as_ref().is_some_and(|n| distancia(&centro, n) <= b::ESTANO_ALCANCE);
+    let c = plaza.cargos.clone().unwrap_or_default();
+    let con_cargo = [c.gobernador_id, c.tesorero_id, c.maestro_obras_id, c.sacerdote_id];
+    let cuantos = plaza.presentes_ids.iter().filter(|h| !con_cargo.iter().any(|x| x.as_ref() == Some(*h))).count();
+    if ocupada || cuantos < 2 {
+        return Ok(false);
+    }
     // La última plaza que le deja fundar su cap es para el estaño, si sabe dónde hay uno libre: el cap solo sube con el nivel, y el nivel 3 pide bronce.
     let ultima = entidades(ctx.puerto.observar())
         .find_map(|c| match c {
@@ -1739,18 +1745,13 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         })
         .unwrap_or(false);
     let sitio = match sitio {
-        Some(s) if crate::cerebro::camino_seguro(ctx, poder, &centro, &s) => s,
-        Some(_) if al_alcance => return Ok(false),
-        _ if ultima && hacia_el_estano.is_some() => return Ok(false),
-        _ => {
+        Some(s) => s,
+        None if ultima && hacia_el_estano.is_some() => return Ok(false),
+        None => {
             let Some(s) = crate::cerebro::sitio_para_fundar(ctx, d, &centro, ANILLO_PLAZA).await? else { return Ok(false) };
-            if !crate::cerebro::camino_seguro(ctx, poder, &centro, &s) {
-                return Ok(false);
-            }
             s
         }
     };
-    let en_grupo = !crate::cerebro::camino_seguro(ctx, solo, &centro, &sitio);
     let lanzada = ctx.intentar(&format!("fundar:{}", plaza.id), O::LanzarCaravanaFundacion(pb::OrdenLanzarCaravanaFundacion { origen_asentamiento_id: plaza.id.clone() }), 24 * 3_600_000).await?;
     if lanzada.as_ref().and_then(|r| r.rechazo.as_ref()).is_some_and(|x| x.codigo == "fundacion.cap_alcanzado") {
         vetar(ctx, "fundar", 24 * 3_600_000);
@@ -1764,7 +1765,7 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         heroe_id: yo.clone(),
         escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(),
         objetivo: None,
-        politica_de_union: en_grupo.then(|| "aceptar".into()),
+        politica_de_union: Some("aceptar".into()),
         carga: None,
         // Espera dentro: se la lleva el ejército al salir.
         caravana_fundacion_id: Some(caravana.clone()),
@@ -1775,22 +1776,17 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
         return Ok(false);
     }
     repostar(ctx, Some(plaza.id.clone())).await?;
-    if en_grupo {
-        // Espera en la puerta a los compañeros, que se le unen como a una campaña (`unirse_a_la_campana`).
-        if let Some(col) = columna(ctx.puerto.observar(), &yo) {
-            reunir(ctx, &format!("fundar:{}", plaza.id), &plaza.id, &col.id, "fundar", ESPERA_CAMPANA_MS);
-        }
-        ctx.memoria.salida = Some(Salida::FundarEnGrupo { sitio, caravana, inicio: t });
-        return Ok(true);
+    // Espera en la puerta a los compañeros, que se le unen como a una campaña (`unirse_a_la_campana`).
+    if let Some(col) = columna(ctx.puerto.observar(), &yo) {
+        reunir(ctx, &format!("fundar:{}", plaza.id), &plaza.id, &col.id, "fundar", ESPERA_CAMPANA_MS);
     }
-    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio.clone())) }) })).await?;
-    ctx.memoria.salida = Some(Salida::Fundar { sitio, intentos: 0 });
+    ctx.memoria.salida = Some(Salida::FundarEnGrupo { sitio, caravana, inicio: t, cuantos });
     Ok(true)
 }
 
 /// Defensa: si el servidor le ofrece unirse a una batalla del lado defensor (`Batalla.lado_para_unirse`, que ya mira la relación y si llega), se une. Así defienden los suyos
 /// sus pueblos, avanzadas, caravanas y plazas atacadas. ponytail: sin mirar si la defensa puede ganar; se une siempre que se lo ofrecen.
-async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, Fallo> {
+pub(crate) async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, Fallo> {
     let t = ctx.ahora_ms;
     let batalla = entidades(ctx.puerto.observar()).find_map(|c| match c {
         Cuerpo::Batalla(b) if b.lado_para_unirse == Some(pb::LadoId::Defensor as i32) && b.convocatoria_hasta_ms.is_none_or(|h| h > t) => Some(b.id.clone()),
@@ -1799,6 +1795,34 @@ async fn defender<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<bool, 
     let Some(batalla) = batalla else { return Ok(false) };
     let o = O::UnirseABatalla(pb::OrdenUnirseABatalla { heroe_id: ctx.yo.into(), battle_id: batalla.clone(), lado: Some("defensor".into()), escuadron_ids: vec![] });
     Ok(aceptada(&ctx.intentar(&format!("defender:{batalla}"), o, ESPERA_TRAS_RECHAZO_MS).await?))
+}
+
+/// La llamada de su Facción a defender algo suyo atacado lejos de su plaza (una caravana, un pueblo, una avanzada, otra plaza): sale con lo que tiene libre y marcha
+/// allí; al llegar, [`defender`] le une a la batalla. ponytail: no mira si los víveres le llegan; acude a lo de su Facción, que suele estar cerca.
+async fn acudir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+    let Some((batalla, punto)) = crate::cerebro::llamada(ctx, Some(&plaza.id)) else { return Ok(false) };
+    let escuadras = libres(ctx, d);
+    if escuadras.is_empty() {
+        return Ok(false);
+    }
+    let yo = ctx.yo.to_string();
+    let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
+        asentamiento_id: plaza.id.clone(),
+        heroe_id: yo.clone(),
+        escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(),
+        objetivo: None,
+        politica_de_union: None,
+        carga: None,
+        caravana_fundacion_id: None,
+    });
+    if !aceptada(&ctx.intentar(&format!("acudir:{batalla}"), o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        return Ok(false);
+    }
+    repostar(ctx, Some(plaza.id.clone())).await?;
+    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(punto.clone())) }) })).await?;
+    crate::cerebro::evento(ctx, "acude", format!("sale de {} a defender en {batalla}", plaza.id), serde_json::json!({"batalla": batalla}));
+    ctx.memoria.salida = Some(Salida::Defender { batalla, punto });
+    Ok(true)
 }
 
 /// Guarnecer avanzadas (§15): con una escuadra que le sobra (fuera de lo que lleva al salir), lleva la más débil a una avanzada activa de su plaza que no tenga ninguna de
@@ -2052,8 +2076,8 @@ async fn saquear<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
     Ok(true)
 }
 
-/// Caza el campamento de bandidos de su plaza o el más débil de su alrededor, si lo ve, nadie va ya y puede con él: solo o, si no, con los compañeros que están en casa, que se le
-/// unen en la puerta como en una campaña.
+/// Caza el campamento de bandidos de su plaza o el más débil de su alrededor, si lo ve y nadie va ya: siempre en grupo, con los compañeros que están en casa, que se le
+/// unen en la puerta como en una campaña. Sale si la fuerza real de la columna puede con él ([`decidir_grupo`]).
 async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
     if vetado(ctx, &format!("caza:{}", plaza.id)) {
@@ -2070,13 +2094,9 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     let Some(b) = bandidos else { return Ok(false) };
     let clave = format!("bandido:{}", b.id);
     let escuadras = libres(ctx, d);
-    let poder: u32 = escuadras.iter().map(|e| d.poder_de(e)).sum();
-    let solo = poder > b.poder;
-    // Como en una campaña: supone que los compañeros traen lo mismo que él.
-    let grupo = plaza.presentes_ids.len().clamp(1, 4) as u32;
-    let en_grupo = ((poder + d.poder_por_heroe) * grupo) as f64 > b.poder as f64 * b::MARGEN_PARA_FUNDAR;
     let ocupada = ctx.con_pizarra(|p| p.tablero.reunida_en(&plaza.id, t).is_some());
-    if escuadras.is_empty() || !(solo || en_grupo && !ocupada) {
+    // Nunca solo: sin un compañero en casa que pueda unírsele, no sale.
+    if escuadras.is_empty() || ocupada || plaza.presentes_ids.len() < 2 {
         return Ok(false);
     }
     let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
@@ -2084,7 +2104,7 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         heroe_id: yo.clone(),
         escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(),
         objetivo: None,
-        politica_de_union: (!solo).then(|| "aceptar".into()),
+        politica_de_union: Some("aceptar".into()),
         carga: None,
         caravana_fundacion_id: None,
     });
@@ -2102,17 +2122,11 @@ async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     }
     let tarea = format!("cazar:{}", b.id);
     ctx.con_pizarra(|p| p.tablero.tomar(&tarea, &yo, t, t + b::TAREA_VALE_MS));
-    if !solo {
-        // Abre la reunión en la puerta: despierta a los que viven en la plaza para que se le unan.
-        if let Some(col) = columna(ctx.puerto.observar(), &yo) {
-            reunir(ctx, &tarea, &plaza.id, &col.id, &b.id, ESPERA_CAMPANA_MS);
-        }
-        ctx.memoria.salida = Some(Salida::CazarEnGrupo { bandidos: b.id, inicio: t });
-        return Ok(true);
+    // Abre la reunión en la puerta: despierta a los que viven en la plaza para que se le unan.
+    if let Some(col) = columna(ctx.puerto.observar(), &yo) {
+        reunir(ctx, &tarea, &plaza.id, &col.id, &b.id, ESPERA_CAMPANA_MS);
     }
-    let destino = b.posicion.clone().map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
-    ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: destino })).await?;
-    ctx.memoria.salida = Some(Salida::Cazar { bandidos: b.id });
+    ctx.memoria.salida = Some(Salida::CazarEnGrupo { bandidos: b.id, inicio: t });
     Ok(true)
 }
 
@@ -2490,6 +2504,21 @@ async fn rotar_guarnicion<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
 async fn en_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, casa: &str) -> Result<bool, Fallo> {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     let tarea = ctx.memoria.salida.as_ref().and_then(|s| s.tarea(casa));
+    // La llamada a defender pasa delante de lo suyo (no de fundar: la caravana no se deja): quien lleva su columna con tropa suelta lo que hacía y acude.
+    let suyo = ctx.memoria.salida.as_ref().is_some_and(|s| !matches!(s, Salida::Fundar { .. } | Salida::FundarEnGrupo { .. } | Salida::Defender { .. }));
+    let lleva = columna(ctx.puerto.observar(), &yo).is_some_and(|c| c.lider_id == yo && !c.escuadron_ids.is_empty());
+    if let Some((batalla, punto)) = crate::cerebro::llamada(ctx, None).filter(|_| suyo && lleva) {
+        ctx.con_pizarra(|p| {
+            if let Some(x) = &tarea {
+                p.tablero.soltar(x, &yo);
+            }
+            p.tablero.cerrar_reunion(casa, &yo);
+        });
+        ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(punto.clone())) }) })).await?;
+        crate::cerebro::evento(ctx, "acude", format!("deja lo suyo para defender en {batalla}"), serde_json::json!({"batalla": batalla}));
+        ctx.memoria.salida = Some(Salida::Defender { batalla, punto });
+        return Ok(true);
+    }
     if let Some(x) = &tarea {
         ctx.con_pizarra(|p| p.tablero.tomar(x, &yo, t, t + b::TAREA_VALE_MS));
     }
@@ -2517,6 +2546,17 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
         return Ok(true);
     }
     match salida {
+        Salida::Defender { batalla, punto } => {
+            // Se une en cuanto el servidor le ofrece el lado defensor; acabada la llamada, a casa.
+            if defender(ctx).await? || !crate::cerebro::llamada_abierta(ctx, &batalla) {
+                return Ok(false);
+            }
+            if parada {
+                ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(punto.clone())) }) })).await?;
+            }
+            ctx.memoria.salida = Some(Salida::Defender { batalla, punto });
+            Ok(true)
+        }
         Salida::GuarnecerPueblo { pueblo, escuadra } => {
             if !parada {
                 ctx.memoria.salida = Some(Salida::GuarnecerPueblo { pueblo, escuadra });
@@ -2588,7 +2628,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 })
             });
             let decision = match poder_b {
-                Some(n) => decidir_grupo(ctx, d, &format!("cazar:{bandidos}"), &casa_id, &bandidos, inicio, b::ESPERA_GRUPO_TOPE_MS, ESPERA_CAMPANA_MS, 0, |poder| poder as f64 > n as f64 * b::MARGEN_PARA_FUNDAR),
+                Some(n) => decidir_grupo(ctx, d, &format!("cazar:{bandidos}"), &casa_id, &bandidos, inicio, b::ESPERA_GRUPO_TOPE_MS, ESPERA_CAMPANA_MS, 0, |poder| poder as f64 > n as f64 * b::MARGEN_PARA_FUNDAR && col.participantes.len() >= 2),
                 None => Grupo::Deshacer,
             };
             match decision {
@@ -2750,15 +2790,18 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 _ => Ok(false),
             }
         }
-        Salida::FundarEnGrupo { sitio, caravana, inicio } => {
-            // Sale cuando lo que lleva de verdad la columna puede con el camino; si no se juntan bastantes a tiempo, deshace la caravana (recupera lo que costó) y vuelve.
+        Salida::FundarEnGrupo { sitio, caravana, inicio, cuantos } => {
+            // Sale con todos los que estaban en casa (o, acabada la espera, con los que haya, dos al menos) cuando lo que lleva de verdad la columna puede con el camino; si
+            // no se juntan bastantes a tiempo, deshace la caravana (recupera lo que costó) y vuelve.
             let casa_id = casa.to_string();
             let puerta = plaza_de(ctx, casa).unwrap_or_default();
             let vista: &Contexto<'_, C> = ctx;
-            let decision = decidir_grupo(vista, d, &format!("fundar:{casa}"), &casa_id, "fundar", inicio, b::ESPERA_PARA_FUNDAR_MS, ESPERA_CAMPANA_MS, 0, |poder| crate::cerebro::camino_seguro(vista, poder, &puerta, &sitio));
+            let decision = decidir_grupo(vista, d, &format!("fundar:{casa}"), &casa_id, "fundar", inicio, b::ESPERA_PARA_FUNDAR_MS, ESPERA_CAMPANA_MS, cuantos, |poder| {
+                col.participantes.len() >= 2 && crate::cerebro::camino_seguro(vista, poder, &puerta, &sitio)
+            });
             match decision {
                 Grupo::Esperar => {
-                    ctx.memoria.salida = Some(Salida::FundarEnGrupo { sitio, caravana, inicio });
+                    ctx.memoria.salida = Some(Salida::FundarEnGrupo { sitio, caravana, inicio, cuantos });
                     Ok(true)
                 }
                 Grupo::Salir => {

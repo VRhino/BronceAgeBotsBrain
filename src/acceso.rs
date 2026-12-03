@@ -87,6 +87,7 @@ async fn pedir(dir: &str, ruta: &str, peticion: impl FnOnce(&str) -> Vec<u8>) ->
         tcp.write_all(&p).await.map_err(red)?;
         tcp.read_to_end(&mut r).await.map_err(red)?;
     }
+    crate::consumo::http(p.len(), r.len());
     let fin = r.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| Fallo::Red(format!("{ruta}: respuesta sin cabecera")))?;
     let cabecera = String::from_utf8_lossy(&r[..fin]).to_ascii_lowercase();
     let estado: u16 = cabecera.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| Fallo::Red(format!("{ruta}: estado ilegible")))?;

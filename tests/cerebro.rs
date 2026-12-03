@@ -9,15 +9,15 @@ use std::{
 
 use bronce_age_bots_brain::{
     cerebro,
-    runner::{Config, Registro},
+    runner::{Config, Lugares, Registro},
     Cerebro, Contexto, Fallo, Proceso,
 };
 use contrato::v1::entidad::Cuerpo;
 
 mod comun;
 
-/// Lo que se vio de cada héroe al pensar: su Facción, si salió alguna vez del campamento y dónde reside.
-type Visto = Arc<Mutex<BTreeMap<String, (Option<String>, bool, Option<String>)>>>;
+/// Lo que se vio de cada héroe al pensar: su Facción, si salió alguna vez del campamento, dónde reside y cuántos iban, como mucho, en su columna con la Caravana de Fundación.
+type Visto = Arc<Mutex<BTreeMap<String, (Option<String>, bool, Option<String>, usize)>>>;
 
 struct Mira(Visto);
 
@@ -27,11 +27,15 @@ impl Cerebro for Mira {
     async fn pensar(&self, ctx: &mut Contexto<'_, Self>) -> Result<(), Fallo> {
         // Mira con el mismo contexto: el cerebro de verdad piensa con sus tipos.
         let r = cerebro::pensar(ctx).await;
-        let fuera = ctx.puerto.observar().ambitos.values().flat_map(|a| a.entidades.values()).any(|c| matches!(c, Cuerpo::Ejercito(e) if e.participantes.iter().any(|p| p.heroe_id == ctx.yo)));
+        let columna = ctx.puerto.observar().ambitos.values().flat_map(|a| a.entidades.values()).find_map(|c| match c {
+            Cuerpo::Ejercito(e) if e.participantes.iter().any(|p| p.heroe_id == ctx.yo) => Some(e.clone()),
+            _ => None,
+        });
         let mut v = self.0.lock().unwrap();
         let e = v.entry(ctx.yo.to_string()).or_default();
         e.0 = ctx.faccion();
-        e.1 |= fuera;
+        e.1 |= columna.is_some();
+        e.3 = e.3.max(columna.filter(|c| c.caravana_fundacion_id.is_some()).map_or(0, |c| c.participantes.len()));
         e.2 = ctx.puerto.observar().ambitos.values().flat_map(|a| a.entidades.values()).find_map(|c| match c {
             Cuerpo::Heroe(h) if h.id == ctx.yo => h.residencia_id.clone(),
             _ => None,
@@ -85,36 +89,63 @@ async fn una_hora_a_x60() {
     p.parar().await.expect("parar");
 }
 
-/// Con el fondo ya en su almacén (dado por la administración, solo para la prueba), un solitario lo aporta, compra la Caravana de Fundación, sale con ella y funda.
-#[tokio::test(flavor = "multi_thread")]
-async fn con_el_fondo_compra_la_caravana_y_funda() {
+/// Arranca `total` bots con la `semilla`, da a cada uno el fondo de la Caravana de Fundación en su almacén (administración, solo para la prueba) y mira durante `segundos`
+/// reales (reloj ×60) hasta que `basta` con lo visto.
+async fn con_el_fondo(total: u32, semilla: u64, segundos: u64, basta: impl Fn(&BTreeMap<String, (Option<String>, bool, Option<String>, usize)>) -> bool) -> Option<BTreeMap<String, (Option<String>, bool, Option<String>, usize)>> {
     let datos = tempfile::tempdir().unwrap();
-    let Some((_servidor, dir)) = comun::servidor(datos.path()).await else {
-        eprintln!("sin binario del servidor o sin artefacto de mundo: se omite");
-        return;
-    };
+    let (_servidor, dir) = comun::servidor(datos.path()).await?;
     comun::acelerar(&dir, 60).await;
     let ruta = datos.path().join("registro.json");
-    let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total: 1, dias_llegada: 1.0 / 86_400.0, semilla: 3, cada_ms: 60_000, siempre: true, lugares: Default::default() };
+    // Todos en el mismo campamento: fundar sale con los de la Facción que están en él.
+    let lugares = Lugares { campamentos: vec!["camp-0".into()], por_campamento: 0 };
+    let cfg = Config { servidor: dir.clone(), codigo_bots: "bots".into(), registro: ruta.clone(), total, dias_llegada: 1.0 / 86_400.0, semilla, cada_ms: 60_000, siempre: true, lugares };
     let visto: Visto = Default::default();
     let p = Proceso::arrancar(cfg, Mira(visto.clone())).await.expect("arrancar");
-    let heroe = loop {
+    let heroes = loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Some(b) = Registro::leer(&ruta).unwrap().and_then(|r| r.bots.first().cloned()) {
-            break b.heroe_id;
+        if let Some(r) = Registro::leer(&ruta).unwrap().filter(|r| r.bots.len() == total as usize) {
+            break r.bots.into_iter().map(|b| b.heroe_id).collect::<Vec<_>>();
         }
     };
-    for (recurso, n) in [("madera", 64), ("piedra", 8), ("trigo", 40), ("oro", 40)] {
-        comun::dar_almacen(&dir, &heroe, recurso, (n * 1000) as f64).await;
+    for h in &heroes {
+        for (recurso, n) in [("madera", 64), ("piedra", 8), ("trigo", 40), ("oro", 40)] {
+            comun::dar_almacen(&dir, h, recurso, (n * 1000) as f64).await;
+        }
     }
-    let mut fundo = false;
-    for _ in 0..1200 {
+    for _ in 0..segundos * 10 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if visto.lock().unwrap().get(&heroe).is_some_and(|x| x.2.as_deref().is_some_and(|r| r.starts_with("as-"))) {
-            fundo = true;
+        if basta(&visto.lock().unwrap()) {
             break;
         }
     }
     p.parar().await.expect("parar");
-    assert!(fundo, "{:#?}", visto.lock().unwrap());
+    let v = visto.lock().unwrap().clone();
+    Some(v)
+}
+
+fn fundo(v: &BTreeMap<String, (Option<String>, bool, Option<String>, usize)>) -> bool {
+    v.values().any(|x| x.2.as_deref().is_some_and(|r| r.starts_with("as-")))
+}
+
+/// Con el fondo, un solitario compra la caravana pero no funda: nunca sale solo. Tres de la misma Facción (un solitario que la crea y dos tardíos que entran), con todas
+/// las tropas prestadas, salen juntos en un ejército con la caravana y fundan.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_el_fondo_compra_la_caravana_y_funda() {
+    let Some(solo) = con_el_fondo(1, 3, 90, fundo).await else {
+        eprintln!("sin binario del servidor o sin artefacto de mundo: se omite");
+        return;
+    };
+    assert!(!fundo(&solo), "un solitario no funda: {solo:#?}");
+    use bronce_age_bots_brain::llegadas::{plan_de_llegadas, TipoPerfil};
+    let semilla = (0..)
+        .find(|s| {
+            let mut p: Vec<String> = plan_de_llegadas(*s, 3, 1.0 / 86_400.0).into_iter().map(|l| format!("{:?}", l.perfil)).collect();
+            p.sort();
+            p == [format!("{:?}", TipoPerfil::Solitario), format!("{:?}", TipoPerfil::Tardio), format!("{:?}", TipoPerfil::Tardio)]
+        })
+        .unwrap();
+    let tres = con_el_fondo(3, semilla, 600, |v| fundo(v) && v.values().any(|x| x.3 >= 3)).await.unwrap();
+    let facciones: std::collections::BTreeSet<_> = tres.values().map(|x| x.0.clone()).collect();
+    assert_eq!(facciones.len(), 1, "los tres en la misma Facción: {tres:#?}");
+    assert!(fundo(&tres) && tres.values().any(|x| x.3 >= 3), "fundan, los tres en la columna de la caravana: {tres:#?}");
 }

@@ -12,6 +12,8 @@ prost = "0.13"
 prost-types = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# CPU y RAM del propio proceso para el bloque «Consumo» del panel.
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "signal", "process"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 # TLS para entrar a un servidor publicado (https/wss). Proveedor `ring`: compila en Windows sin herramientas de más.

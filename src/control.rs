@@ -136,6 +136,28 @@ impl Servicio {
                 }
             }
         });
+        // Una muestra de consumo cada 10 s, con los bots de la partida en marcha.
+        let yo = s.clone();
+        tokio::spawn(async move {
+            let mut cada = tokio::time::interval(crate::consumo::CADA);
+            loop {
+                cada.tick().await;
+                let (control, partida) = {
+                    let i = yo.interno.lock().await;
+                    (i.control.clone(), i.config.as_ref().map(|c| c.partida.clone()))
+                };
+                let disco = partida.and_then(|p| std::fs::metadata(yo.ruta_registro(&p)).ok()).map_or(0, |m| m.len());
+                // Lo que recuerdan: la memoria volcada de cada bot y las pizarras de las Facciones.
+                let ver = control.pizarras.lock().unwrap().clone();
+                let memoria = control.memorias.lock().unwrap().values().map(|m| m.to_string().len() as u64).sum::<u64>()
+                    + ver.map_or(0, |ver| ver(None, control.mundo_ms.load(std::sync::atomic::Ordering::Relaxed)).to_string().len() as u64);
+                let (conectados, bots) = {
+                    let b = control.bots.lock().unwrap();
+                    (b.values().filter(|b| b.conectado && !b.retirado).count(), b.values().filter(|b| !b.retirado).count())
+                };
+                crate::consumo::muestrear(conectados, bots, disco, memoria);
+            }
+        });
         // Guarda las acciones de los bots para el historial y la última de cada uno.
         let yo = s.clone();
         let mut rx = puerto::acciones().subscribe();
@@ -407,7 +429,7 @@ impl Servicio {
                 }
             };
             let ruta = self.ruta_registro(&partida);
-            v.push(json!({"partida": partida, "ruta": ruta.display().to_string(), "modificadoEn": modificado(&ruta)}));
+            v.push(json!({"partida": partida, "ruta": ruta.display().to_string(), "modificadoEn": modificado(&ruta), "bytes": std::fs::metadata(&ruta).ok().map(|m| m.len())}));
         }
         v
     }
@@ -592,6 +614,7 @@ impl Servicio {
             // `erroresMin`: órdenes rechazadas por el motor o fallidas en el último minuto. ponytail: sin cuenta de sesiones renovadas.
             "salud": {"peticionesMin": peticiones, "erroresMin": errores, "latenciaP50": p50, "latenciaP95": p95, "socketsAbiertos": conectados, "sesionesRenovadas": 0},
             "bots": bots,
+            "consumo": crate::consumo::resumen(),
             "pizarras": pizarras,
             "registrosEnDisco": self.registros_en_disco(),
             "codigoEnEntorno": !self.ajustes.codigo_bots.is_empty(),

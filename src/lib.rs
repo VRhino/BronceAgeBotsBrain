@@ -4,6 +4,7 @@ pub mod acceso;
 pub mod azar;
 pub mod balance;
 pub mod cerebro;
+pub mod consumo;
 pub mod control;
 pub mod datos;
 pub mod libro;

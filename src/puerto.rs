@@ -104,6 +104,8 @@ pub struct Puerto {
     /// Cuántas veces ha conectado (la primera incluida).
     pub conexiones: u32,
     tipo: TipoCliente,
+    /// Lo que gasta, para el panel.
+    pub consumo: crate::consumo::DeBot,
 }
 
 impl Puerto {
@@ -131,6 +133,7 @@ impl Puerto {
             vista: None,
             conexiones: 0,
             tipo,
+            consumo: crate::consumo::DeBot { desde: ms_epoca as i64, ..Default::default() },
         };
         p.reconectar().await?;
         Ok(p)
@@ -361,6 +364,7 @@ impl Puerto {
             otro => return Err(Fallo::Red(format!("se esperaba la Bienvenida: {otro:?}"))),
         };
         self.conexiones += 1;
+        self.consumo.conexiones = self.conexiones;
         // Lo que ya no le toca (y la `VISTA`, que no se reanuda) se descarta.
         let suscritos: HashSet<String> = b.ambitos.iter().map(|a| clave_de_ambito(&a.ambito)).collect();
         self.almacen.ambitos.retain(|k, _| suscritos.contains(k));
@@ -379,6 +383,7 @@ impl Puerto {
     /// El siguiente mensaje, aplicado: al almacén lo de los ámbitos, el reloj del `Pong` y de los avisos.
     async fn recibir(&mut self) -> Result<ms::Cuerpo, Fallo> {
         let m = self.siguiente().await?;
+        let t = Instant::now();
         match &m {
             ms::Cuerpo::Pong(p) => {
                 if let Some(r) = &p.reloj {
@@ -393,6 +398,7 @@ impl Puerto {
             }
             otro => self.almacen.aplicar(otro),
         }
+        self.consumo.proceso += t.elapsed();
         Ok(m)
     }
 
@@ -400,6 +406,7 @@ impl Puerto {
     /// corte); uno que no lo es se devuelve como mensaje.
     async fn siguiente(&mut self) -> Result<ms::Cuerpo, Fallo> {
         let ws = self.ws.as_mut().ok_or_else(|| Fallo::Red("sin conexión".into()))?;
+        let t = Instant::now();
         let b = loop {
             match ws.next().await {
                 Some(Ok(Message::Binary(b))) => break b,
@@ -408,6 +415,9 @@ impl Puerto {
                 Some(Ok(_)) => {}
             }
         };
+        self.consumo.espera += t.elapsed();
+        let t = Instant::now();
+        self.consumo.recibido(b.len());
         let decodificado = if b.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
             zstd::bulk::decompress(&b, 64 << 20).map_err(|e| e.to_string()).and_then(|v| MensajeDeServidor::decode(v.as_slice()).map_err(|e| e.to_string()))
         } else {
@@ -418,6 +428,7 @@ impl Puerto {
             return Err(self.caido(format!("hueco de secuencia: {} tras {}", m.secuencia, self.ultima)));
         }
         self.ultima = m.secuencia;
+        self.consumo.proceso += t.elapsed();
         match m.cuerpo {
             Some(ms::Cuerpo::Error(e)) if e.fatal && e.codigo == "interno" => Err(self.caido(format!("interno: {}", e.mensaje))),
             Some(ms::Cuerpo::Error(e)) if e.fatal => {
@@ -438,7 +449,11 @@ impl Puerto {
         let ws = self.ws.as_mut().ok_or_else(|| Fallo::Red("sin conexión".into()))?;
         // ponytail: se manda sin comprimir (el servidor acepta las dos); comprimir las órdenes si algún día pesan.
         let bytes = MensajeDeCliente { cuerpo: Some(cuerpo) }.encode_to_vec();
-        if let Err(e) = ws.send(Message::Binary(bytes.into())).await {
+        self.consumo.enviado(bytes.len());
+        let t = Instant::now();
+        let r = ws.send(Message::Binary(bytes.into())).await;
+        self.consumo.espera += t.elapsed();
+        if let Err(e) = r {
             return Err(self.caido(e.to_string()));
         }
         Ok(())

@@ -308,6 +308,8 @@ pub struct InfoBot {
     pub plan: Option<String>,
     /// La columna en la que va.
     pub columna_id: Option<String>,
+    /// Lo que gasta su puerto (tráfico, CPU aproximada, conexiones).
+    pub consumo: crate::consumo::DeBot,
 }
 
 /// Lo que el canal de control toca mientras el proceso corre, y lo que lee de él.
@@ -623,9 +625,11 @@ async fn jugar<C: Cerebro>(
             Modo::Desconectado => false,
             _ => llegadas::en_sesion(&sesiones, t),
         };
+        let consumo = puerto.consumo;
         apuntar(&mut |i| {
             i.modo = modo;
             i.conectado = conectado;
+            i.consumo = consumo;
         });
         if !en_horas {
             if conectado {
@@ -665,7 +669,11 @@ async fn jugar<C: Cerebro>(
                 refuerzos: &refuerzos,
                 avisos: &control.avisos,
             };
+            let (espera, empieza) = (ctx.puerto.consumo.espera, Instant::now());
             let r = cerebro.pensar(&mut ctx).await;
+            // Su CPU: pensar sin lo que esperó a la red.
+            let c = &mut puerto.consumo;
+            c.cpu_ms += empieza.elapsed().saturating_sub(c.espera - espera).as_secs_f64() * 1000.0;
             let mut volcado = C::volcar(&memoria);
             volcado["esperas"] = serde_json::json!(esperas.iter().filter(|(_, h)| **h > t).collect::<Vec<_>>());
             // Su plan en corto: el tipo y, si lo lleva, a qué («cazar band-3»).
@@ -698,7 +706,12 @@ async fn jugar<C: Cerebro>(
         // Hasta su turno, atendiendo la sesión; como mucho 100 ms, para ver el horario, si hay que parar y si un compañero o un hecho le despierta.
         let (r, _) = reloj.lock().unwrap().clone();
         let real = if r.pausado || r.factor_milesimas == 0 { 1000 } else { (proximo - t) * 1000 / r.factor_milesimas as i64 };
-        if let Err(f) = puerto.atender(Duration::from_millis(real.clamp(1, 100) as u64)).await {
+        let proceso = puerto.consumo.proceso;
+        let atendido = puerto.atender(Duration::from_millis(real.clamp(1, 100) as u64)).await;
+        // Y lo que le cuesta aplicar lo que llega mientras espera su turno.
+        let c = &mut puerto.consumo;
+        c.cpu_ms += (c.proceso - proceso).as_secs_f64() * 1000.0;
+        if let Err(f) = atendido {
             eprintln!("bots: {}: {f:?}", b.cuenta.nick);
             pausa().await;
         }

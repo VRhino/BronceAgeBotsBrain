@@ -24,8 +24,8 @@ use crate::{
     Fallo,
 };
 
-/// La leva que pide prestada: la milicia de lanceros (con las tres tropas comería el triple).
-const PRESTAMO: &str = "milicia_lanceros";
+/// La tecnología de las tropas que presta el campamento: pide todas (al empezar, de nivel bajo, su Liderazgo se llena así; sale con lo que cabe).
+const LEVA: &str = "leva_comunal";
 /// Una unidad en las `Cantidades` del contrato (milésimas): lo almacenado va en unidades enteras.
 const UNIDAD: i64 = 1000;
 /// Lo que mira alrededor al pensar, más allá del anillo de bandidos.
@@ -56,6 +56,8 @@ pub struct Memoria {
     destino: Option<String>,
     /// Las Facciones que le dijeron que están llenas (`faccion.llena`): no vuelve a pedirles entrar.
     llenas: std::collections::BTreeSet<String>,
+    /// Dónde está la puerta de su campamento: fuera de la vista (yendo a fundar lejos) no lo ve.
+    puerta: Option<Punto>,
     /// Por qué está en casa sin salir, para el panel («caza en espera 1,5 h · sin tropa libre»).
     pub(crate) en_casa: Option<String>,
 }
@@ -77,6 +79,8 @@ enum Plan {
     Fundar { sitio: Punto, intentos: u32 },
     /// Sale a fundar en grupo: espera en la puerta, desde `desde`, a que se le unan `cuantos` (la caravana se defiende con el poder de la columna que la lleva).
     EsperarFundar { cuantos: usize, desde: i64, inicio: i64 },
+    /// Acude a la llamada de su Facción: marcha a `punto` para unirse a la defensa en `batalla`.
+    Defender { batalla: String, punto: Punto },
 }
 
 /// Lo que se cuentan los bots de una Facción: los bandidos que vieron (los campamentos de bandidos no tienen memoria en la vista) y quién explora qué anillo.
@@ -143,6 +147,9 @@ pub struct Pizarra {
     pub(crate) puntos: BTreeMap<String, BTreeMap<String, u64>>,
     /// Los yacimientos que conoce la Facción (estaño, cobre, hierro, oro, piedra): su tipo, dónde y cuándo se supo de él. Van al registro y al panel.
     pub(crate) nodos: BTreeMap<String, (String, i64, i64, i64)>,
+    /// La llamada de la Facción a defender: cada batalla abierta que se oye, con la Facción que defiende, la plaza o lugar a que se atribuye, dónde es y hasta cuándo
+    /// acuden. Se cierra al oír que acabó o al vencer ([`balance::LLAMADA_DEFENSA_MS`]).
+    pub(crate) llamadas: BTreeMap<String, (String, Option<String>, Punto, i64)>,
 }
 
 /// Algo que la Facción consiguió: cuándo, qué, quién lo logró y quiénes estuvieron, y lo que vale.
@@ -263,6 +270,18 @@ impl Cerebro for Bot {
                 };
                 apuntar_logro(p, Logro { en: h.en_ms, tipo: tipo.into(), texto, clase: clase.into(), puntos, logrador, participantes, plaza: h.asentamiento_id.clone() });
             }
+        }
+        // La llamada a defender: la oyen los dos bandos; acude solo la Facción que defiende ([`llamada`]).
+        match &h.tipado {
+            Some(pb::evento_dominio::Tipado::BatallaAbierta(x)) => {
+                if let (Some(f), Some(q)) = (&x.defensor_faccion_id, &x.punto) {
+                    p.llamadas.insert(x.battle_id.clone(), (f.clone(), h.asentamiento_id.clone(), q.clone(), h.en_ms + balance::LLAMADA_DEFENSA_MS));
+                }
+            }
+            Some(pb::evento_dominio::Tipado::BatallaCerrada(x)) => {
+                p.llamadas.remove(&x.battle_id);
+            }
+            _ => {}
         }
         let despiertan: Vec<String> = match h.codigo.as_str() {
             "batalla.abierta" => h.asentamiento_id.as_ref().map(|x| p.residencias.iter().filter(|(_, r)| *r == x).map(|(h, _)| h.clone()).collect()).unwrap_or_default(),
@@ -426,6 +445,7 @@ impl Plan {
             Plan::Mudarse => json!({ "tipo": "Mudarse a la plaza de su Facción" }),
             Plan::Fundar { sitio, intentos } => json!({ "tipo": format!("Fundar en ({}, {}), {intentos} sitios descartados", sitio.x / 1000, sitio.y / 1000) }),
             Plan::EsperarFundar { cuantos, .. } => json!({ "tipo": format!("Esperar en la puerta a {cuantos} para salir a fundar") }),
+            Plan::Defender { batalla, .. } => json!({ "tipo": format!("Acudir a defender en {batalla}") }),
         }
     }
 }
@@ -441,6 +461,7 @@ pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), 
     let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
     ctx.con_pizarra(|p| {
         p.tablero.limpiar(t);
+        p.llamadas.retain(|_, x| x.3 > t);
         p.miembros.insert(yo);
     });
     politica::apuntar(ctx);
@@ -628,6 +649,18 @@ pub(crate) fn reunir<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, clave: &str, puer
         ctx.avisar(vecinos);
     }
     abierta
+}
+
+/// La llamada abierta de su Facción a defender (la primera por id: todos acuden a la misma), salvo la de `excepto` (donde está: allí la defensa se le ofrece sin salir).
+pub(crate) fn llamada<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, excepto: Option<&str>) -> Option<(String, Punto)> {
+    let (mia, t) = (ctx.faccion()?, ctx.ahora_ms);
+    ctx.con_pizarra(|p| p.llamadas.iter().find(|(_, (f, lugar, _, hasta))| *f == mia && *hasta > t && (excepto.is_none() || lugar.as_deref() != excepto)).map(|(b, (_, _, q, _))| (b.clone(), q.clone())))
+}
+
+/// ¿Sigue abierta la llamada a defender en `batalla`?
+pub(crate) fn llamada_abierta<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, batalla: &str) -> bool {
+    let t = ctx.ahora_ms;
+    ctx.con_pizarra(|p| p.llamadas.get(batalla).is_some_and(|x| x.3 > t))
 }
 
 /// Lo que hace el líder de un grupo que se reúne en la puerta.
@@ -1047,23 +1080,44 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
         let yo = ctx.yo.to_string();
         ctx.con_pizarra(|p| p.tablero.soltar_todas(&yo));
     }
+    // La leva: todas las tropas que presta el campamento; pide las que le faltan (el préstamo es todo o nada: con una ya prestada, se rechaza entero) y repone las mermadas.
     let a = ctx.puerto.observar();
-    let leva: Vec<u32> = tropa_en_campamento(a, ctx.yo).iter().filter(|e| e.prestada_por_campamento_id.is_some()).map(|e| e.cantidad).collect();
-    let lanceros: u32 = leva.iter().sum();
-    ctx.memoria.leva_max = ctx.memoria.leva_max.max(lanceros);
-    if leva.is_empty() {
-        ctx.intentar("prestamo", O::PedirPrestamo(pb::OrdenPedirPrestamo { tropa_ids: vec![PRESTAMO.into()] }), ESPERA_TRAS_RECHAZO_MS).await?;
-    } else if lanceros < ctx.memoria.leva_max {
+    let prestadas: Vec<(String, u32)> = entidades(a)
+        .filter_map(|c| match c {
+            Cuerpo::Escuadron(e) if e.heroe_id == ctx.yo && e.prestada_por_campamento_id.is_some() => Some((e.tropa_id.clone(), e.cantidad)),
+            _ => None,
+        })
+        .collect();
+    let faltan: Vec<String> = d.tropas.iter().filter(|x| x.tecnologia.as_deref() == Some(LEVA) && !prestadas.iter().any(|(t, _)| *t == x.id)).map(|x| x.id.clone()).collect();
+    let soldados: u32 = prestadas.iter().map(|(_, n)| n).sum();
+    ctx.memoria.leva_max = ctx.memoria.leva_max.max(soldados);
+    if !faltan.is_empty() {
+        ctx.intentar("prestamo", O::PedirPrestamo(pb::OrdenPedirPrestamo { tropa_ids: faltan.clone() }), ESPERA_TRAS_RECHAZO_MS).await?;
+    } else if soldados < ctx.memoria.leva_max {
         ctx.intentar("reponer", O::ReponerPrestamo(pb::OrdenReponerPrestamo {}), ESPERA_TRAS_RECHAZO_MS).await?;
     }
+    // Listo para salir: con todas las prestadas y repuestas.
+    let listo = faltan.is_empty() && soldados >= ctx.memoria.leva_max && soldados > 0;
     let a = ctx.puerto.observar();
     let Some(k) = campamento(a, casa) else { return Ok(()) };
     let puerta = k.posicion.clone().unwrap_or_default();
-    // Su Facción aún no tiene plaza (si la tuviera, ya se habría mudado): el fondo, la caravana y fundar.
-    let poder: u32 = tropa_en_campamento(a, ctx.yo).iter().map(|e| d.poder_de(e)).sum();
+    // Su poder es el de lo que sale con él: lo que cabe en su Liderazgo.
+    let mias = tropa_en_campamento(a, ctx.yo);
+    let lleva = plaza::lo_que_cabe(a, ctx.yo, d, &mias);
+    let poder: u32 = mias.iter().filter(|e| lleva.contains(&e.id)).map(|e| d.poder_de(e)).sum();
     let t = ctx.ahora_ms;
     let yo = ctx.yo.to_string();
-    let caravana = caravana_propia(a, ctx.yo);
+    // La llamada de su Facción a defender va antes que todo: sale con su tropa y acude.
+    if let Some((batalla, punto)) = llamada(ctx, None).filter(|_| poder > 0) {
+        if salir(ctx, casa, true).await? {
+            ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(punto.clone()) })).await?;
+            evento(ctx, "acude", format!("sale de {casa} a defender en {batalla}"), json!({"batalla": batalla}));
+            ctx.memoria.plan = Some(Plan::Defender { batalla, punto });
+        }
+        return Ok(());
+    }
+    // Su Facción aún no tiene plaza (si la tuviera, ya se habría mudado): el fondo, la caravana y fundar.
+    let caravana = caravana_propia(a, ctx.yo).filter(|_| listo);
     if let Some(caravana) = &caravana {
         // Solo sale si el grupo puede con lo que hay en el anillo; si no, sigue cazando para que haya menos bandidos y más gente lista.
         let fuerza = ctx.con_pizarra(|p| {
@@ -1094,7 +1148,7 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     }
     // Los que están dentro y listos, con su poder: juntos pueden con más.
     let grupo: Vec<(String, u32)> = ctx.con_pizarra(|p| {
-        if poder > 0 {
+        if listo {
             p.listos.insert(yo.clone(), (casa.into(), poder, t + balance::LISTO_MS));
         }
         p.listos.retain(|_, (_, _, hasta)| *hasta > t);
@@ -1114,19 +1168,11 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
                     && vetos.get(&format!("bandido:{id}")).is_none_or(|&h| h <= t)
             })
             .min_by_key(|(id, (pos, _, _))| (distancia(pos, &puerta), (*id).clone()))
-            .map(|(id, (pos, poder_b, _))| (id.clone(), pos.clone(), *poder_b))
+            .map(|(id, _)| id.clone())
     });
-    if let Some((bandidos, sitio, poder_b)) = presa {
-        if poder_b < poder {
-            // Solo puede: la reserva antes de salir (los compañeros piensan a la vez: con la reserva después, salían varios a por la misma) y sale derecho a ella.
-            reservar(ctx, &bandidos);
-            if salir(ctx, casa, true).await? {
-                ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: a_punto(sitio) })).await?;
-                ctx.memoria.plan = Some(Plan::Cazar { bandidos });
-            } else {
-                ctx.con_pizarra(|p| p.tablero.soltar(&format!("cazar:{bandidos}"), &yo));
-            }
-        } else if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar"), None).await? {
+    // Nunca se caza solo: hace falta un grupo de dos listos o más.
+    if let Some(bandidos) = presa.filter(|_| grupo.len() >= 2) {
+        if grupo.first().is_some_and(|(h, _)| *h == yo) && salir_con(ctx, casa, true, Some("aceptar"), None).await? {
             // Lleva al grupo el de menor id: sale, espera en la puerta y los demás se le unen al pensar.
             if let Some(col) = columna(ctx.puerto.observar(), &yo) {
                 reservar(ctx, &bandidos);
@@ -1162,7 +1208,8 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
 async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &pb::Heroe, casa: &str) -> Result<(), Fallo> {
     let a = ctx.puerto.observar();
     let Some(col) = columna(a, ctx.yo) else { return Ok(()) };
-    let Some(puerta) = campamento(a, casa).and_then(|k| k.posicion) else { return Ok(()) };
+    let Some(puerta) = campamento(a, casa).and_then(|k| k.posicion).or(ctx.memoria.puerta.clone()) else { return Ok(()) };
+    ctx.memoria.puerta = Some(puerta.clone());
     let aqui = posicion(&col, ctx.ahora_ms);
     let parada = col.estado == EstadoColumna::ColumnaEstacionada as i32;
     let alijos: Vec<String> = entidades(a)
@@ -1197,13 +1244,37 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         return Ok(());
     }
     let marchar = |p: Punto| O::MarcharA(pb::OrdenMarcharA { heroe_id: yo.clone(), objetivo: a_punto(p) });
+    // La llamada a defender pasa delante de lo suyo (no de fundar: la caravana no se deja): con tropa en la columna, suelta lo que llevaba y acude.
+    let fundando = matches!(ctx.memoria.plan, Some(Plan::Fundar { .. } | Plan::EsperarFundar { .. } | Plan::Defender { .. }));
+    if let Some((batalla, punto)) = llamada(ctx, None).filter(|_| !fundando && !col.escuadron_ids.is_empty()) {
+        ctx.con_pizarra(|p| {
+            p.tablero.cerrar_reunion(casa, &yo);
+            p.tablero.soltar_de("cazar:", &yo);
+            p.tablero.soltar(&format!("explorar:{casa}"), &yo);
+        });
+        ctx.puerto.actuar(marchar(punto.clone())).await?;
+        evento(ctx, "acude", format!("deja lo suyo para defender en {batalla}"), json!({"batalla": batalla}));
+        ctx.memoria.plan = Some(Plan::Defender { batalla, punto });
+        return Ok(());
+    }
     match ctx.memoria.plan.take() {
+        Some(Plan::Defender { batalla, punto }) => {
+            // Se une en cuanto el servidor le ofrece el lado defensor; acabada la llamada, a casa.
+            if plaza::defender(ctx).await? || !llamada_abierta(ctx, &batalla) {
+                volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?;
+            } else {
+                if parada {
+                    ctx.puerto.actuar(marchar(punto.clone())).await?;
+                }
+                ctx.memoria.plan = Some(Plan::Defender { batalla, punto });
+            }
+        }
         Some(Plan::Esperar { bandidos, cuantos, desde }) => {
-            // Sale cuando lo que lleva de verdad puede con ella; si no se junta bastante a tiempo, se deshace y vuelve a entrar.
+            // Sale cuando lo que lleva de verdad puede con ella, y nunca solo; si no se junta bastante a tiempo, se deshace y vuelve a entrar.
             let presa = ctx.con_pizarra(|p| p.bandidos.get(&bandidos).cloned());
             let clave = format!("cazar:{bandidos}");
             let decision = match &presa {
-                Some((_, poder_b, _)) => decidir_grupo(ctx, d, &clave, casa, &bandidos, desde, balance::ESPERA_GRUPO_TOPE_MS, ESPERA_GRUPO_MS, cuantos, |poder| poder > *poder_b),
+                Some((_, poder_b, _)) => decidir_grupo(ctx, d, &clave, casa, &bandidos, desde, balance::ESPERA_GRUPO_TOPE_MS, ESPERA_GRUPO_MS, cuantos, |poder| poder > *poder_b && col.participantes.len() >= 2),
                 None => Grupo::Deshacer,
             };
             match (decision, presa) {
@@ -1223,6 +1294,8 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
                 }
             }
         }
+        // Su grupo se reúne en la puerta (fundar o cazar): deja la vuelta y vuelve.
+        Some(Plan::Explorar { .. }) if ctx.con_pizarra(|p| p.tablero.a_unirse(casa, &yo, ctx.ahora_ms).is_some()) => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
         Some(Plan::Explorar { inicio, paso }) if !parada => ctx.memoria.plan = Some(Plan::Explorar { inicio, paso }),
         Some(Plan::Explorar { inicio, paso }) if paso >= inicio + VUELTA => {
             // Vuelta acabada: el anillo queda explorado para la pizarra, y a casa.
@@ -1276,18 +1349,22 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
         }
         Some(Plan::Mudarse) => ctx.memoria.plan = Some(Plan::Mudarse),
         Some(Plan::Fundar { sitio, intentos }) => fundar(ctx, d, sitio, intentos, aqui, parada).await?,
-        Some(Plan::EsperarFundar { cuantos, desde, inicio }) if col.participantes.len() < cuantos && ctx.ahora_ms - desde < ESPERA_GRUPO_MS => {
+        // Espera a todos los suyos del campamento (los que andan fuera vuelven a la llamada) hasta el tope de un grupo; después sale con los que haya.
+        Some(Plan::EsperarFundar { cuantos, desde, inicio }) if col.participantes.len() < cuantos && (ctx.ahora_ms - desde < ESPERA_GRUPO_MS || ctx.ahora_ms - inicio < balance::ESPERA_GRUPO_TOPE_MS) => {
+            reunir(ctx, &format!("fundar:{casa}"), casa, &col.id, "fundar", ESPERA_GRUPO_MS);
             ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde, inicio });
         }
         Some(Plan::EsperarFundar { inicio, .. }) => {
-            // Sale con lo que de verdad lleva la columna, no con lo que prometían los listos: si no puede con el camino, sigue esperando a más compañeros, hasta un tope.
-            // ponytail: supone que cada compañero trae lo mismo que él (la tropa de los demás no siempre está a la vista).
+            // Con todos los listos en la columna o acabada la espera: sale con la fuerza real de la columna, no con lo que prometían, y nunca solo (dos al menos). Si no
+            // basta, sigue esperando a más compañeros, hasta un tope.
             let t = ctx.ahora_ms;
-            let poder = (poder_en_columna(d, ctx.puerto.observar(), &yo, &col.id) + d.poder_por_heroe) * col.participantes.len().max(1) as u32;
-            if !marchar_a_fundar(ctx, d, &puerta, poder).await? {
+            let poder = poder_de_columna(d, ctx.puerto.observar(), &col);
+            if col.participantes.len() < 2 || !marchar_a_fundar(ctx, d, &puerta, poder).await? {
                 if t - inicio < balance::ESPERA_PARA_FUNDAR_MS {
                     reunir(ctx, &format!("fundar:{casa}"), casa, &col.id, "fundar", ESPERA_GRUPO_MS);
-                    let cuantos = col.participantes.len() + 1;
+                    // Espera a todos los listos que queden dentro, y al menos a uno más.
+                    let listos = ctx.con_pizarra(|p| p.listos.iter().filter(|(h, (k, _, hasta))| k == casa && *hasta > t && **h != yo).count());
+                    let cuantos = (col.participantes.len() + listos).max(col.participantes.len() + 1);
                     ctx.memoria.plan = Some(Plan::EsperarFundar { cuantos, desde: t, inicio });
                 } else {
                     ctx.con_pizarra(|p| {
@@ -1433,7 +1510,9 @@ fn valor_del_sitio(sitio: &Punto, conocidos: &[(String, Punto)], sacados: &[Stri
 
 /// Entre los sitios para fundar que encuentra y a los que `poder` llega sin que lo pare el peor bandido del camino, el del camino con menos bandidos conocidos a su paso.
 async fn sitio_seguro<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, puerta: &Punto, poder: u32) -> Result<Option<Punto>, Fallo> {
-    let anillo = (d.anillo.0.max(d.exclusion_campamento), d.anillo.1 + balance::FUNDAR_MAS_ALLA);
+    // Fuera de la exclusión del campamento, que puede pasar del anillo de bandidos (hoy, 60 frente a 25 mil): si no, el anillo sale al revés y no hay sitio nunca.
+    let desde = d.anillo.0.max(d.exclusion_campamento);
+    let anillo = (desde, desde.max(d.anillo.1) + balance::FUNDAR_MAS_ALLA);
     let mut mejor: Option<(usize, Punto)> = None;
     for _ in 0..balance::SITIOS_A_COMPARAR {
         let Some(s) = sitio_para_fundar(ctx, d, puerta, anillo).await? else { continue };
@@ -1473,7 +1552,9 @@ fn punto_en_anillo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, centro: &Punto,
 /// el anillo está lleno de ellos, así que espera a los que están listos en el campamento (como la caza en grupo, TypeScript `salirAFundar`); después marcha a fundar.
 async fn salir_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, casa: &str, caravana: &str) -> Result<(), Fallo> {
     let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
-    let cuantos = ctx.con_pizarra(|p| p.listos.iter().filter(|(h, (k, _, hasta))| k == casa && *hasta > t && **h != yo).count()) + 1;
+    // Los de su Facción que viven en este campamento: sale con todos.
+    let residentes = campamento(ctx.puerto.observar(), casa).map(|k| k.residentes_ids).unwrap_or_default();
+    let cuantos = ctx.con_pizarra(|p| residentes.iter().filter(|h| p.miembros.contains(*h)).count()).max(1);
     // Como ejército (que admite compañía): una columna personal no lleva caravanas.
     if !salir_con(ctx, casa, true, Some("aceptar"), Some(caravana)).await? {
         return Ok(());
@@ -1492,7 +1573,7 @@ async fn marchar_a_fundar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     if std::env::var("BOTS_DEPURA").is_ok() {
         let col = columna(ctx.puerto.observar(), &yo);
         let bandidos = ctx.con_pizarra(|p| p.bandidos.values().filter(|(q, _, _)| distancia(q, puerta) <= d.anillo.1 + 20_000).map(|(_, x, _)| *x).collect::<Vec<_>>());
-        eprintln!("DEPURA fundar {} {:?} heroes {} escuadras {} bandidos {bandidos:?}", yo, ctx.faccion(), col.as_ref().map_or(0, |c| c.participantes.len()), col.as_ref().map_or(0, |c| c.escuadron_ids.len()));
+        eprintln!("DEPURA fundar {} {:?} poder {poder} heroes {} escuadras {} bandidos {bandidos:?}", yo, ctx.faccion(), col.as_ref().map_or(0, |c| c.participantes.len()), col.as_ref().map_or(0, |c| c.escuadron_ids.len()));
     }
     // Un sitio fundable, más allá del anillo de bandidos, al que se pueda llegar (sin camino, `ruta.imposible`).
     for _ in 0..8 {

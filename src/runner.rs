@@ -670,9 +670,12 @@ async fn jugar<C: Cerebro>(
             };
             let (espera, empieza) = (ctx.puerto.consumo.espera, Instant::now());
             let mut r = cerebro.pensar(&mut ctx).await;
-            // Con lo decidido, cierra el mapa hasta el siguiente turno, como un jugador que sale del mapa (2026-12-07).
-            if let Err(f) = puerto.pausar_vista().await {
-                r = r.and(Err(f));
+            // Dentro de un sitio (plaza, campamento, pueblo, avanzada) cierra el mapa hasta el siguiente turno, como el cliente TS, que dentro no mira el mapa; fuera lo deja
+            // abierto: la pausa sigue más terreno (±100 u del héroe) que su rectángulo y, al reanudar, lo de en medio salía y volvía a entrar entero (2026-12-07).
+            if dentro_de_un_sitio(puerto.observar(), &b.heroe_id) {
+                if let Err(f) = puerto.pausar_vista().await {
+                    r = r.and(Err(f));
+                }
             }
             // Su CPU: pensar sin lo que esperó a la red.
             let c = &mut puerto.consumo;
@@ -741,6 +744,14 @@ async fn jugar<C: Cerebro>(
     Ok(())
 }
 
+/// ¿Está su héroe dentro de una plaza, un campamento, un pueblo o una avanzada?
+fn dentro_de_un_sitio(a: &contrato::almacen::Almacen, yo: &str) -> bool {
+    use contrato::v1::ubicacion_heroe::Donde;
+    crate::cerebro::heroe(a, yo)
+        .and_then(|h| h.ubicacion.and_then(|u| u.donde))
+        .is_some_and(|d| matches!(d, Donde::AsentamientoId(_) | Donde::CampamentoId(_) | Donde::PuebloId(_) | Donde::AvanzadaId(_)))
+}
+
 /// La fase de un bot para el panel (`sin-plaza`, `en-casa`, `en-columna`), su Facción y su residencia, con lo que ve.
 fn info_de(puerto: &Puerto, yo: &str) -> (String, Option<String>, Option<String>) {
     let a = puerto.observar();
@@ -795,5 +806,30 @@ mod pruebas {
         assert_eq!(l(5).elegir(&c).as_deref(), Some("camp-7"), "lleno, el siguiente");
         assert_eq!(l(0).elegir(&c).as_deref(), Some("camp-7"), "sin tope, se reparten entre los de la lista");
         assert_eq!(l(2).elegir(&c).as_deref(), Some("camp-7"), "todos llenos, el que menos tiene");
+    }
+}
+
+#[cfg(test)]
+mod pausa_del_mapa {
+    use super::dentro_de_un_sitio;
+    use contrato::almacen::Almacen;
+    use contrato::v1::{self as pb, mensaje_de_servidor as ms, ubicacion_heroe::Donde, AmbitoTipo};
+
+    fn con(donde: Donde) -> Almacen {
+        let h = pb::Heroe { id: "heroe-1".into(), ubicacion: Some(pb::UbicacionHeroe { donde: Some(donde) }), ..Default::default() };
+        let mut a = Almacen::default();
+        let ambito = Some(pb::Ambito { tipo: AmbitoTipo::AmbitoHeroe as i32, id: "heroe-1".into() });
+        a.aplicar(&ms::Cuerpo::Foto(pb::Foto { ambito, version: 1, entidades: vec![pb::Entidad { cuerpo: Some(pb::entidad::Cuerpo::Heroe(h)) }], niebla: None }));
+        a
+    }
+
+    #[test]
+    fn dentro_de_un_sitio_pausa_y_en_el_mapa_no() {
+        for d in [Donde::AsentamientoId("as-1".into()), Donde::CampamentoId("camp-3".into()), Donde::PuebloId("pue-1".into()), Donde::AvanzadaId("av-1".into())] {
+            assert!(dentro_de_un_sitio(&con(d.clone()), "heroe-1"), "{d:?}");
+        }
+        for d in [Donde::EjercitoId("ej-1".into()), Donde::CaravanaId("car-1".into())] {
+            assert!(!dentro_de_un_sitio(&con(d.clone()), "heroe-1"), "{d:?}");
+        }
     }
 }

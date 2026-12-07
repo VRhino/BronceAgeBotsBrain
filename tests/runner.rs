@@ -14,7 +14,7 @@ use bronce_age_bots_brain::{llegadas::Perfil, runner::Registro, runner::Config, 
 
 mod comun;
 
-/// Cuántas veces un bot empezó a pensar con el mapa en pausa: el runner lo cierra al acabar cada turno (2026-12-07).
+/// Cuántas veces un bot empezó a pensar con el mapa en pausa: el runner lo cierra al acabar cada turno dentro de un sitio, y estos nacen en un campamento (2026-12-07).
 static EN_PAUSA: AtomicUsize = AtomicUsize::new(0);
 
 /// Un cerebro que solo apunta: cuántas veces piensa cada uno y en qué campamento reside. Y mira el mapa, como el de verdad.

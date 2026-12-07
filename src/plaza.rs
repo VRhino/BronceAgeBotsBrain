@@ -54,13 +54,16 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
     }
     if cargos.gobernador_id.as_deref() == Some(ctx.yo) {
         gobernador(ctx, d, &plaza, &cargos).await?;
+        if cargos.tesorero_id.is_none() {
+            elegir_politica_alimentaria(ctx, d, &plaza).await?;
+        }
     }
     if cargos.tesorero_id.as_deref() == Some(ctx.yo) {
         tesorero(ctx, d, &plaza).await?;
     }
     let es_rey = entidades(ctx.puerto.observar()).any(|c| matches!(c, Cuerpo::Faccion(f) if f.id == plaza.faccion_id && f.rey_id.as_deref() == Some(ctx.yo)));
-    if es_rey || cargos.gobernador_id.as_deref() == Some(ctx.yo) || cargos.sacerdote_id.as_deref() == Some(ctx.yo) {
-        aedas(ctx, &plaza, es_rey || cargos.gobernador_id.as_deref() == Some(ctx.yo)).await?;
+    if es_rey || cargos.gobernador_id.as_deref() == Some(ctx.yo) {
+        aedas(ctx, &plaza).await?;
     }
     reclutar(ctx, d, &plaza).await?;
     guarnecer(ctx, d, &plaza).await?;
@@ -1404,7 +1407,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     let yo = ctx.yo.to_string();
     apuntar_necesidades(ctx, d, plaza).await?;
     // El General sí sale: es el de más puntos de guerra y lleva las campañas.
-    let cargo = [("gobernador", &cargos.gobernador_id), ("tesorero", &cargos.tesorero_id), ("maestro de obras", &cargos.maestro_obras_id), ("sacerdote", &cargos.sacerdote_id)]
+    let cargo = [("gobernador", &cargos.gobernador_id), ("tesorero", &cargos.tesorero_id), ("maestro de obras", &cargos.maestro_obras_id)]
         .into_iter()
         .find(|(_, c)| c.as_deref() == Some(yo.as_str()));
     if let Some((cargo, _)) = cargo {
@@ -1732,7 +1735,7 @@ async fn fundar_desde_casa<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dat
     // reuniéndose en la puerta, no. Si el camino es seguro lo dice la fuerza real de la columna al salir ([`Salida::FundarEnGrupo`]).
     let ocupada = ctx.con_pizarra(|p| p.tablero.reunida_en(&plaza.id, t).is_some());
     let c = plaza.cargos.clone().unwrap_or_default();
-    let con_cargo = [c.gobernador_id, c.tesorero_id, c.maestro_obras_id, c.sacerdote_id];
+    let con_cargo = [c.gobernador_id, c.tesorero_id, c.maestro_obras_id];
     let cuantos = plaza.presentes_ids.iter().filter(|h| !con_cargo.iter().any(|x| x.as_ref() == Some(*h))).count();
     if ocupada || cuantos < 2 {
         return Ok(false);
@@ -2936,10 +2939,11 @@ fn plaza_de<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, id: &str) -> Option<Punto>
 
 // ───────────────────────────── Aedas ─────────────────────────────
 
-/// Los Aedas (Doc 6.7, TypeScript `gobierno.ts`): con un itinerante en la plaza, el Rey o el Gobernador (`compra`) le compran una tecnología revelada (una por turno; el
-/// servidor dice si la plaza puede pagarla); y cada residente de la plaza sin épica empieza la primera que su Facción puede cantar, sin repetir.
+/// Los Aedas (Doc 6.7, TypeScript `gobierno.ts`), que dirigen el Rey y el Gobernador (`dirigeAedas`; sin Sacerdote desde el contrato 0.45): con un itinerante en la
+/// plaza le compran una tecnología revelada (una por turno; el servidor dice si la plaza puede pagarla); y cada residente de la plaza sin épica empieza la primera que
+/// su Facción puede cantar, sin repetir.
 /// ponytail: sin el margen de TypeScript (guardar el doble de la tarifa de adopción): llega con la calibración de la tecnología.
-async fn aedas<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento, compra: bool) -> Result<(), Fallo> {
+async fn aedas<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let a = ctx.puerto.observar();
     let tec = entidades(a).find_map(|c| match c {
         Cuerpo::Tecnologias(t) if t.faccion_id == plaza.faccion_id => Some(t.clone()),
@@ -2953,7 +2957,7 @@ async fn aedas<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::Asentam
             _ => None,
         })
         .collect();
-    if compra && itinerante {
+    if itinerante {
         if let Some(t) = tec.reveladas.iter().find(|t| !tec.adoptadas.contains(t)) {
             let o = O::ComprarTecnologiaAeda(pb::OrdenComprarTecnologiaAeda { asentamiento_id: plaza.id.clone(), tecnologia_id: t.clone() });
             ctx.intentar(&format!("aeda:{t}"), o, 60 * 60_000).await?;
@@ -3002,6 +3006,7 @@ fn fraccion(e: &pb::Existencia, t: i64) -> f64 {
 async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     presion_fiscal(ctx, d, plaza).await?;
     pausar_lujo(ctx, plaza).await?;
+    elegir_politica_alimentaria(ctx, d, plaza).await?;
     let mercado = plaza.edificios.iter().any(|e| e.tipo == "mercado" && e.estado == EstadoEdificio::EdificioActivo as i32);
     // Contesta aunque no tenga mercado: sin él no tiene caravanas para su parte, y lo rechaza para que el otro no espere a que caduque.
     contestar_trueques(ctx, d, plaza, mercado).await?;
@@ -3095,6 +3100,78 @@ async fn pausar_lujo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::A
             ctx.intentar(&format!("pausar:{}:{r}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
         }
     }
+    Ok(())
+}
+
+/// Lo que mira quien elige la política alimentaria, en milésimas: lo que la plaza guarda de lo que come (sin lo pausado), cómo cambia eso por minuto con la política de
+/// ahora, lo que comieron en el último minuto la población y la guarnición, y lo que necesitaban (ya con la saciedad; la política no lo cambia).
+#[derive(Clone, Copy, Debug, Default)]
+struct Despensa {
+    reserva: i64,
+    neto: i64,
+    comido: i64,
+    necesidad_poblacion: i64,
+    necesidad_guarnicion: i64,
+}
+
+impl Despensa {
+    fn de(d: &Datos, plaza: &pb::Asentamiento, t: i64) -> Self {
+        let comibles = || d.bienes_de_consumo.iter().filter(|b| !plaza.consumo_pausado.contains(b)).filter_map(|b| plaza.almacen.get(b));
+        let suma = |c: &Option<pb::Cantidades>| c.as_ref().map_or(0, |x| x.por_id.values().sum::<i64>());
+        Despensa {
+            reserva: comibles().map(|e| cantidad(e, t)).sum(),
+            neto: comibles().map(|e| e.cantidad.as_ref().map_or(0, |x| x.por_minuto)).sum(),
+            comido: suma(&plaza.comida_poblacion) + suma(&plaza.comida_guarnicion),
+            necesidad_poblacion: plaza.necesidad_poblacion,
+            necesidad_guarnicion: plaza.necesidad_guarnicion,
+        }
+    }
+
+    /// Cómo cambiaría la comida por minuto comiendo con `racion`: lo que entra (lo de ahora sin lo comido) menos lo que se repartiría a la población y la guarnición entera.
+    fn neto_con(&self, racion: f64) -> i64 {
+        self.neto + self.comido - (racion * self.necesidad_poblacion as f64).round() as i64 - self.necesidad_guarnicion
+    }
+
+    /// ¿Le dura la comida al menos `horas` comiendo con `racion`? Si no le baja, siempre.
+    fn dura(&self, racion: f64, horas: i64) -> bool {
+        let neto = self.neto_con(racion);
+        neto >= 0 || self.reserva >= -neto * 60 * horas
+    }
+
+    /// ¿Guarda lo que se comería en `horas` con `racion` (la población con ella y la guarnición entera)?
+    fn guarda(&self, racion: f64, horas: i64) -> bool {
+        self.reserva >= ((racion * self.necesidad_poblacion as f64).round() as i64 + self.necesidad_guarnicion) * 60 * horas
+    }
+}
+
+/// La política alimentaria que quiere la plaza ([`b::HORAS_DE_COMIDA_POLITICA`]), de `raciones` (de la más generosa a la más estricta), o `None` si se queda con la
+/// `actual`: la más generosa con la que le dura la comida (el doble de horas para aflojar la que tiene); la primera (Bonanza) solo si con ella no le baja la comida y
+/// guarda la meta de un día ([`b::META_HORAS_DE_COMIDA`]); si ninguna, la más estricta. Sin población (o antes de su primer minuto) no cambia nada.
+fn politica_alimentaria<'a>(raciones: &'a [(String, f64)], actual: &str, x: &Despensa) -> Option<&'a str> {
+    if x.necesidad_poblacion <= 0 || raciones.is_empty() {
+        return None;
+    }
+    let de_ahora = raciones.iter().find(|(p, _)| p == actual).map_or(1.0, |(_, r)| *r);
+    let horas = |r: f64| if r > de_ahora { 2 * b::HORAS_DE_COMIDA_POLITICA } else { b::HORAS_DE_COMIDA_POLITICA };
+    let quiere = raciones
+        .iter()
+        .enumerate()
+        .find(|(i, (_, r))| if *i == 0 { x.neto_con(*r) >= 0 && x.guarda(*r, b::META_HORAS_DE_COMIDA) } else { x.dura(*r, horas(*r)) })
+        .map_or(raciones.last(), |(_, p)| Some(p))
+        .map(|(p, _)| p.as_str())?;
+    (quiere != actual).then_some(quiere)
+}
+
+/// El Tesorero (o el Gobernador, si no lo hay) elige la política alimentaria de la plaza (`elegir_politica_alimentaria`, contrato 0.45): racionar antes de que se acabe
+/// la comida y Bonanza cuando le sobra ([`politica_alimentaria`]). Tras un cambio espera a que pase el enfriamiento.
+async fn elegir_politica_alimentaria<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
+    let t = ctx.ahora_ms;
+    if plaza.politica_alimentaria_libre_desde_ms.is_some_and(|libre| libre > t) {
+        return Ok(());
+    }
+    let Some(quiere) = politica_alimentaria(&d.raciones, &plaza.politica_alimentaria, &Despensa::de(d, plaza, t)) else { return Ok(()) };
+    let o = O::ElegirPoliticaAlimentaria(pb::OrdenElegirPoliticaAlimentaria { asentamiento_id: plaza.id.clone(), politica: quiere.to_string() });
+    ctx.intentar(&format!("politica_alimentaria:{}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
     Ok(())
 }
 
@@ -3425,6 +3502,64 @@ mod zona {
         a.zona = vec![p(-10_000, -10_000), p(5_000, -10_000), p(5_000, 10_000), p(-10_000, 10_000)];
         assert!(en_zona(&a, &p(4_000, 0)), "dentro del polígono");
         assert!(!en_zona(&a, &p(9_000, 0)), "fuera del polígono, aunque dentro del radio");
+    }
+}
+
+#[cfg(test)]
+mod politica_de_comida {
+    use super::*;
+
+    fn raciones() -> Vec<(String, f64)> {
+        [("bonanza", 1.1), ("normal", 1.0), ("austeridad", 0.85), ("racionamiento", 0.65)].map(|(p, r)| (p.to_string(), r)).to_vec()
+    }
+
+    /// Una plaza que necesita 1 de comida por minuto (sin guarnición) y produce `entra`, comiendo ahora con `racion`.
+    fn despensa(entra: i64, racion: f64, reserva: i64) -> Despensa {
+        let comido = (1000.0 * racion) as i64;
+        Despensa { reserva, neto: entra - comido, comido, necesidad_poblacion: 1000, necesidad_guarnicion: 0 }
+    }
+
+    #[test]
+    fn bonanza_solo_si_no_baja_la_comida_y_guarda_un_dia() {
+        let r = raciones();
+        assert_eq!(politica_alimentaria(&r, "normal", &despensa(1200, 1.0, 1100 * 60 * 24)), Some("bonanza"));
+        assert_eq!(politica_alimentaria(&r, "normal", &despensa(1200, 1.0, 1000)), None, "sin un día guardado, Normal");
+        assert_eq!(politica_alimentaria(&r, "normal", &despensa(1050, 1.0, 1100 * 60 * 24)), None, "con Bonanza le bajaría");
+        assert_eq!(politica_alimentaria(&r, "bonanza", &despensa(1050, 1.1, 1100 * 60 * 24)), Some("normal"));
+    }
+
+    #[test]
+    fn raciona_antes_de_que_se_acabe() {
+        let r = raciones();
+        // Produce 0,7 por minuto: con Normal le bajan 0,3; con 12 h guardadas sigue en Normal.
+        assert_eq!(politica_alimentaria(&r, "normal", &despensa(700, 1.0, 300 * 60 * 12)), None);
+        // Con 100 de reserva no le llega ni con Austeridad (11 h); con Racionamiento no le baja.
+        assert_eq!(politica_alimentaria(&r, "normal", &despensa(700, 1.0, 100_000)), Some("racionamiento"));
+        // Sin nada que comer, la más estricta.
+        assert_eq!(politica_alimentaria(&r, "normal", &despensa(0, 0.0, 0)), Some("racionamiento"));
+    }
+
+    #[test]
+    fn para_aflojar_pide_el_doble_de_horas() {
+        let r = raciones();
+        // Racionando, con lo que a Normal le duraría 12 h: no vuelve a Normal (pide 24 h), pero sí a Austeridad (le baja 0,15 y guarda 24 h de eso).
+        assert_eq!(politica_alimentaria(&r, "racionamiento", &despensa(700, 0.65, 300 * 60 * 12)), Some("austeridad"));
+        assert_eq!(politica_alimentaria(&r, "racionamiento", &despensa(700, 0.65, 300 * 60 * 24)), Some("normal"));
+    }
+
+    #[test]
+    fn sin_poblacion_o_sin_politicas_no_cambia() {
+        let sin_gente = Despensa { necesidad_poblacion: 0, ..despensa(0, 0.0, 0) };
+        assert_eq!(politica_alimentaria(&raciones(), "normal", &sin_gente), None);
+        assert_eq!(politica_alimentaria(&[], "normal", &despensa(0, 0.0, 0)), None, "un motor anterior al contrato 0.45");
+    }
+
+    #[test]
+    fn la_guarnicion_come_entera_con_cualquier_politica() {
+        // Produce 1,2; la población necesita 1 y la guarnición 0,3: ni con Normal le llega (−0,1), con Austeridad sí.
+        let x = Despensa { reserva: 1000, neto: 1200 - 1300, comido: 1300, necesidad_poblacion: 1000, necesidad_guarnicion: 300 };
+        assert_eq!(x.neto_con(1.0), -100);
+        assert_eq!(politica_alimentaria(&raciones(), "normal", &x), Some("austeridad"));
     }
 }
 

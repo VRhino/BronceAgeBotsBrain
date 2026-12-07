@@ -207,6 +207,9 @@ pub fn clase_de_bien(bien: &str) -> &'static str {
 pub const META_BRONCE: &[(&str, i64)] = &[("lingoteBronce", 100), ("lingoteCobre", 160), ("lingoteEstano", 40), ("cobre", 320), ("estano", 200)];
 /// Las horas de lo que come la plaza que guarda como meta de cada comida (más que la reserva de supervivencia).
 pub const META_HORAS_DE_COMIDA: i64 = 24;
+/// La política alimentaria (Economia_Construccion §9.2): la plaza come con la ración más generosa con la que lo que guarda de comida le dura al menos estas horas al ritmo
+/// de ahora (el doble para aflojar una más estricta: el cambio se paga con 24 h sin poder volver). Bonanza, solo si no le baja la comida y guarda [`META_HORAS_DE_COMIDA`].
+pub const HORAS_DE_COMIDA_POLITICA: i64 = 12;
 /// Un trueque se acepta si lo que recibe vale al menos esta parte de lo que entrega (a precio base).
 pub const TRUEQUE_VALOR_MINIMO: f64 = 0.9;
 /// La comida de lujo deja de comerse (para venderla) cuando a la plaza le falta oro (por debajo de esta parte de su capacidad) y le sobra de ella (por encima de la otra).

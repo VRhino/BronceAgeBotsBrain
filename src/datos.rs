@@ -174,6 +174,11 @@ pub struct Datos {
     pub coste_liderazgo: HashMap<u32, u32>,
     /// Las clases del héroe (`CLASES_HEROE` de Objetos_Del_Heroe), en el orden de los datos: `crear_heroe` pide una.
     pub clases: Vec<String>,
+    /// Las políticas alimentarias con su ración (`POLITICAS_ALIMENTARIAS.politicas.*.racion`: la parte de la necesidad que se reparte), de la más generosa a la más
+    /// estricta. Vacía con un motor sin ellas (antes del contrato 0.45).
+    pub raciones: Vec<(String, f64)>,
+    /// Los bienes que come la población (`BIENES_DE_CONSUMO.bienes`, el trigo incluido).
+    pub bienes_de_consumo: Vec<String>,
 }
 
 /// Los precios de los manufacturados a partir de los de `base` y de las `recetas` (`produce`, lo que consume por unidad): la más barata, resuelta en cadena (un lingote de
@@ -330,6 +335,10 @@ impl Datos {
             .collect();
         let anillo = &d["Generacion_Del_Mundo"]["CAMPAMENTOS_BANDIDOS"]["anillo"];
         let territorio = &v["reglas"]["territorio"];
+        let mut raciones: Vec<(String, f64)> =
+            eco["POLITICAS_ALIMENTARIAS"]["politicas"].as_object().into_iter().flatten().filter_map(|(p, x)| Some((p.clone(), x["racion"].as_f64()?))).collect();
+        raciones.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let bienes_de_consumo = eco["BIENES_DE_CONSUMO"]["bienes"].as_object().into_iter().flatten().map(|(b, _)| b.clone()).collect();
         Ok(Self {
             costo_refundacion,
             costo_caravana_fundacion,
@@ -378,6 +387,8 @@ impl Datos {
             liderazgo: ht["LIDERAZGO"]["base"].as_u64().unwrap_or(100) as u32,
             coste_liderazgo: ht["LIDERAZGO"]["costePorEscalon"].as_object().into_iter().flatten().filter_map(|(e, c)| Some((e.parse().ok()?, c.as_u64()? as u32))).collect(),
             clases: d["Objetos_Del_Heroe"]["CLASES_HEROE"]["clases"].as_array().into_iter().flatten().filter_map(|c| Some(c["id"].as_str()?.to_string())).collect(),
+            raciones,
+            bienes_de_consumo,
         })
     }
 

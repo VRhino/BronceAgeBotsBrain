@@ -34,6 +34,15 @@ async fn un_bot_juega_por_el_contrato_y_reanuda_tras_un_corte() {
     bot.mirar(pb::Rectangulo { min: Some(min), max: Some(max) }).await.expect("mirar");
     let antes = bot.observar().contenido();
     assert!(antes.keys().any(|k| k.starts_with("VISTA:")), "{:?}", antes.keys());
+    // Con la vista abierta, otro rectángulo llega por diferencias y el mismo no se vuelve a pedir; ninguno espera a una foto (2026-12-07).
+    let t = std::time::Instant::now();
+    let (min2, max2) = (pb::Punto { x: min.x - 1_000, ..min }, pb::Punto { x: max.x - 1_000, ..max });
+    bot.mirar(pb::Rectangulo { min: Some(min2), max: Some(max2) }).await.expect("mirar otro");
+    bot.mirar(pb::Rectangulo { min: Some(min), max: Some(max) }).await.expect("mirar el primero");
+    bot.mirar(pb::Rectangulo { min: Some(min), max: Some(max) }).await.expect("mirar el mismo");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "sin esperas de 30 s: {:?}", t.elapsed());
+    assert_eq!(bot.conexiones, 1, "sin reconectar");
+    assert_eq!(bot.observar().contenido(), antes, "de vuelta al primero, lo mismo que su foto");
 
     // Corte de red: la siguiente orden reconecta con lo que conserva y el servidor no manda ninguna foto.
     bot.cortar();

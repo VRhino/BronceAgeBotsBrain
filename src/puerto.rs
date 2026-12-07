@@ -12,7 +12,7 @@ use std::{
 
 use contrato::almacen::{clave_de_ambito, Almacen};
 use contrato::v1::{
-    mensaje_de_cliente as mc, mensaje_de_servidor as ms, orden, AmbitoTipo, Aviso, Bienvenida, CambiarVista, DecisionReanudacion, MensajeDeCliente, MensajeDeServidor, Orden,
+    mensaje_de_cliente as mc, mensaje_de_servidor as ms, orden, AmbitoTipo, Aviso, Bienvenida, CambiarVista, DecisionReanudacion, Delta, Foto, MensajeDeCliente, MensajeDeServidor, Orden,
     Rectangulo, Reloj, Resultado, ResultadoOrden, TipoCliente,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -252,8 +252,12 @@ impl Puerto {
         }
     }
 
-    /// Mira una zona del mapa (en milésimas de unidad) y aplica la `Foto` de su `VISTA`. Se recuerda: al reconectar se vuelve a abrir.
+    /// Mira una zona del mapa (en milésimas de unidad) y aplica su `VISTA`: la `Foto` si aún no estaba abierta y, si lo estaba, la `Delta` con lo que entra y sale. El mismo rectángulo
+    /// con la vista abierta no se vuelve a pedir: el servidor la tiene al día (como el cliente TS, que no repite `CambiarVista`; 2026-12-07). Se recuerda: al reconectar se vuelve a abrir.
     pub async fn mirar(&mut self, r: Rectangulo) -> Result<(), Fallo> {
+        if self.vista.as_ref() == Some(&r) && self.almacen.ambitos.keys().any(|k| k.starts_with("VISTA:")) {
+            return Ok(());
+        }
         self.vista = Some(r);
         match self.abrir_vista().await {
             Err(Fallo::Red(_)) => self.reconectar().await,
@@ -319,7 +323,7 @@ impl Puerto {
         let esperar = async {
             loop {
                 match self.recibir().await? {
-                    ms::Cuerpo::Foto(f) if f.ambito.as_ref().is_some_and(|a| a.tipo == AmbitoTipo::AmbitoVista as i32) => return Ok(()),
+                    ms::Cuerpo::Foto(Foto { ambito, .. }) | ms::Cuerpo::Delta(Delta { ambito, .. }) if ambito.as_ref().is_some_and(|a| a.tipo == AmbitoTipo::AmbitoVista as i32) => return Ok(()),
                     ms::Cuerpo::Aviso(a) if a.codigo.starts_with("vista.") => return Err(Fallo::Vista(a.codigo)),
                     _ => {}
                 }

@@ -101,6 +101,10 @@ pub struct Puerto {
     prefijo: String,
     peticiones: u64,
     vista: Option<Rectangulo>,
+    /// La `VISTA` en pausa (el mapa cerrado entre turnos, 2026-12-07): el servidor deja de seguir el rectángulo hasta el siguiente [`Puerto::mirar`].
+    pub vista_en_pausa: bool,
+    /// La `peticion` del último `CambiarVista`, creciente.
+    peticion_vista: u32,
     /// Cuántas veces ha conectado (la primera incluida).
     pub conexiones: u32,
     tipo: TipoCliente,
@@ -131,6 +135,8 @@ impl Puerto {
             avisos: Vec::new(),
             peticiones: 0,
             vista: None,
+            vista_en_pausa: false,
+            peticion_vista: 0,
             conexiones: 0,
             tipo,
             consumo: crate::consumo::DeBot { desde: ms_epoca as i64, ..Default::default() },
@@ -253,12 +259,14 @@ impl Puerto {
     }
 
     /// Mira una zona del mapa (en milésimas de unidad) y aplica su `VISTA`: la `Foto` si aún no estaba abierta y, si lo estaba, la `Delta` con lo que entra y sale. El mismo rectángulo
-    /// con la vista abierta no se vuelve a pedir: el servidor la tiene al día (como el cliente TS, que no repite `CambiarVista`; 2026-12-07). Se recuerda: al reconectar se vuelve a abrir.
+    /// con la vista abierta y sin pausa no se vuelve a pedir: el servidor la tiene al día (como el cliente TS, que no repite `CambiarVista`; 2026-12-07). En pausa, el rectángulo la reanuda
+    /// y se espera la `Delta` que la pone al día. Se recuerda: al reconectar se vuelve a abrir.
     pub async fn mirar(&mut self, r: Rectangulo) -> Result<(), Fallo> {
-        if self.vista.as_ref() == Some(&r) && self.almacen.ambitos.keys().any(|k| k.starts_with("VISTA:")) {
+        if !self.vista_en_pausa && self.vista.as_ref() == Some(&r) && self.vista_abierta() {
             return Ok(());
         }
         self.vista = Some(r);
+        self.vista_en_pausa = false;
         match self.abrir_vista().await {
             Err(Fallo::Red(_)) => self.reconectar().await,
             Err(f) => {
@@ -317,13 +325,31 @@ impl Puerto {
         timeout(SIN_RESPUESTA, esperar).await.unwrap_or_else(|_| Err(Fallo::Red("sin respuesta a la orden".into())))
     }
 
+    /// Cierra el mapa hasta el siguiente [`Puerto::mirar`]: el servidor deja de mandar lo que pasa en él, salvo donde está el héroe, y lo que ya se tiene se conserva. Sin vista abierta, nada.
+    pub async fn pausar_vista(&mut self) -> Result<(), Fallo> {
+        if self.vista_en_pausa || !self.vista_abierta() {
+            return Ok(());
+        }
+        self.enviar(mc::Cuerpo::Vista(CambiarVista { pausa: true, ..Default::default() })).await?;
+        self.vista_en_pausa = true;
+        Ok(())
+    }
+
+    fn vista_abierta(&self) -> bool {
+        self.almacen.ambitos.keys().any(|k| k.starts_with("VISTA:"))
+    }
+
+    /// Pide el rectángulo y espera su respuesta: la `Foto` si la `VISTA` no estaba abierta o la `Delta` que contesta a esta `peticion`.
     async fn abrir_vista(&mut self) -> Result<(), Fallo> {
-        let r = self.vista.clone();
-        self.enviar(mc::Cuerpo::Vista(CambiarVista { rectangulo: r })).await?;
+        self.peticion_vista += 1;
+        let (r, peticion) = (self.vista.clone(), self.peticion_vista);
+        self.enviar(mc::Cuerpo::Vista(CambiarVista { rectangulo: r, peticion, ..Default::default() })).await?;
+        let es_vista = |a: &Option<contrato::v1::Ambito>| a.as_ref().is_some_and(|a| a.tipo == AmbitoTipo::AmbitoVista as i32);
         let esperar = async {
             loop {
                 match self.recibir().await? {
-                    ms::Cuerpo::Foto(Foto { ambito, .. }) | ms::Cuerpo::Delta(Delta { ambito, .. }) if ambito.as_ref().is_some_and(|a| a.tipo == AmbitoTipo::AmbitoVista as i32) => return Ok(()),
+                    ms::Cuerpo::Foto(Foto { ambito, .. }) if es_vista(&ambito) => return Ok(()),
+                    ms::Cuerpo::Delta(Delta { ambito, peticion_vista, .. }) if es_vista(&ambito) && peticion_vista >= peticion => return Ok(()),
                     ms::Cuerpo::Aviso(a) if a.codigo.starts_with("vista.") => return Err(Fallo::Vista(a.codigo)),
                     _ => {}
                 }
@@ -378,7 +404,8 @@ impl Puerto {
         for _ in 0..pendientes {
             timeout(SIN_RESPUESTA, self.recibir()).await.unwrap_or_else(|_| Err(Fallo::Red("sin la reanudación".into())))?;
         }
-        if self.vista.is_some() {
+        // En pausa no se abre: la abrirá el siguiente `mirar`, y la sesión nueva no la tiene en pausa.
+        if self.vista.is_some() && !self.vista_en_pausa {
             self.abrir_vista().await?;
         }
         Ok(())

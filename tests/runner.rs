@@ -14,7 +14,10 @@ use bronce_age_bots_brain::{llegadas::Perfil, runner::Registro, runner::Config, 
 
 mod comun;
 
-/// Un cerebro que solo apunta: cuántas veces piensa cada uno y en qué campamento reside.
+/// Cuántas veces un bot empezó a pensar con el mapa en pausa: el runner lo cierra al acabar cada turno (2026-12-07).
+static EN_PAUSA: AtomicUsize = AtomicUsize::new(0);
+
+/// Un cerebro que solo apunta: cuántas veces piensa cada uno y en qué campamento reside. Y mira el mapa, como el de verdad.
 #[derive(Clone, Default)]
 struct Apunta(Arc<AtomicUsize>);
 
@@ -25,6 +28,12 @@ impl Cerebro for Apunta {
         *ctx.memoria += 1;
         let yo = ctx.yo.to_string();
         ctx.con_pizarra(|p| p.insert(yo));
+        if ctx.puerto.vista_en_pausa {
+            EN_PAUSA.fetch_add(1, Ordering::Relaxed);
+        }
+        let (min, max) = (contrato::v1::Punto { x: 0, y: 0 }, contrato::v1::Punto { x: 90_000, y: 90_000 });
+        ctx.puerto.mirar(contrato::v1::Rectangulo { min: Some(min), max: Some(max) }).await?;
+        assert!(!ctx.puerto.vista_en_pausa, "mirar la reanuda");
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -78,6 +87,7 @@ async fn llegan_piensan_y_vuelven_con_los_mismos_heroes() {
     assert_ne!(r.bots[5].perfil, Perfil::Amigos { lider: lider.clone() });
     let heroes: HashSet<_> = r.bots.iter().map(|b| b.heroe_id.clone()).collect();
     assert_eq!(heroes.len(), 6);
+    assert!(EN_PAUSA.load(Ordering::Relaxed) >= 12, "tras pensar el mapa queda en pausa: {}", EN_PAUSA.load(Ordering::Relaxed));
 
     // Otra vez con el mismo registro: los mismos héroes vuelven a pensar y nadie más llega.
     let antes = pensado.load(Ordering::Relaxed);

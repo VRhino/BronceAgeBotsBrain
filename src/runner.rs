@@ -669,7 +669,11 @@ async fn jugar<C: Cerebro>(
                 avisos: &control.avisos,
             };
             let (espera, empieza) = (ctx.puerto.consumo.espera, Instant::now());
-            let r = cerebro.pensar(&mut ctx).await;
+            let mut r = cerebro.pensar(&mut ctx).await;
+            // Con lo decidido, cierra el mapa hasta el siguiente turno, como un jugador que sale del mapa (2026-12-07).
+            if let Err(f) = puerto.pausar_vista().await {
+                r = r.and(Err(f));
+            }
             // Su CPU: pensar sin lo que esperó a la red.
             let c = &mut puerto.consumo;
             c.cpu_ms += empieza.elapsed().saturating_sub(c.espera - espera).as_secs_f64() * 1000.0;

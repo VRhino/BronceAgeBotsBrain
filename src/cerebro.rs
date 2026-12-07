@@ -464,11 +464,12 @@ pub async fn pensar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>) -> Result<(), 
         p.llamadas.retain(|_, x| x.3 > t);
         p.miembros.insert(yo);
     });
+    // Abre el mapa antes de decidir nada (entre turnos está en pausa, 2026-12-07): todo lo de abajo piensa con él al día.
+    mirar(ctx, &d, &h).await?;
     politica::apuntar(ctx);
     politica::repasar(ctx);
     misiones(ctx, &h).await?;
     rey(ctx).await?;
-    mirar(ctx, &d, &h).await?;
     if let Some(casa) = h.residencia_id.clone().filter(|r| r.starts_with("as-")) {
         return plaza::con_plaza(ctx, &d, h, &casa).await;
     }

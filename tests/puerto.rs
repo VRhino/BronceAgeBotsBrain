@@ -43,6 +43,15 @@ async fn un_bot_juega_por_el_contrato_y_reanuda_tras_un_corte() {
     assert!(t.elapsed() < std::time::Duration::from_secs(5), "sin esperas de 30 s: {:?}", t.elapsed());
     assert_eq!(bot.conexiones, 1, "sin reconectar");
     assert_eq!(bot.observar().contenido(), antes, "de vuelta al primero, lo mismo que su foto");
+    // Con el mapa en pausa, el mismo rectángulo sí se pide: lo reanuda con la `Delta` que contesta a su `peticion` (2026-12-07).
+    bot.pausar_vista().await.expect("pausar");
+    assert!(bot.vista_en_pausa);
+    bot.mirar(pb::Rectangulo { min: Some(min), max: Some(max) }).await.expect("reanudar");
+    assert!(!bot.vista_en_pausa);
+    assert_eq!(bot.conexiones, 1, "sin reconectar");
+    assert_eq!(bot.observar().contenido(), antes, "reanudada, lo mismo que su foto");
+    // Y en pausa al cortarse, la reconexión no la abre; el siguiente `mirar` sí.
+    bot.pausar_vista().await.expect("pausar otra vez");
 
     // Corte de red: la siguiente orden reconecta con lo que conserva y el servidor no manda ninguna foto.
     bot.cortar();
@@ -51,6 +60,8 @@ async fn un_bot_juega_por_el_contrato_y_reanuda_tras_un_corte() {
     assert_eq!(bot.conexiones, 2);
     assert_eq!(bot.bienvenida.heroe_id.as_deref(), Some(heroe.as_str()));
     assert!(bot.bienvenida.ambitos.iter().all(|a| a.decision != DecisionReanudacion::ReanudaConFoto as i32), "{:?}", bot.bienvenida.ambitos);
+    assert!(!bot.observar().ambitos.keys().any(|k| k.starts_with("VISTA:")), "en pausa, la reconexión no abre la VISTA");
+    bot.mirar(pb::Rectangulo { min: Some(min), max: Some(max) }).await.expect("mirar tras el corte");
     assert!(bot.observar().ambitos.keys().any(|k| k.starts_with("VISTA:")), "la VISTA se vuelve a abrir");
 
     // Lo acumulado es lo que daría una conexión nueva, sin nada guardado.

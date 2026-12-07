@@ -496,11 +496,16 @@ fn faccion(a: &Almacen, id: &str) -> Option<pb::Faccion> {
     })
 }
 
+/// El campamento: el de su ámbito `CAMPAMENTO` si lo tiene (dentro, o a la puerta con la columna parada), que es el único con su interior (fondos, residentes); si no, el
+/// que se ve en el mapa, con solo lo que se pinta (2026-12-07, motor tanda 5).
 fn campamento(a: &Almacen, id: &str) -> Option<pb::CampamentoMercenarios> {
-    entidades(a).find_map(|c| match c {
-        Cuerpo::CampamentoMercenarios(k) if k.id == id => Some(k.clone()),
-        _ => None,
-    })
+    let de = |x: &contrato::almacen::Ambito| {
+        x.entidades.values().find_map(|c| match c {
+            Cuerpo::CampamentoMercenarios(k) if k.id == id => Some(k.clone()),
+            _ => None,
+        })
+    };
+    a.ambitos.get(&format!("CAMPAMENTO:{id}")).and_then(de).or_else(|| a.ambitos.values().find_map(de))
 }
 
 /// Su columna, si va en una.
@@ -1701,5 +1706,24 @@ mod fundar_junto_a_lo_que_hace_falta {
         assert_eq!(valor_del_sitio(&p(0), &conocidos, &[]), 9.0, "estaño 5 y cobre 4 (una vez); la piedra queda fuera de la zona");
         assert_eq!(valor_del_sitio(&p(0), &conocidos, &["cobre".into()]), 7.0, "con una mina de cobre ya, el cobre vale la mitad");
         assert_eq!(valor_del_sitio(&p(100_000), &conocidos, &[]), 0.0, "nada que conozca cerca");
+    }
+}
+
+#[cfg(test)]
+mod campamento_desde_dentro {
+    use super::*;
+    use contrato::v1::{mensaje_de_servidor as ms, AmbitoTipo};
+
+    fn foto(tipo: AmbitoTipo, id: &str, k: pb::CampamentoMercenarios) -> ms::Cuerpo {
+        ms::Cuerpo::Foto(pb::Foto { ambito: Some(pb::Ambito { tipo: tipo as i32, id: id.into() }), version: 1, entidades: vec![pb::Entidad { cuerpo: Some(Cuerpo::CampamentoMercenarios(k)) }], niebla: None })
+    }
+
+    #[test]
+    fn el_interior_sale_del_ambito_campamento_y_desde_fuera_solo_lo_del_mapa() {
+        let mut a = Almacen::default();
+        a.aplicar(&foto(AmbitoTipo::AmbitoVista, "f-1", pb::CampamentoMercenarios { id: "camp-3".into(), ..Default::default() }));
+        assert!(campamento(&a, "camp-3").is_some_and(|k| k.residentes_ids.is_empty()), "desde fuera, el del mapa");
+        a.aplicar(&foto(AmbitoTipo::AmbitoCampamento, "camp-3", pb::CampamentoMercenarios { id: "camp-3".into(), residentes_ids: vec!["heroe-1".into()], ..Default::default() }));
+        assert_eq!(campamento(&a, "camp-3").unwrap().residentes_ids, ["heroe-1"], "dentro, el de CAMPAMENTO");
     }
 }

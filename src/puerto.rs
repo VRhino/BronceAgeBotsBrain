@@ -110,6 +110,8 @@ pub struct Puerto {
     tipo: TipoCliente,
     /// Lo que gasta, para el panel.
     pub consumo: crate::consumo::DeBot,
+    /// El contexto zstd y el búfer con los que se descomprime cada mensaje, reutilizados: crear uno y reservar 64 MiB por mensaje ahogaba el montón con 2.000 bots.
+    descompresor: Option<(zstd::bulk::Decompressor<'static>, Vec<u8>)>,
 }
 
 impl Puerto {
@@ -140,6 +142,7 @@ impl Puerto {
             conexiones: 0,
             tipo,
             consumo: crate::consumo::DeBot { desde: ms_epoca as i64, ..Default::default() },
+            descompresor: None,
         };
         p.reconectar().await?;
         Ok(p)
@@ -450,7 +453,7 @@ impl Puerto {
         let t = Instant::now();
         self.consumo.recibido(b.len());
         let decodificado = if b.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-            zstd::bulk::decompress(&b, 64 << 20).map_err(|e| e.to_string()).and_then(|v| MensajeDeServidor::decode(v.as_slice()).map_err(|e| e.to_string()))
+            descomprimir(&mut self.descompresor, &b).and_then(|v| MensajeDeServidor::decode(v).map_err(|e| e.to_string()))
         } else {
             MensajeDeServidor::decode(&b[..]).map_err(|e| e.to_string())
         };
@@ -472,6 +475,8 @@ impl Puerto {
     }
 
     fn caido(&mut self, por: String) -> Fallo {
+        // Lo que se reservó para un mensaje grande (una foto) no se queda retenido tras un corte.
+        self.descompresor = None;
         self.ws = None;
         Fallo::Red(por)
     }
@@ -489,4 +494,21 @@ impl Puerto {
         }
         Ok(())
     }
+}
+
+/// Descomprime una trama zstd con el contexto y el búfer de `d` (los crea la primera vez). El tamaño sale de la cabecera de la trama; sin él, el tope de siempre (64 MiB).
+fn descomprimir<'a>(d: &'a mut Option<(zstd::bulk::Decompressor<'static>, Vec<u8>)>, b: &[u8]) -> Result<&'a [u8], String> {
+    if d.is_none() {
+        *d = Some((zstd::bulk::Decompressor::new().map_err(|e| e.to_string())?, Vec::new()));
+    }
+    let (dctx, buf) = d.as_mut().unwrap();
+    let n = zstd::zstd_safe::get_frame_content_size(b).ok().flatten().unwrap_or(64 << 20).min(64 << 20) as usize;
+    // Tras una foto grande no se queda con su búfer: con miles de bots, eso es memoria.
+    if buf.capacity() > (1 << 20).max(4 * n) {
+        *buf = Vec::new();
+    }
+    buf.clear();
+    buf.reserve(n);
+    dctx.decompress_to_buffer(b, buf).map_err(|e| e.to_string())?;
+    Ok(buf.as_slice())
 }

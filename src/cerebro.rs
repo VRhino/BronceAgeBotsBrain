@@ -1140,12 +1140,12 @@ async fn en_el_campamento<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
             return Ok(());
         }
     }
-    // Un compañero acaba de salir y le espera en la puerta: se le une.
-    let salida = ctx.con_pizarra(|p| p.tablero.a_unirse(casa, &yo, t).map(|(e, _)| e));
+    // Un compañero acaba de salir y le espera en la puerta: se le une, si de verdad puede (si no, sigue con lo suyo).
+    let salida = a_unirse_ya(ctx, d, casa, &puerta);
     if let Some(ejercito_id) = salida {
         if poder > 0 && salir(ctx, casa, true).await? {
-            let r = ctx.puerto.actuar(O::UnirseEnCampo(pb::OrdenUnirseEnCampo { ejercito_id: ejercito_id.clone(), heroe_id: yo.clone() })).await?;
-            ctx.memoria.plan = (r.resultado == Resultado::OrdenAceptada as i32).then_some(Plan::Unirse { salio: false });
+            let o = O::UnirseEnCampo(pb::OrdenUnirseEnCampo { ejercito_id: ejercito_id.clone(), heroe_id: yo.clone() });
+            ctx.memoria.plan = aceptada(&ctx.intentar(&format!("unirse:{ejercito_id}"), o, ESPERA_TRAS_RECHAZO_MS).await?).then_some(Plan::Unirse { salio: false });
             if ctx.memoria.plan.is_some() {
                 evento(ctx, "se_une", format!("se une a {ejercito_id} en {casa}"), json!({"columna": ejercito_id, "puerta": casa}));
             }
@@ -1301,7 +1301,7 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
             }
         }
         // Su grupo se reúne en la puerta (fundar o cazar): deja la vuelta y vuelve.
-        Some(Plan::Explorar { .. }) if ctx.con_pizarra(|p| p.tablero.a_unirse(casa, &yo, ctx.ahora_ms).is_some()) => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
+        Some(Plan::Explorar { .. }) if a_unirse_ya(ctx, d, casa, &puerta).is_some() => volver(ctx, d, casa, &col, &puerta, &aqui, parada).await?,
         Some(Plan::Explorar { inicio, paso }) if !parada => ctx.memoria.plan = Some(Plan::Explorar { inicio, paso }),
         Some(Plan::Explorar { inicio, paso }) if paso >= inicio + VUELTA => {
             // Vuelta acabada: el anillo queda explorado para la pizarra, y a casa.
@@ -1392,6 +1392,22 @@ async fn en_campo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, h: &p
 fn reservar<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, bandidos: &str) {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     ctx.con_pizarra(|p| p.tablero.tomar(&format!("cazar:{bandidos}"), &yo, t, t + balance::CAZA_RESERVADA_MS));
+}
+
+/// La columna de la reunión en la puerta de `casa` a la que se uniría un jugador: no la suya, y [`se_puede_unir`] sin un rechazo reciente del motor.
+fn a_unirse_ya<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, casa: &str, puerta: &Punto) -> Option<String> {
+    let (t, yo) = (ctx.ahora_ms, ctx.yo);
+    let e = ctx.con_pizarra(|p| p.tablero.a_unirse(casa, yo, t).map(|(e, _)| e))?;
+    let junto = |p: &Punto| d.a_la_puerta(puerta, d.tamanos.campamento, p);
+    (!ctx.esperando(&format!("unirse:{e}")) && se_puede_unir(ctx.puerto.observar(), yo, &e, t, junto)).then_some(e)
+}
+
+/// Lo que mira un jugador antes de salir a unirse a `ejercito_id`: la ve parada en la puerta (`junto`) y la columna con la que saldría (la que retoma) es personal y sin
+/// formación, como pide el motor (`columna.lejos`, `columna.solo_una_personal`).
+fn se_puede_unir(a: &Almacen, yo: &str, ejercito_id: &str, t: i64, junto: impl Fn(&Punto) -> bool) -> bool {
+    let espera = entidades(a).any(|c| matches!(c, Cuerpo::Ejercito(e) if e.id == ejercito_id && e.estado == EstadoColumna::ColumnaEstacionada as i32 && junto(&posicion(e, t))));
+    let la_mia = columna(a, yo).is_none_or(|c| c.tipo == pb::TipoColumna::ColumnaPersonal as i32 && c.formacion_expira_en_ms.is_none());
+    espera && la_mia
 }
 
 /// A casa: en la puerta, entra y vacía el carro en su almacén personal; si no, marcha a ella.
@@ -1725,5 +1741,48 @@ mod campamento_desde_dentro {
         assert!(campamento(&a, "camp-3").is_some_and(|k| k.residentes_ids.is_empty()), "desde fuera, el del mapa");
         a.aplicar(&foto(AmbitoTipo::AmbitoCampamento, "camp-3", pb::CampamentoMercenarios { id: "camp-3".into(), residentes_ids: vec!["heroe-1".into()], ..Default::default() }));
         assert_eq!(campamento(&a, "camp-3").unwrap().residentes_ids, ["heroe-1"], "dentro, el de CAMPAMENTO");
+    }
+}
+
+#[cfg(test)]
+mod unirse_en_la_puerta {
+    use super::*;
+    use contrato::v1::{mensaje_de_servidor as ms, AmbitoTipo};
+
+    fn con(columnas: Vec<pb::Ejercito>) -> Almacen {
+        let mut a = Almacen::default();
+        let entidades = columnas.into_iter().map(|e| pb::Entidad { cuerpo: Some(Cuerpo::Ejercito(e)) }).collect();
+        a.aplicar(&ms::Cuerpo::Foto(pb::Foto { ambito: Some(pb::Ambito { tipo: AmbitoTipo::AmbitoVista as i32, id: "f-1".into() }), version: 1, entidades, niebla: None }));
+        a
+    }
+
+    fn columna(id: &str, heroe: &str, x: i64, estado: EstadoColumna, tipo: pb::TipoColumna) -> pb::Ejercito {
+        pb::Ejercito {
+            id: id.into(),
+            lider_id: heroe.into(),
+            participantes: vec![pb::Participante { heroe_id: heroe.into(), ..Default::default() }],
+            estado: estado as i32,
+            tipo: tipo as i32,
+            posicion: Some(Punto { x, y: 0 }),
+            ..Default::default()
+        }
+    }
+
+    /// El bucle de «escala» (2026-12-08): salía a unirse a una columna que ya se había ido o con su columna de ejército, el motor rechazaba y volvía a entrar, una y otra vez.
+    #[test]
+    fn solo_sale_a_unirse_a_una_columna_parada_en_la_puerta_y_con_una_columna_personal() {
+        use pb::TipoColumna::{ColumnaEjercito as Ejercito, ColumnaPersonal as Personal};
+        use EstadoColumna::{ColumnaEstacionada as Parada, ColumnaMarchando as Marcha};
+        let junto = |p: &Punto| p.x.abs() <= 10;
+        let lider = |x, estado| columna("ej-1", "h1", x, estado, Ejercito);
+        assert!(se_puede_unir(&con(vec![lider(0, Parada)]), "h2", "ej-1", 0, junto), "parada en la puerta y él sin columna");
+        assert!(!se_puede_unir(&con(vec![lider(0, Marcha)]), "h2", "ej-1", 0, junto), "ya se va");
+        assert!(!se_puede_unir(&con(vec![lider(50, Parada)]), "h2", "ej-1", 0, junto), "lejos de la puerta");
+        assert!(!se_puede_unir(&con(vec![]), "h2", "ej-1", 0, junto), "no la ve");
+        assert!(se_puede_unir(&con(vec![lider(0, Parada), columna("ej-2", "h2", 0, Parada, Personal)]), "h2", "ej-1", 0, junto), "con su columna personal");
+        assert!(!se_puede_unir(&con(vec![lider(0, Parada), columna("ej-2", "h2", 0, Parada, Ejercito)]), "h2", "ej-1", 0, junto), "con la de ejército que retomaría: solo_una_personal");
+        let mut formacion = columna("ej-2", "h2", 0, Parada, Personal);
+        formacion.formacion_expira_en_ms = Some(5);
+        assert!(!se_puede_unir(&con(vec![lider(0, Parada), formacion]), "h2", "ej-1", 0, junto), "en formación tampoco");
     }
 }

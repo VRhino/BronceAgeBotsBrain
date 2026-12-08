@@ -1,4 +1,4 @@
-//! El runner contra el servidor real (7D): llegan seis bots escalonados (un grupo de cinco amigos en el mismo campamento y uno más), piensan a su ritmo con la pizarra de su Facción y,
+//! El runner contra el servidor real (7D): llegan seis bots a la vez, en paralelo (un grupo de cinco amigos en el mismo campamento y uno más), piensan a su ritmo con la pizarra de su Facción y,
 //! tras parar y volver a arrancar con el mismo registro, siguen los mismos héroes sin cuentas nuevas.
 
 use std::{
@@ -45,8 +45,8 @@ fn config(dir: &str, registro: std::path::PathBuf) -> Config {
         codigo_bots: "bots".into(),
         registro,
         total: 6,
-        // Todos en ≈ 6 s de mundo (el servidor va a ×1).
-        dias_llegada: 6.0 / 86_400.0,
+        // Todos a la vez: las dos llegadas nacen en paralelo (2026-12-08).
+        dias_llegada: 0.0,
         semilla: 3,
         cada_ms: 500,
         siempre: true,
@@ -82,9 +82,13 @@ async fn llegan_piensan_y_vuelven_con_los_mismos_heroes() {
 
     let r = leer().unwrap();
     assert_eq!(r.llegadas_hechas, 2, "un grupo de amigos y uno más");
-    let lider = &r.bots[0].heroe_id;
-    assert!(r.bots[..5].iter().all(|b| b.perfil == Perfil::Amigos { lider: lider.clone() }), "{:?}", r.bots);
-    assert_ne!(r.bots[5].perfil, Perfil::Amigos { lider: lider.clone() });
+    // Las dos llegadas nacen a la vez: el orden del registro no es el del plan.
+    let amigos: Vec<_> = r.bots.iter().filter(|b| matches!(b.perfil, Perfil::Amigos { .. })).collect();
+    assert_eq!(amigos.len(), 5, "{:?}", r.bots);
+    let Perfil::Amigos { lider } = &amigos[0].perfil else { unreachable!() };
+    assert!(amigos.iter().all(|b| b.perfil == amigos[0].perfil) && amigos.iter().any(|b| &b.heroe_id == lider), "{:?}", r.bots);
+    let nicks: HashSet<_> = r.bots.iter().map(|b| b.cuenta.nick.clone()).collect();
+    assert_eq!((nicks.len(), r.fallidas), (6, 0), "cada llegada con sus cuentas, sin choques");
     let heroes: HashSet<_> = r.bots.iter().map(|b| b.heroe_id.clone()).collect();
     assert_eq!(heroes.len(), 6);
     assert!(EN_PAUSA.load(Ordering::Relaxed) >= 12, "tras pensar el mapa queda en pausa: {}", EN_PAUSA.load(Ordering::Relaxed));

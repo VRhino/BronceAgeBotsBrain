@@ -18,11 +18,15 @@ pub struct Credenciales {
 
 /// La dirección de un servidor tal como se guarda: `host:puerto` a pelo (el de casa, sin cifrar) o `https://host[:puerto]` (uno publicado detrás de TLS, como Render).
 /// Admite lo que le pasan el panel y la consola (`http://…`, `ws://…`, `https://…`, `wss://…`, con o sin `/` o `/v1` al final).
+/// `localhost` sin cifrar pasa a `127.0.0.1`: en Windows prueba antes `::1`, el motor solo escucha en IPv4 y cada conexión esperaba 2 s (2026-12-08: unos 6 s por alta de bot).
 pub fn normalizar(s: &str) -> String {
     let s = s.trim().trim_end_matches('/').trim_end_matches("/v1").trim_end_matches('/');
     match s.strip_prefix("https://").or_else(|| s.strip_prefix("wss://")) {
         Some(resto) => format!("https://{resto}"),
-        None => s.trim_start_matches("http://").trim_start_matches("ws://").into(),
+        None => {
+            let s = s.trim_start_matches("http://").trim_start_matches("ws://");
+            s.strip_prefix("localhost:").map_or_else(|| s.into(), |puerto| format!("127.0.0.1:{puerto}"))
+        }
     }
 }
 
@@ -171,7 +175,7 @@ mod pruebas {
 
     #[test]
     fn la_direccion_se_normaliza_y_conserva_el_cifrado() {
-        assert_eq!(normalizar("http://localhost:7878/"), "localhost:7878");
+        assert_eq!(normalizar("http://localhost:7878/"), "127.0.0.1:7878");
         assert_eq!(normalizar("ws://127.0.0.1:7878"), "127.0.0.1:7878");
         assert_eq!(normalizar("127.0.0.1:7878"), "127.0.0.1:7878");
         assert_eq!(normalizar("https://motor.ejemplo.com/v1/"), "https://motor.ejemplo.com");

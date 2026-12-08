@@ -20,6 +20,7 @@ use std::{
 
 use contrato::v1::{orden::Cuerpo as O, EventoDominio, OrdenConectarse, OrdenCrearHeroe, OrdenDesconectarse, Reloj, Resultado, ResultadoOrden, TipoEntidad};
 use serde::{Deserialize, Serialize};
+use futures_util::StreamExt;
 use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
@@ -452,18 +453,22 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
         let pausado = control.pausado.load(std::sync::atomic::Ordering::Relaxed);
         // Las llegadas forzadas desde el panel, fuera del plan.
         let forzadas: Vec<TipoPerfil> = std::mem::take(&mut *control.forzadas.lock().unwrap());
-        for perfil in forzadas {
-            let cuantos = if perfil == TipoPerfil::Amigos { llegadas::AMIGOS_POR_GRUPO } else { 1 };
-            for (b, p) in alta(&cfg, &mut registro, &Llegada { en_ms: 0, grupo: 0, perfil, cuantos }).await {
+        extras += forzadas.len();
+        let mut tanda: Vec<Llegada> = forzadas
+            .into_iter()
+            .map(|perfil| {
+                let cuantos = if perfil == TipoPerfil::Amigos { llegadas::AMIGOS_POR_GRUPO } else { 1 };
+                Llegada { en_ms: 0, grupo: 0, perfil, cuantos }
+            })
+            .collect();
+        let hechas = registro.llegadas_hechas.min(plan.len());
+        let del_plan = if pausado { 0 } else { plan[hechas..].iter().take_while(|l| registro.inicio_ms + l.en_ms <= ahora).count() };
+        tanda.extend_from_slice(&plan[hechas..hechas + del_plan]);
+        if !tanda.is_empty() {
+            for (b, p) in altas(&cfg, &mut registro, &tanda).await {
                 bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
             }
-            extras += 1;
-        }
-        while let Some(l) = plan.get(registro.llegadas_hechas).filter(|l| !pausado && registro.inicio_ms + l.en_ms <= ahora) {
-            for (b, p) in alta(&cfg, &mut registro, l).await {
-                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
-            }
-            registro.llegadas_hechas += 1;
+            registro.llegadas_hechas += del_plan;
             registro.guardar(&cfg.registro)?;
         }
         *control.llegadas.lock().unwrap() = (registro.llegadas_hechas, extras);
@@ -472,12 +477,9 @@ async fn bucle<C: Cerebro>(cfg: Arc<Config>, mut registro: Registro, mut reloj: 
             guardar_libros::<C>(&cfg, &mut registro, &pizarras, &control, ahora)?;
         }
         // ponytail: una petición de refuerzos que llega justo antes de parar se pierde; guardarla en el registro si importa.
-        let pedidos: Vec<String> = std::mem::take(&mut *refuerzos.lock().unwrap());
-        for faccion in pedidos {
-            let l = Llegada { en_ms: 0, grupo: 0, perfil: TipoPerfil::Refuerzo(faccion), cuantos: REFUERZOS };
-            for (b, p) in alta(&cfg, &mut registro, &l).await {
-                bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
-            }
+        let pedidos: Vec<Llegada> = std::mem::take(&mut *refuerzos.lock().unwrap()).into_iter().map(|f| Llegada { en_ms: 0, grupo: 0, perfil: TipoPerfil::Refuerzo(f), cuantos: REFUERZOS }).collect();
+        for (b, p) in altas(&cfg, &mut registro, &pedidos).await {
+            bots.spawn(jugar(cfg.clone(), b, Some(p), cerebro.clone(), pizarras.clone(), compartido.clone(), refuerzos.clone(), control.clone(), parar.clone()));
         }
         while let Some(r) = bots.try_join_next() {
             match r {
@@ -509,14 +511,55 @@ fn guardar_libros<C: Cerebro>(cfg: &Config, registro: &mut Registro, pizarras: &
     registro.guardar(&cfg.registro)
 }
 
-/// Da de alta una llegada: una cuenta de bot y su héroe por cada uno, todos en el campamento que elige el primero (el de menos residentes). Cada uno queda en el registro en cuanto
-/// existe; uno que falla se avisa y el grupo sigue sin él.
-async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotRegistrado, Puerto)> {
-    let mut creados: Vec<(BotRegistrado, Puerto)> = Vec::new();
+/// Cuántas llegadas se dan de alta a la vez (`BOTS_ALTAS_SIMULTANEAS`, 16 sin ella): cada una registra, entra y crea sus héroes en serie, y las llegadas van en paralelo.
+fn altas_simultaneas() -> usize {
+    std::env::var("BOTS_ALTAS_SIMULTANEAS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(16)
+}
+
+/// Da de alta las `llegadas` en paralelo (hasta [`altas_simultaneas`] a la vez). Cada bot queda en el registro en cuanto existe; uno que falla se avisa y su grupo sigue sin él.
+/// Los números de cuenta de cada llegada se reservan antes de empezar.
+/// shortcut: un corte a media tanda deja huecos en la numeración (los ya registrados chocan y cuentan como fallidos) y repite las llegadas del plan de esa tanda; mejorarlo si un corte en plena alta se vuelve habitual.
+async fn altas(cfg: &Config, registro: &mut Registro, llegadas: &[Llegada]) -> Vec<(BotRegistrado, Puerto)> {
+    let mut desde = registro.bots.len() + registro.fallidas;
+    let serie = registro.serie.clone();
+    let grupos: Vec<_> = llegadas
+        .iter()
+        .map(|l| {
+            let d = desde;
+            desde += l.cuantos as usize;
+            alta(cfg, &serie, d, l)
+        })
+        .collect();
+    let mut en_marcha = futures_util::stream::iter(grupos).buffer_unordered(altas_simultaneas());
+    let mut creados = Vec::new();
+    while let Some(grupo) = en_marcha.next().await {
+        for r in grupo {
+            match r {
+                Ok((b, p)) => {
+                    registro.bots.push(b.clone());
+                    if let Err(f) = registro.guardar(&cfg.registro) {
+                        eprintln!("bots: {f:?}");
+                    }
+                    creados.push((b, p));
+                }
+                Err((nick, f)) => {
+                    registro.fallidas += 1;
+                    eprintln!("bots: no nació {nick}: {f:?}");
+                }
+            }
+        }
+    }
+    creados
+}
+
+/// Da de alta una llegada: una cuenta de bot y su héroe por cada uno, en serie y todos en el campamento que elige el primero (el de menos residentes), con las cuentas `desde + 1..`.
+async fn alta(cfg: &Config, serie: &str, desde: usize, l: &Llegada) -> Vec<Result<(BotRegistrado, Puerto), (String, Fallo)>> {
+    let mut creados: Vec<Result<(BotRegistrado, Puerto), (String, Fallo)>> = Vec::new();
+    let mut lider: Option<String> = None;
     let mut campamento: Option<String> = None;
-    for _ in 0..l.cuantos {
-        let n = registro.bots.len() + registro.fallidas + 1;
-        let cuenta = Credenciales { nick: format!("b{}-{n}", registro.serie), clave: clave_nueva(&registro.serie) };
+    for i in 0..l.cuantos as usize {
+        let n = desde + i + 1;
+        let cuenta = Credenciales { nick: format!("b{serie}-{n}"), clave: clave_nueva(serie) };
         let nacer = async {
             acceso::registrar(&cfg.servidor, &cuenta, &cfg.codigo_bots).await?;
             let mut p = Puerto::entrar(&cfg.servidor, cuenta.clone()).await?;
@@ -544,22 +587,14 @@ async fn alta(cfg: &Config, registro: &mut Registro, l: &Llegada) -> Vec<(BotReg
             Ok((p, heroe_id, elegido)) => {
                 campamento = Some(elegido);
                 let perfil = match &l.perfil {
-                    TipoPerfil::Amigos => Perfil::Amigos { lider: creados.first().map_or(heroe_id.clone(), |(b, _)| b.heroe_id.clone()) },
+                    TipoPerfil::Amigos => Perfil::Amigos { lider: lider.get_or_insert_with(|| heroe_id.clone()).clone() },
                     TipoPerfil::Solitario => Perfil::Solitario,
                     TipoPerfil::Tardio => Perfil::Tardio,
                     TipoPerfil::Refuerzo(f) => Perfil::Refuerzo { faccion: f.clone() },
                 };
-                let b = BotRegistrado { cuenta: cuenta.clone(), heroe_id, perfil, retirado: false };
-                registro.bots.push(b.clone());
-                if let Err(f) = registro.guardar(&cfg.registro) {
-                    eprintln!("bots: {f:?}");
-                }
-                creados.push((b, p));
+                creados.push(Ok((BotRegistrado { cuenta, heroe_id, perfil, retirado: false }, p)));
             }
-            Err(f) => {
-                registro.fallidas += 1;
-                eprintln!("bots: no nació {}: {f:?}", cuenta.nick);
-            }
+            Err(f) => creados.push(Err((cuenta.nick, f))),
         }
     }
     creados

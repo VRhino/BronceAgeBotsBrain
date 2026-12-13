@@ -48,6 +48,10 @@ pub(crate) async fn con_plaza<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &
     }
     let Some(plaza) = plaza(ctx, casa) else { return Ok(()) };
     let cargos = plaza.cargos.clone().unwrap_or_default();
+    // Tomada por los rebeldes (Orden_Publico §10.4): no se administra ni se recluta; sus residentes solo pueden retomarla ([`salir`]).
+    if plaza.tomada.is_some() {
+        return salir(ctx, d, &plaza, &cargos).await;
+    }
     // La avanzada la coloca quien tiene el cargo (Gobernador o Maestro de Obras) con su columna en el sitio: el Maestro de Obras sale a ello.
     if cargos.maestro_obras_id.as_deref() == Some(ctx.yo) && colocar_avanzada(ctx, d, &plaza).await? {
         return Ok(());
@@ -1428,6 +1432,9 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
     use Accion::*;
     let t = ctx.ahora_ms;
     let mut orden: Vec<Accion> = ctx.con_pizarra(|p| p.tablero.para_libres(&plaza.id, &yo, t)).iter().filter_map(|k| accion_de(k)).collect();
+    if plaza.tomada.is_some() {
+        orden = vec![Recuperar];
+    }
     orden.extend([Materiales, GuarnecerAvanzada, GuarnecerPueblo, Escoltar, CazarALaVista, BuscarEstano]);
     orden.extend(match Personalidad::de(&plaza.faccion_id) {
         Personalidad::Expansionista => [Fundar, Cazar, Explorar, Campana, Saquear, Asaltar],
@@ -1469,6 +1476,12 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
     let meta = |texto: String, prioridad: u8, plaza: String, pasos: Vec<PasoDeMeta>| Meta { texto, prioridad, plaza, hasta, pasos };
     let mut necesidades: Vec<(String, Necesidad)> = Vec::new();
     let mut nuevas: Vec<(String, Meta)> = Vec::new();
+    // Tomada (Orden_Publico §10): lo único que necesita es que la retomen, y puede ir cualquiera de la Facción (sin plaza en la necesidad).
+    if plaza.tomada.is_some() {
+        let n = Necesidad { texto: format!("Retomar {} de los rebeldes", plaza.id), prioridad: 1, plaza: String::new(), hasta, quien: "libre".into() };
+        ctx.con_pizarra(|p| p.tablero.apuntar_necesidad(&format!("recuperar:{}", plaza.id), n));
+        return Ok(());
+    }
 
     // Necesidades: los bandidos de alrededor y los pueblos sin guarnición (uno libre), la guarnición de la plaza y los residentes sin tropa (cada residente).
     let mut obras: Vec<PasoDeMeta> = Vec::new();
@@ -1930,18 +1943,21 @@ fn ocupada(incidente: &Option<pb::Incidente>) -> bool {
     incidente.as_ref().is_some_and(|i| i.tipo == pb::TipoIncidente::Ocupacion as i32)
 }
 
-/// Recupera de los rebeldes un pueblo o una avanzada de su plaza: siempre en grupo, como la caza ([`cazar`]). Abre la reunión en la puerta y sale cuando la fuerza real de
-/// la columna puede con el poder de los rebeldes de esa gravedad ([`Salida::RecuperarEnGrupo`]); al llegar lanza «Recuperar».
+/// Recupera de los rebeldes un pueblo o una avanzada de su plaza (si no está tomada), o retoma una plaza tomada de su Facción (Orden_Publico §10.5): siempre en grupo, como
+/// la caza ([`cazar`]). Abre la reunión en la puerta y sale cuando la fuerza real de la columna puede con el poder de los rebeldes (por gravedad, o por el nivel que tenía la
+/// plaza al quedar tomada) ([`Salida::RecuperarEnGrupo`]); al llegar lanza «Recuperar».
 async fn recuperar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
     let objetivo = entidades(ctx.puerto.observar()).find_map(|c| {
-        let (id, incidente, tipo) = match c {
-            Cuerpo::Pueblo(x) if x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => (&x.id, x.incidente.as_ref()?, 0),
-            Cuerpo::Avanzada(x) if x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => (&x.id, x.incidente.as_ref()?, 1),
+        let de_gravedad = |i: &Option<pb::Incidente>, tipo: usize| d.poder_rebeldes[tipo].get((i.as_ref()?.gravedad as usize).checked_sub(1)?).copied();
+        let mia = plaza.tomada.is_none();
+        let (id, poder) = match c {
+            Cuerpo::Pueblo(x) if mia && x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => (&x.id, de_gravedad(&x.incidente, 0)?),
+            Cuerpo::Avanzada(x) if mia && x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => (&x.id, de_gravedad(&x.incidente, 1)?),
+            Cuerpo::Asentamiento(x) if x.faccion_id == plaza.faccion_id => (&x.id, d.poder_rebeldes_por_nivel * x.tomada.as_ref()?.nivel),
             _ => return None,
         };
         let clave = format!("recuperar:{id}");
-        let poder = d.poder_rebeldes[tipo].get((incidente.gravedad as usize).checked_sub(1)?).copied()?;
         (ctx.con_pizarra(|p| p.tablero.libre(&clave, &yo, t)) && !vetado(ctx, &clave)).then(|| (id.clone(), clave, poder))
     });
     let escuadras = libres(ctx, d);
@@ -2146,7 +2162,8 @@ async fn saquear<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza:
 /// unen en la puerta como en una campaña. Sale si la fuerza real de la columna puede con él ([`decidir_grupo`]).
 async fn cazar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
     let (t, yo) = (ctx.ahora_ms, ctx.yo.to_string());
-    if vetado(ctx, &format!("caza:{}", plaza.id)) {
+    // Con un levantamiento convocado (Orden_Publico §9.2) no espera entre cazas: con menos de dos campamentos de descontento se cancela.
+    if plaza.levantamiento.is_none() && vetado(ctx, &format!("caza:{}", plaza.id)) {
         return Ok(false);
     }
     let casa = plaza.posicion.clone().unwrap_or_default();
@@ -2634,6 +2651,7 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
             let sitio = entidades(ctx.puerto.observar()).find_map(|c| match c {
                 Cuerpo::Pueblo(x) if x.id == estructura => x.posicion,
                 Cuerpo::Avanzada(x) if x.id == estructura => x.posicion,
+                Cuerpo::Asentamiento(x) if x.id == estructura => x.posicion,
                 _ => None,
             });
             let destino = sitio.map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
@@ -2647,7 +2665,12 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
                 return Ok(true);
             }
             // Ya junto a ella (o liberada por el camino: entonces el servidor dice `orden.no_ocupada` y vuelve).
-            let e = if estructura.starts_with("av") { pb::orden_recuperar_estructura::Estructura::AvanzadaId(estructura.clone()) } else { pb::orden_recuperar_estructura::Estructura::PuebloId(estructura.clone()) };
+            use pb::orden_recuperar_estructura::Estructura as E;
+            let e = match &estructura[..2.min(estructura.len())] {
+                "av" => E::AvanzadaId(estructura.clone()),
+                "as" => E::AsentamientoId(estructura.clone()),
+                _ => E::PuebloId(estructura.clone()),
+            };
             let o = O::RecuperarEstructura(pb::OrdenRecuperarEstructura { heroe_id: yo, estructura: Some(e) });
             if ctx.puerto.actuar(o).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
                 vetar(ctx, &format!("recuperar:{estructura}"), ESPERA_TRAS_RECHAZO_MS);

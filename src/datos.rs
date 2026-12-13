@@ -179,6 +179,8 @@ pub struct Datos {
     pub raciones: Vec<(String, f64)>,
     /// Los bienes que come la población (`BIENES_DE_CONSUMO.bienes`, el trigo incluido).
     pub bienes_de_consumo: Vec<String>,
+    /// El poder fijo de los rebeldes que ocupan un pueblo o aldea, y una atalaya, por gravedad (1 a 4) (`ORDEN_PUBLICO.rebeldes.poder`).
+    pub poder_rebeldes: [Vec<u32>; 2],
 }
 
 /// Los precios de los manufacturados a partir de los de `base` y de las `recetas` (`produce`, lo que consume por unidad): la más barata, resuelta en cadena (un lingote de
@@ -389,6 +391,7 @@ impl Datos {
             clases: d["Objetos_Del_Heroe"]["CLASES_HEROE"]["clases"].as_array().into_iter().flatten().filter_map(|c| Some(c["id"].as_str()?.to_string())).collect(),
             raciones,
             bienes_de_consumo,
+            poder_rebeldes: ["puebloOAldea", "atalaya"].map(|k| d["Orden_Publico"]["ORDEN_PUBLICO"]["rebeldes"]["poder"][k].as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect()),
         })
     }
 

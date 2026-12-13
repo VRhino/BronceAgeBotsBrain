@@ -1209,6 +1209,10 @@ pub(crate) enum Salida {
     GuarnecerPueblo { pueblo: String, escuadra: String },
     /// Persigue a la columna de una Facción odiada.
     Perseguir { ejercito: String },
+    /// Va con su grupo a recuperar de los rebeldes un pueblo o una avanzada de su plaza.
+    Recuperar { estructura: String },
+    /// Espera en la puerta, desde `inicio`, a los compañeros para recuperar una estructura cuyos rebeldes tienen `poder`.
+    RecuperarEnGrupo { estructura: String, poder: u32, inicio: i64 },
 }
 
 impl Salida {
@@ -1224,6 +1228,7 @@ impl Salida {
             Self::Asaltar { caravana } => Some(format!("asaltar:{caravana}")),
             Self::GuarnecerAvanzada { avanzada, .. } => Some(format!("guarnecer:{avanzada}")),
             Self::GuarnecerPueblo { pueblo, .. } => Some(format!("guarnecer:{pueblo}")),
+            Self::Recuperar { estructura } | Self::RecuperarEnGrupo { estructura, .. } => Some(format!("recuperar:{estructura}")),
             _ => None,
         }
     }
@@ -1244,6 +1249,7 @@ impl Salida {
             Self::GuarnecerAvanzada { avanzada, .. } => json!({ "tipo": format!("Guarnecer {avanzada}") }),
             Self::Asaltar { caravana } => json!({ "tipo": format!("Asaltar {caravana}") }),
             Self::GuarnecerPueblo { pueblo, .. } => json!({ "tipo": format!("Guarnecer {pueblo}") }),
+            Self::Recuperar { estructura } | Self::RecuperarEnGrupo { estructura, .. } => json!({ "tipo": format!("Recuperar {estructura} de los rebeldes") }),
             Self::Perseguir { ejercito } => json!({ "tipo": format!("Perseguir {ejercito}") }),
             Self::Defender { batalla, .. } => json!({ "tipo": format!("Acudir a defender en {batalla}") }),
         }
@@ -1446,7 +1452,7 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
 }
 
 /// El tablero de su Facción desde su plaza (lo apunta cualquiera de sus residentes al pensar; lo que deja de hacer falta caduca). Las **necesidades** son de supervivencia:
-/// la comida y el mantenimiento que le faltan (el Tesorero), los campamentos de bandidos de alrededor (antes los de su zona) y sus pueblos sin guarnición (uno libre), la
+/// la comida y el mantenimiento que le faltan (el Tesorero), los campamentos de bandidos de alrededor (antes los de su zona), sus pueblos y avanzadas que ocupan los rebeldes y sus pueblos sin guarnición (uno libre), la
 /// guarnición de la plaza bajo la mitad del cupo o sin el bonus de orden público
 /// y sus residentes sin tropa (cada residente). Las **metas** son de progreso, con su prioridad y sus pasos, cada uno de alguien (un cargo con su titular, uno libre, cada
 /// residente, o el mundo, que llega solo): asegurar el estaño, el bronce del nivel 3, las tecnologías y su adopción, sus obras, explorar alrededor, la tropa siguiente y
@@ -1475,6 +1481,12 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
                 // Los de dentro de su zona (descontento, Orden_Publico §7) le restan orden público: antes que los de fuera.
                 let dentro = x.asentamiento_id.as_deref() == Some(plaza.id.as_str());
                 necesidades.push((format!("cazar:{}", x.id), necesidad(format!("Limpiar el campamento de bandidos {} (poder {}) cerca de {}", x.id, x.poder, plaza.id), if dentro { 1 } else { 2 }, "libre")));
+            }
+            Cuerpo::Pueblo(x) if x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => {
+                necesidades.push((format!("recuperar:{}", x.id), necesidad(format!("Recuperar de los rebeldes el pueblo {} de {}", x.id, plaza.id), 1, "libre")));
+            }
+            Cuerpo::Avanzada(x) if x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => {
+                necesidades.push((format!("recuperar:{}", x.id), necesidad(format!("Recuperar de los rebeldes la avanzada {} de {}", x.id, plaza.id), 1, "libre")));
             }
             Cuerpo::Pueblo(x) if x.asentamiento_madre_id == plaza.id && x.guarnicion_escuadron_id.is_none() => {
                 necesidades.push((format!("guarnecer:{}", x.id), necesidad(format!("Guarnecer el pueblo {} de {}", x.id, plaza.id), 3, "libre")));
@@ -1646,6 +1658,7 @@ enum Accion {
     Campana,
     Saquear,
     Asaltar,
+    Recuperar,
 }
 
 /// La salida que hace la tarea `clave` del tablero, por su prefijo.
@@ -1659,6 +1672,7 @@ fn accion_de(clave: &str) -> Option<Accion> {
         "buscador" => Accion::BuscarEstano,
         "fundar" => Accion::Fundar,
         "campana" => Accion::Campana,
+        "recuperar" => Accion::Recuperar,
         _ => return None,
     })
 }
@@ -1678,6 +1692,7 @@ async fn hacer<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
         Accion::Campana => campana(ctx, d, plaza).await,
         Accion::Saquear => saquear(ctx, d, plaza).await,
         Accion::Asaltar => asaltar(ctx, d, plaza).await,
+        Accion::Recuperar => recuperar(ctx, d, plaza).await,
     }
 }
 
@@ -1907,6 +1922,49 @@ async fn guarnecer_pueblo<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Dato
     ctx.con_pizarra(|p| p.tablero.tomar(&clave, &yo, ctx.ahora_ms, ctx.ahora_ms + b::TAREA_VALE_MS));
     ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: Some(orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(sitio)) }) })).await?;
     ctx.memoria.salida = Some(Salida::GuarnecerPueblo { pueblo, escuadra });
+    Ok(true)
+}
+
+/// ¿La ocupan los rebeldes (Orden_Publico §10)? Una resistencia no se resuelve con tropa: se pasa sola al mejorar el orden.
+fn ocupada(incidente: &Option<pb::Incidente>) -> bool {
+    incidente.as_ref().is_some_and(|i| i.tipo == pb::TipoIncidente::Ocupacion as i32)
+}
+
+/// Recupera de los rebeldes un pueblo o una avanzada de su plaza: siempre en grupo, como la caza ([`cazar`]). Abre la reunión en la puerta y sale cuando la fuerza real de
+/// la columna puede con el poder de los rebeldes de esa gravedad ([`Salida::RecuperarEnGrupo`]); al llegar lanza «Recuperar».
+async fn recuperar<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<bool, Fallo> {
+    let (yo, t) = (ctx.yo.to_string(), ctx.ahora_ms);
+    let objetivo = entidades(ctx.puerto.observar()).find_map(|c| {
+        let (id, incidente, tipo) = match c {
+            Cuerpo::Pueblo(x) if x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => (&x.id, x.incidente.as_ref()?, 0),
+            Cuerpo::Avanzada(x) if x.asentamiento_madre_id == plaza.id && ocupada(&x.incidente) => (&x.id, x.incidente.as_ref()?, 1),
+            _ => return None,
+        };
+        let clave = format!("recuperar:{id}");
+        let poder = d.poder_rebeldes[tipo].get((incidente.gravedad as usize).checked_sub(1)?).copied()?;
+        (ctx.con_pizarra(|p| p.tablero.libre(&clave, &yo, t)) && !vetado(ctx, &clave)).then(|| (id.clone(), clave, poder))
+    });
+    let escuadras = libres(ctx, d);
+    let ocupada_la_puerta = ctx.con_pizarra(|p| p.tablero.reunida_en(&plaza.id, t).is_some());
+    // Nunca solo: sin un compañero en casa que pueda unírsele, no sale.
+    let Some((estructura, clave, poder)) = objetivo.filter(|_| !escuadras.is_empty() && !ocupada_la_puerta && plaza.presentes_ids.len() >= 2) else { return Ok(false) };
+    let o = O::MovilizarEjercito(pb::OrdenMovilizarEjercito {
+        asentamiento_id: plaza.id.clone(),
+        heroe_id: yo.clone(),
+        escuadron_ids: escuadras.into_iter().map(|e| e.id).collect(),
+        objetivo: None,
+        politica_de_union: Some("aceptar".into()),
+        carga: None,
+        caravana_fundacion_id: None,
+    });
+    if !aceptada(&ctx.intentar(&clave, o, ESPERA_TRAS_RECHAZO_MS).await?) {
+        return Ok(false);
+    }
+    ctx.con_pizarra(|p| p.tablero.tomar(&clave, &yo, t, t + b::TAREA_VALE_MS));
+    if let Some(col) = columna(ctx.puerto.observar(), &yo) {
+        reunir(ctx, &clave, &plaza.id, &col.id, &estructura, ESPERA_CAMPANA_MS);
+    }
+    ctx.memoria.salida = Some(Salida::RecuperarEnGrupo { estructura, poder, inicio: t });
     Ok(true)
 }
 
@@ -2557,6 +2615,44 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
             }
             ctx.memoria.salida = Some(Salida::Defender { batalla, punto });
             Ok(true)
+        }
+        Salida::RecuperarEnGrupo { estructura, poder, inicio } => {
+            // Como la caza en grupo: sale cuando lo que lleva de verdad puede con los rebeldes, con el mismo margen; si no se junta bastante a tiempo, se deshace.
+            let clave = format!("recuperar:{estructura}");
+            match decidir_grupo(ctx, d, &clave, casa, &estructura, inicio, b::ESPERA_GRUPO_TOPE_MS, ESPERA_CAMPANA_MS, 0, |p| p as f64 > poder as f64 * b::MARGEN_PARA_FUNDAR && col.participantes.len() >= 2) {
+                Grupo::Esperar => {
+                    ctx.memoria.salida = Some(Salida::RecuperarEnGrupo { estructura, poder, inicio });
+                    return Ok(true);
+                }
+                Grupo::Deshacer => {
+                    vetar(ctx, &clave, b::VETO_TRAS_DESHACER_MS);
+                    return Ok(false);
+                }
+                Grupo::Salir => {}
+            }
+            repostar(ctx, Some(casa.to_string())).await?;
+            let sitio = entidades(ctx.puerto.observar()).find_map(|c| match c {
+                Cuerpo::Pueblo(x) if x.id == estructura => x.posicion,
+                Cuerpo::Avanzada(x) if x.id == estructura => x.posicion,
+                _ => None,
+            });
+            let destino = sitio.map(|p| orden_marchar_a::Objetivo { tipo: Some(orden_marchar_a::objetivo::Tipo::Punto(p)) });
+            ctx.puerto.actuar(O::MarcharA(pb::OrdenMarcharA { heroe_id: yo, objetivo: destino })).await?;
+            ctx.memoria.salida = Some(Salida::Recuperar { estructura });
+            Ok(true)
+        }
+        Salida::Recuperar { estructura } => {
+            if !parada {
+                ctx.memoria.salida = Some(Salida::Recuperar { estructura });
+                return Ok(true);
+            }
+            // Ya junto a ella (o liberada por el camino: entonces el servidor dice `orden.no_ocupada` y vuelve).
+            let e = if estructura.starts_with("av") { pb::orden_recuperar_estructura::Estructura::AvanzadaId(estructura.clone()) } else { pb::orden_recuperar_estructura::Estructura::PuebloId(estructura.clone()) };
+            let o = O::RecuperarEstructura(pb::OrdenRecuperarEstructura { heroe_id: yo, estructura: Some(e) });
+            if ctx.puerto.actuar(o).await?.resultado != pb::Resultado::OrdenAceptada as i32 {
+                vetar(ctx, &format!("recuperar:{estructura}"), ESPERA_TRAS_RECHAZO_MS);
+            }
+            Ok(false)
         }
         Salida::GuarnecerPueblo { pueblo, escuadra } => {
             if !parada {
@@ -3507,6 +3603,7 @@ mod tests {
         assert_eq!(accion_de("guarnecer:pu-7"), Some(Accion::GuarnecerPueblo));
         assert_eq!(accion_de("cazar"), Some(Accion::Cazar), "el paso de una tecnología que pide campamentos destruidos");
         assert_eq!(accion_de("buscador"), Some(Accion::BuscarEstano));
+        assert_eq!(accion_de("recuperar:pu-7"), Some(Accion::Recuperar));
         assert_eq!(accion_de("comprar:trigo"), None, "lo del Tesorero no es de uno libre");
     }
 

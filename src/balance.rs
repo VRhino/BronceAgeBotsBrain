@@ -210,6 +210,12 @@ pub const META_HORAS_DE_COMIDA: i64 = 24;
 /// La política alimentaria (Economia_Construccion §9.2): la plaza come con la ración más generosa con la que lo que guarda de comida le dura al menos estas horas al ritmo
 /// de ahora (el doble para aflojar una más estricta: el cambio se paga con 24 h sin poder volver). Bonanza, solo si no le baja la comida y guarda [`META_HORAS_DE_COMIDA`].
 pub const HORAS_DE_COMIDA_POLITICA: i64 = 12;
+/// Las horas de lo que pide el mantenimiento de la plaza que guarda de cada recurso: si no llega, el nivel operativo baja y el orden público pierde 25.
+pub const META_HORAS_DE_MANTENIMIENTO: i64 = 24;
+/// Presión Fiscal según el orden público (Orden_Publico §15, en milésimas, el más bajo de efectivo y objetivo): por debajo de la primera, solo en emergencia (oro escaso
+/// y bajando); por debajo de la segunda, nunca (no se cancela: se deja caducar).
+pub const ORDEN_FISCAL_EMERGENCIA: i64 = -10_000;
+pub const ORDEN_SIN_FISCALIDAD: i64 = -40_000;
 /// Un trueque se acepta si lo que recibe vale al menos esta parte de lo que entrega (a precio base).
 pub const TRUEQUE_VALOR_MINIMO: f64 = 0.9;
 /// La comida de lujo deja de comerse (para venderla) cuando a la plaza le falta oro (por debajo de esta parte de su capacidad) y le sobra de ella (por encima de la otra).

@@ -1446,7 +1446,8 @@ async fn salir<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &
 }
 
 /// El tablero de su Facción desde su plaza (lo apunta cualquiera de sus residentes al pensar; lo que deja de hacer falta caduca). Las **necesidades** son de supervivencia:
-/// la comida que le falta (el Tesorero), los campamentos de bandidos de alrededor y sus pueblos sin guarnición (uno libre), la guarnición de la plaza bajo la mitad del cupo
+/// la comida y el mantenimiento que le faltan (el Tesorero), los campamentos de bandidos de alrededor (antes los de su zona) y sus pueblos sin guarnición (uno libre), la
+/// guarnición de la plaza bajo la mitad del cupo o sin el bonus de orden público
 /// y sus residentes sin tropa (cada residente). Las **metas** son de progreso, con su prioridad y sus pasos, cada uno de alguien (un cargo con su titular, uno libre, cada
 /// residente, o el mundo, que llega solo): asegurar el estaño, el bronce del nivel 3, las tecnologías y su adopción, sus obras, explorar alrededor, la tropa siguiente y
 /// sus escuadras, y la comida de lujo para crecer.
@@ -1471,7 +1472,9 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
                 obras.push(paso(format!("obra:{}", o.id), format!("Llevar materiales a la obra {}", o.id), "libre"));
             }
             Cuerpo::CampamentoBandidos(x) if x.asentamiento_id.as_deref() == Some(plaza.id.as_str()) || x.posicion.as_ref().is_some_and(|p| distancia(p, &casa) <= b::RADIO_DE_CAZA) => {
-                necesidades.push((format!("cazar:{}", x.id), necesidad(format!("Limpiar el campamento de bandidos {} (poder {}) cerca de {}", x.id, x.poder, plaza.id), 2, "libre")));
+                // Los de dentro de su zona (descontento, Orden_Publico §7) le restan orden público: antes que los de fuera.
+                let dentro = x.asentamiento_id.as_deref() == Some(plaza.id.as_str());
+                necesidades.push((format!("cazar:{}", x.id), necesidad(format!("Limpiar el campamento de bandidos {} (poder {}) cerca de {}", x.id, x.poder, plaza.id), if dentro { 1 } else { 2 }, "libre")));
             }
             Cuerpo::Pueblo(x) if x.asentamiento_madre_id == plaza.id && x.guarnicion_escuadron_id.is_none() => {
                 necesidades.push((format!("guarnecer:{}", x.id), necesidad(format!("Guarnecer el pueblo {} de {}", x.id, plaza.id), 3, "libre")));
@@ -1492,7 +1495,9 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
             _ => None,
         })
         .sum();
-    if (dentro as f64) < plaza.cupo_guarnicion as f64 * b::GUARNICION_MINIMA {
+    // Bajo la mitad del cupo, o sin el Liderazgo que el nivel pide para el bonus de orden público (Orden_Publico §4.3).
+    let sin_bonus = plaza.orden_publico.as_ref().is_some_and(|o| o.guarnicion < o.guarnicion_requerida);
+    if (dentro as f64) < plaza.cupo_guarnicion as f64 * b::GUARNICION_MINIMA || sin_bonus {
         necesidades.push((format!("guarnicion:{}", plaza.id), necesidad(format!("Guarnecer {}: {dentro} de {} soldados", plaza.id, plaza.cupo_guarnicion), 2, "residentes")));
     }
     // Lo que le falta de lo que guarda ([`metas`]): la comida es necesidad; lo demás, un paso del Tesorero en la meta de su razón.
@@ -1503,7 +1508,7 @@ async fn apuntar_necesidades<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
             continue;
         }
         let texto = format!("Conseguir {} de {bien} para {por} (hay {})", (objetivo - hay) / 1000, hay / 1000);
-        if b::clase_de_bien(&bien) == "comida" {
+        if b::clase_de_bien(&bien) == "comida" || por == MANTENIMIENTO {
             necesidades.push((format!("comprar:{bien}"), necesidad(format!("{texto} en {}", plaza.id), 1, "tesorero")));
         } else {
             por_razon.entry(por).or_default().push(paso(format!("comprar:{bien}"), texto, "tesorero"));
@@ -3019,8 +3024,12 @@ async fn tesorero<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza
     mercado_y_supervivencia(ctx, d, plaza).await
 }
 
-/// Lo que la plaza quiere guardar de cada bien (milésimas), y por qué: desde el nivel 2, la meta del bronce ([`b::META_BRONCE`]); lo que les falta a sus obras; y de cada
-/// comida que se le gasta, lo de [`b::META_HORAS_DE_COMIDA`]. Nunca más de lo que le cabe. Lo de la meta no se vende y se compra antes que nada.
+/// La razón de las metas del mantenimiento, que son necesidad (como la comida).
+const MANTENIMIENTO: &str = "el mantenimiento";
+
+/// Lo que la plaza quiere guardar de cada bien (milésimas), y por qué: desde el nivel 2, la meta del bronce ([`b::META_BRONCE`]); lo que les falta a sus obras; de cada
+/// comida que se le gasta, lo de [`b::META_HORAS_DE_COMIDA`]; y de lo que pide su mantenimiento, lo de [`b::META_HORAS_DE_MANTENIMIENTO`]. Nunca más de lo que le cabe.
+/// Lo de la meta no se vende y se compra antes que nada.
 pub(crate) fn metas<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> BTreeMap<String, (i64, &'static str)> {
     let mut m: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
     if plaza.nivel_actual >= 2 {
@@ -3048,6 +3057,11 @@ pub(crate) fn metas<C: Tipos + ?Sized>(ctx: &Contexto<'_, C>, d: &Datos, plaza: 
             let x = m.entry(r.clone()).or_insert((0, "lo que come su gente"));
             x.0 = x.0.max(n);
         }
+    }
+    // El mantenimiento: si no llega, la plaza pierde nivel operativo y orden público (Orden_Publico §3.1).
+    for (r, n) in plaza.mantenimiento.as_ref().map(|x| x.por_id.clone()).unwrap_or_default() {
+        let x = m.entry(r).or_insert((0, MANTENIMIENTO));
+        x.0 = x.0.max(n * 60 * b::META_HORAS_DE_MANTENIMIENTO);
     }
     // La capital guarda la tarifa de la tecnología que ya puede adoptar (menos el oro, que no se compra) y algo de lo que un hito pide en ella (el estaño de la aleación).
     let t = ctx.ahora_ms;
@@ -3310,13 +3324,18 @@ async fn pedir_estano<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, plaza: &pb::
 }
 
 /// Presión Fiscal (§15): con el oro escaso (por debajo de [`ESCASEZ`] de su capacidad, o bajando) y la población que pide la subida siguiente ya en la plaza, el Tesorero
-/// activa la política: recauda más a costa de crecer menos, cuando crecer ya no es lo que falta. ponytail: el criterio, a calibrar con el batch.
+/// activa la política: recauda más a costa de crecer menos, cuando crecer ya no es lo que falta. Con el orden público bajo pide las dos cosas a la vez, y muy bajo no la
+/// activa ([`b::ORDEN_FISCAL_EMERGENCIA`], [`b::ORDEN_SIN_FISCALIDAD`]). ponytail: el criterio, a calibrar con el batch.
 async fn presion_fiscal<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, plaza: &pb::Asentamiento) -> Result<(), Fallo> {
     let t = ctx.ahora_ms;
     if plaza.politicas_activas.iter().any(|p| p.politica_id == "presion_fiscal") {
         return Ok(());
     }
-    let oro_escaso = plaza.almacen.get("oro").is_some_and(|e| fraccion(e, t) < ESCASEZ || e.cantidad.as_ref().is_some_and(|r| r.por_minuto < 0));
+    let oro = plaza.almacen.get("oro");
+    let (escaso, bajando) = (oro.is_some_and(|e| fraccion(e, t) < ESCASEZ), oro.is_some_and(|e| e.cantidad.as_ref().is_some_and(|r| r.por_minuto < 0)));
+    // El orden más bajo de efectivo y objetivo (Orden_Publico §15); un servidor sin orden público, como si fuera normal.
+    let orden = plaza.orden_publico.as_ref().map_or(i64::MAX, |o| o.efectivo.min(o.hacia));
+    let oro_escaso = pide_presion(orden, escaso, bajando);
     let pesants = plaza.poblacion.as_ref().and_then(|p| p.pesants.as_ref()).map_or(0, |r| r.valor_en_t0);
     let poblada = d.requisitos.get(&(plaza.nivel_actual + 1)).is_none_or(|r| pesants >= r.pesants);
     if oro_escaso && poblada {
@@ -3324,6 +3343,17 @@ async fn presion_fiscal<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos,
         ctx.intentar(&format!("presion_fiscal:{}", plaza.id), o, ESPERA_TRAS_RECHAZO_MS).await?;
     }
     Ok(())
+}
+
+/// ¿Pide el oro Presión Fiscal con este orden público ([`presion_fiscal`])?
+fn pide_presion(orden: i64, escaso: bool, bajando: bool) -> bool {
+    if orden < b::ORDEN_SIN_FISCALIDAD {
+        false
+    } else if orden < b::ORDEN_FISCAL_EMERGENCIA {
+        escaso && bajando
+    } else {
+        escaso || bajando
+    }
 }
 
 /// Todas las caravanas comerciales que le quepan (carro básico con buey), completando antes las que quedaron a medias. El cupo lo dice el servidor al rechazar la siguiente.
@@ -3478,6 +3508,13 @@ mod tests {
         assert_eq!(accion_de("cazar"), Some(Accion::Cazar), "el paso de una tecnología que pide campamentos destruidos");
         assert_eq!(accion_de("buscador"), Some(Accion::BuscarEstano));
         assert_eq!(accion_de("comprar:trigo"), None, "lo del Tesorero no es de uno libre");
+    }
+
+    #[test]
+    fn la_presion_fiscal_se_frena_con_el_orden_publico() {
+        assert!(pide_presion(i64::MAX, true, false) && pide_presion(-10_000, false, true), "con orden normal basta una");
+        assert!(!pide_presion(-10_001, true, false) && pide_presion(-10_001, true, true), "bajo -10, solo en emergencia");
+        assert!(!pide_presion(-40_001, true, true), "bajo -40, nunca");
     }
 
     #[test]

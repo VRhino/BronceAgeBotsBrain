@@ -2505,7 +2505,7 @@ async fn unirse_a_la_campana<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &D
     let o = O::UnirseAEjercito(pb::OrdenUnirseAEjercito { ejercito_id: ejercito.clone(), asentamiento_id: plaza.id.clone(), heroe_id: yo, escuadron_ids: escuadras.into_iter().map(|e| e.id).collect() });
     if aceptada(&ctx.intentar(&format!("unirse:{ejercito}"), o, ESPERA_TRAS_RECHAZO_MS).await?) {
         crate::cerebro::evento(ctx, "se_une", format!("se une a {ejercito} en {} para {objetivo}", plaza.id), serde_json::json!({"columna": ejercito, "puerta": plaza.id, "objetivo": objetivo}));
-        ctx.memoria.salida = Some(Salida::Campana { plaza: objetivo, lidera: false, marcha: true, inicio: t });
+        ctx.memoria.salida = Some(Salida::Campana { plaza: objetivo, lidera: false, marcha: false, inicio: t });
         return Ok(true);
     }
     Ok(false)
@@ -2963,12 +2963,16 @@ async fn seguir_salida<C: Tipos + ?Sized>(ctx: &mut Contexto<'_, C>, d: &Datos, 
         }
         Salida::Campana { plaza, lidera, marcha, inicio } => {
             if !lidera {
-                // Va donde va quien la lleva: de vuelta en casa se separa (`volver_a_casa`).
+                // Va donde va quien la lleva: de vuelta en casa se separa (`volver_a_casa`). Mientras el grupo se reúne en la puerta de casa, espera en la columna: separarse
+                // ahí y volver a unirse en la vuelta siguiente era un bucle de tres órdenes por vuelta y bot (2026-12-14, medido en el entorno de AWS).
                 let lejos = plaza_de(ctx, casa).is_none_or(|p| !d.a_la_puerta(&p, crate::cerebro::huella(ctx.puerto.observar(), d, casa), &aqui));
-                if lejos || !parada {
+                let marcha = marcha || lejos;
+                let reuniendo = !marcha && ctx.con_pizarra(|p| p.tablero.a_unirse(casa, &yo, ctx.ahora_ms)).is_some_and(|(c, _)| c == col.id);
+                let sigue = lejos || !parada || reuniendo;
+                if sigue {
                     ctx.memoria.salida = Some(Salida::Campana { plaza, lidera, marcha, inicio });
                 }
-                return Ok(lejos || !parada);
+                return Ok(sigue);
             }
             if !parada {
                 ctx.memoria.salida = Some(Salida::Campana { plaza, lidera, marcha, inicio });
